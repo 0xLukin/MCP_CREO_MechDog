@@ -9,7 +9,10 @@ import math
 from collections.abc import Callable
 from typing import Any
 
-from creo_mechdog.f08_contract import is_cut_scope_body_id
+
+def is_cut_scope_body_id(value: Any) -> bool:
+    """Check positive 32-bit body ID or Creo initial body ID (-5778)."""
+    return type(value) is int and (value == -5778 or 1 <= value <= ((1 << 31) - 1))
 
 RESPONSE_BUDGET = 32 * 1024
 NEAR_SKIPPED_EDGE_ID_LIMIT = 512

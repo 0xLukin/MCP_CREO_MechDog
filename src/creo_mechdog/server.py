@@ -267,6 +267,17 @@ _SOURCE_NAMES = (
     "native/operation_guard.cpp",
     "native/worker_daemon.h",
     "native/worker_daemon.cpp",
+    "native/v2_context.h",
+    "native/v2_license_probe.h",
+    "native/v2_inspect.cpp",
+    "native/v2_export.cpp",
+    "native/v2_render.cpp",
+    "native/v2_exec.cpp",
+    "native/v2_phase2_part.cpp",
+    "native/v2_asm_internal.h",
+    "native/v2_assemble.cpp",
+    "native/v2_kinematics.cpp",
+    "native/v2_dfm.cpp",
     # DEV-004 P3: surface_loft is its own translation unit.
     "native/surface_loft.cpp",
     # FEAT-058: the first-wall implementation and its judgement module are part

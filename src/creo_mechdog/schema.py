@@ -18,7 +18,7 @@ from pydantic import (
     model_validator,  # noqa: F401
 )
 
-from creo_mechdog import arc_reseat, assembly_constraints, f08_contract, geometry_selectors  # noqa: F401
+from creo_mechdog import arc_reseat, assembly_constraints, geometry_selectors  # noqa: F401
 
 # DEV-118 / T3.2: imports marked noqa are kept only as re-exports so
 # `creo_mechdog.schema` keeps publishing every name it published before the
@@ -590,17 +590,23 @@ def validate_operations(operations: list[dict]) -> list[dict]:
         record = arc_endpoint_normalization(entities, skip_names=skip or None)
         if record is not None and record["max_move_mm"] > 0.0:
             operation["arc_endpoint_normalization"] = record
-    # B4/F08 / FEAT-075: the contract owns the scope rules (single body, cut only,
-    # blind or through_all, no new_body), so the plan path and creo_extrude share
-    # one authority instead of two schema-level approximations.
     for index, operation in enumerate(dumped):
         if operation.get("op") != "extrude":
             continue
-        verdict = f08_contract.validate_scope(operation)
-        if not verdict["accepted"]:
-            raise ValueError(
-                f"operations[{index}].scope: {f08_contract.error_message(verdict['code'])}"
-            )
+        scope = operation.get("scope")
+        if scope is None:
+            continue
+        if operation.get("mode") != "cut":
+            raise ValueError(f"operations[{index}].scope: scope applies only to extrude cuts")
+        if not isinstance(scope, dict) or set(scope) != {"kind", "body_ids"} or scope.get("kind") != "bodies":
+            raise ValueError(f"operations[{index}].scope: scope requires kind='bodies' and body_ids list")
+        bids = scope.get("body_ids")
+        if not isinstance(bids, list) or not bids or len(bids) > 100 or len(set(bids)) != len(bids):
+            raise ValueError(f"operations[{index}].scope: invalid or duplicate body_ids")
+        if any(type(v) is not int or (v != -5778 and not (1 <= v <= (1 << 31) - 1)) for v in bids):
+            raise ValueError(f"operations[{index}].scope: invalid body ID")
+        if operation.get("new_body") is True:
+            raise ValueError(f"operations[{index}].scope: scope cannot be combined with new_body")
     validate_linear_pattern_leaders(dumped)
 
     def finite(x):
