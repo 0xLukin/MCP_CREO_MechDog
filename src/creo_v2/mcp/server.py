@@ -1,0 +1,260 @@
+"""Ultra-thin MCP 2.x server adapter (9 Phase-1 production tools + 2 MCP Resources, <=12,800 chars schema)."""
+
+from __future__ import annotations
+
+import base64
+import json
+from typing import Any
+
+from mcp import types
+from mcp.server.mcpserver import MCPServer
+
+from creo_v2.application import encode_preview_jpeg
+from creo_v2.domain.errors import ActionableError, CreoV2Error, ErrorCode
+from creo_v2.domain.models import MaterialProfile, ModelType, PartProfile, SurfaceFinish
+from creo_v2.mcp.bootstrap import AppContainer, build_container
+from creo_v2.mcp.guides import (
+    format_guide_response,
+    get_guide_text,
+    serialize_session_snapshot_resource,
+)
+
+
+def _ok_result(
+    payload: dict[str, Any], *, image_bytes: bytes | None = None, image_mime: str = "image/jpeg"
+) -> types.CallToolResult:
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    blocks: list[types.ContentBlock] = [types.TextContent(type="text", text=text)]
+    if image_bytes:
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        blocks.append(types.ImageContent(type="image", data=b64, mime_type=image_mime))
+    return types.CallToolResult(content=blocks, structured_content=payload, is_error=False)
+
+
+def _err_result(exc: Exception) -> types.CallToolResult:
+    env = (
+        exc.to_envelope()
+        if isinstance(exc, CreoV2Error)
+        else ActionableError(
+            code=ErrorCode.UNKNOWN_OUTCOME, stage="mcp", message=str(exc) or exc.__class__.__name__
+        ).to_envelope()
+    )
+    text = json.dumps(env, ensure_ascii=False, separators=(",", ":"))
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=text)], structured_content=env, is_error=True
+    )
+
+
+def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
+    """Create the thin Creo-MCP v2 server with Phase 1 core tools and 2 MCP Resources."""
+    app = container or build_container()
+    server = MCPServer(
+        name="creo-mcp-v2",
+        instructions=(
+            "Creo 12.4 AI-Native CAD & plastic toy reverse-engineering MCP v2. "
+            "Read creo://guide/{topic} or call creo_guide before writing complex DSL."
+        ),
+    )
+
+    @server.resource(
+        "creo://guide/{topic}", name="creo_guide_resource",
+        description="On-demand syntax/process/tolerance/macro/SOP/Astra prompt guides.", mime_type="text/markdown",
+    )
+    def guide_resource(topic: str) -> str:
+        return get_guide_text(topic)
+
+    @server.resource(
+        "creo://session/snapshot", name="creo_session_snapshot",
+        description="Lightweight Creo 12.4 session & daemon health snapshot.", mime_type="application/json",
+    )
+    def session_snapshot_resource() -> str:
+        return serialize_session_snapshot_resource(app.inspect_svc.session_snapshot().model_dump(mode="json"))
+
+    @server.tool(
+        name="creo_session",
+        description="Manage Creo 12.4 session & warm daemon (status|list|open|close|erase|purge|restart_daemon). Zero disk writes.",
+        annotations=types.ToolAnnotations(idempotent_hint=True),
+    )
+    def creo_session(action: str = "status", target: str | None = None, work_dir: str | None = None) -> types.CallToolResult:
+        try:
+            return _ok_result(app.inspect_svc.session(action, target=target, work_dir=work_dir))
+        except Exception as exc:
+            return _err_result(exc)
+
+    @server.tool(
+        name="creo_inspect",
+        description="Zero-disk-write model inspection (summary|tree|topology|mass|interference) with revision, state_hash & Selector v2 anchors.",
+        annotations=types.ToolAnnotations(read_only_hint=True, idempotent_hint=True),
+    )
+    def creo_inspect(
+        target: str, level: str = "summary", filter: dict[str, Any] | None = None,
+        near: dict[str, Any] | None = None, page: int = 1, limit: int = 50,
+    ) -> types.CallToolResult:
+        try:
+            return _ok_result(
+                app.inspect_svc.inspect(target=target, level=level, filter_spec=filter, near=near, page=page, limit=limit)
+            )
+        except Exception as exc:
+            return _err_result(exc)
+
+    @server.tool(
+        name="creo_render",
+        description="Render single, six_views collage, clean 3D section, or reference compare; returns compact JSON + <150KB ImageContent.",
+        annotations=types.ToolAnnotations(read_only_hint=True, idempotent_hint=True),
+    )
+    def creo_render(
+        target: str, mode: str = "single", section_planes: list[dict[str, Any]] | None = None,
+        exclude_parts: list[str] | None = None, reference_image: str | None = None, inline_image: bool = True,
+    ) -> types.CallToolResult:
+        try:
+            out = app.render_svc.render(
+                target=target, mode=mode, section_planes=section_planes,
+                exclude_parts=exclude_parts, reference_image=reference_image, inline_image=inline_image,
+            )
+            return _ok_result(out.payload, image_bytes=out.image_bytes, image_mime=out.image_mime)
+        except Exception as exc:
+            return _err_result(exc)
+
+    @server.tool(
+        name="creo_model",
+        description="Atomic part create/edit transaction with offline DSL/plastic pre-check, idempotency, light checkpoint & auto-rollback.",
+        annotations=types.ToolAnnotations(destructive_hint=False, idempotent_hint=False),
+    )
+    def creo_model(
+        target: str, ops: list[dict[str, Any]] | str, create: bool = False, model_type: ModelType | None = None,
+        part_profile: PartProfile = "thin_shell", material_profile: MaterialProfile = "ABS",
+        surface_finish: SurfaceFinish = "spark_erode", expected_revision: int | None = None,
+        idempotency_key: str | None = None, dry_run: bool = False, verify: dict[str, Any] | None = None,
+    ) -> types.CallToolResult:
+        try:
+            res = app.model_tx_svc.execute_model_tx(
+                target=target, ops=ops, create=create, model_type=model_type, part_profile=part_profile,
+                material_profile=material_profile, surface_finish=surface_finish,
+                expected_revision=expected_revision, idempotency_key=idempotency_key,
+                dry_run=dry_run, verify=verify,
+            )
+            img = encode_preview_jpeg(res["preview_path"]) if isinstance(res.get("preview_path"), str) else None
+            return _ok_result(res, image_bytes=img)
+        except Exception as exc:
+            return _err_result(exc)
+
+    @server.tool(
+        name="creo_assemble",
+        description="Atomic multi-level assembly (default|csys|mate|align|pin|slider), mating_pairs check, 3-tier interference & kinematic_sweep.",
+        annotations=types.ToolAnnotations(destructive_hint=False, idempotent_hint=False),
+    )
+    def creo_assemble(
+        target: str, actions: list[dict[str, Any]] | None = None, create: bool = False,
+        expected_revision: int | None = None, idempotency_key: str | None = None,
+        check_interference: bool = True, interference_allowlist: list[dict[str, Any]] | None = None,
+        verify_mating_pairs: list[str] | None = None, kinematic_sweep: dict[str, Any] | None = None,
+    ) -> types.CallToolResult:
+        try:
+            return _ok_result(
+                app.assemble_svc.execute_assemble(
+                    target=target, actions=actions, create=create, expected_revision=expected_revision,
+                    idempotency_key=idempotency_key, check_interference=check_interference,
+                    interference_allowlist=interference_allowlist, verify_mating_pairs=verify_mating_pairs,
+                    kinematic_sweep=kinematic_sweep,
+                )
+            )
+        except Exception as exc:
+            return _err_result(exc)
+
+    @server.tool(
+        name="creo_dfm",
+        description="Fast C++ BVH+ShrinkingSphere DFM audit (draft/shutoff/wall/hotspot/thin-steel) with optional <150KB pseudocolor heatmap.",
+        annotations=types.ToolAnnotations(read_only_hint=True, idempotent_hint=True),
+    )
+    def creo_dfm(
+        target: str, main_pull_dir: list[float], slider_dirs: list[list[float]] | None = None,
+        material: MaterialProfile = "ABS", nominal_wall_mm: float | None = None,
+        surface_finish: SurfaceFinish = "spark_erode", shutoff_check: bool = True,
+        shutoff_selectors: list[dict[str, Any]] | None = None,
+        interference_allowlist: list[dict[str, Any]] | None = None, render_heatmap: bool = False,
+    ) -> types.CallToolResult:
+        try:
+            out = app.dfm_svc.audit(
+                target=target, main_pull_dir=main_pull_dir, slider_dirs=slider_dirs,
+                material=material, nominal_wall_mm=nominal_wall_mm, surface_finish=surface_finish,
+                shutoff_check=shutoff_check, shutoff_selectors=shutoff_selectors,
+                interference_allowlist=interference_allowlist, render_heatmap=render_heatmap,
+            )
+            return _ok_result(out.payload, image_bytes=out.image_bytes, image_mime=out.image_mime)
+        except Exception as exc:
+            return _err_result(exc)
+
+    @server.tool(
+        name="creo_guide",
+        description="On-demand reference for dsl_ops|selector_v2|plastic_process|tolerance_table|toy_macros|error_recovery|sop|astra_prompt.",
+        annotations=types.ToolAnnotations(read_only_hint=True, idempotent_hint=True),
+    )
+    def creo_guide(topic: str, op_name: str | None = None) -> types.CallToolResult:
+        try:
+            return _ok_result(format_guide_response(topic, op_name=op_name))
+        except Exception as exc:
+            return _err_result(exc)
+
+    @server.tool(
+        name="creo_reverse",
+        description="Zero-Creo reverse engineering (video_ingest|image_trace|caliper_blueprint|mesh_align|mesh_slice|fit_feedback).",
+        annotations=types.ToolAnnotations(idempotent_hint=False),
+    )
+    def creo_reverse(mode: str, inputs: dict[str, Any]) -> types.CallToolResult:
+        try:
+            return _ok_result(app.reverse_svc.run(mode=mode, inputs=inputs))
+        except Exception as exc:
+            return _err_result(exc)
+
+    @server.tool(
+        name="creo_export",
+        description="Export CAD (step|parasolid|stl|3mf|pdf|dxf) or 5-in-1 factory_package (hard-blocked if critical dims unverified).",
+        annotations=types.ToolAnnotations(idempotent_hint=True),
+    )
+    def creo_export(
+        target: str, output_dir: str, mode: str = "single", formats: list[str] | None = None,
+        roundtrip_verify: bool = True, sla_preset: dict[str, Any] | None = None,
+        bom_metadata: dict[str, Any] | None = None, bom_source_assembly: str | None = None,
+    ) -> types.CallToolResult:
+        try:
+            return _ok_result(
+                app.export_svc.export(
+                    target=target, output_dir=output_dir, mode=mode, formats=formats,
+                    roundtrip_verify=roundtrip_verify, sla_preset=sla_preset,
+                    bom_metadata=bom_metadata, bom_source_assembly=bom_source_assembly,
+                )
+            )
+        except Exception as exc:
+            return _err_result(exc)
+
+    @server.tool(
+        name="creo_job",
+        description="Track async jobs promoted after 25s sync budget (action: status|wait|cancel).",
+        annotations=types.ToolAnnotations(read_only_hint=True, idempotent_hint=True),
+    )
+    def creo_job(action: str, job_id: str) -> types.CallToolResult:
+        try:
+            if action == "status":
+                res = app.jobs.get_status(job_id)
+            elif action == "wait":
+                res = app.jobs.wait_job(job_id)
+            elif action == "cancel":
+                res = app.jobs.cancel_job(job_id)
+            else:
+                raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Invalid job action '{action}'. Allowed: status, wait, cancel.", stage="job")
+            return _ok_result(res)
+        except Exception as exc:
+            return _err_result(exc)
+
+    @server.tool(
+        name="creo_recover",
+        description="Recover UNKNOWN_OUTCOME locks & maintenance (inspect_lock|reconcile_accept|reconcile_rollback|rebuild_worker|setup_callback).",
+        annotations=types.ToolAnnotations(destructive_hint=True),
+    )
+    def creo_recover(action: str, target: str | None = None, apply: bool = False) -> types.CallToolResult:
+        try:
+            return _ok_result(app.recover_svc.recover(action=action, target=target, apply=apply))
+        except Exception as exc:
+            return _err_result(exc)
+
+    return server

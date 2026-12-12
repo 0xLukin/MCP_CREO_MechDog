@@ -8,6 +8,34 @@ dynamic = ["version"]
 description = "Local Creo Toolkit MCP service, installed from a source checkout"
 requires-python = ">=3.12"
 license = "MIT"
+dependencies = [
+    "mcp>=2.0,<3.0",
+    "pydantic>=2.7",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+re = [
+    "trimesh",
+    "scipy",
+    "pillow",
+    "opencv-python-headless",
+    "numpy",
+]
+media-api = [
+    "openai",
+    "httpx",
+]
+dev = [
+    "pytest",
+    "pytest-cov",
+    "ruff",
+    "mypy",
+    "types-PyYAML",
+]
+
+[project.scripts]
+creo-mcp-v2 = "creo_v2.__main__:main"
 
 [tool.setuptools]
 packages = [
@@ -19,9 +47,19 @@ packages = [
     "creo_mechdog.server_parts",
     "creo_mechdog.bridge_parts",
     "creo_mechdog.capabilities_parts",
+    "creo_v2",
+    "creo_v2.domain",
+    "creo_v2.compiler",
+    "creo_v2.ports",
+    "creo_v2.application",
+    "creo_v2.adapters",
+    "creo_v2.adapters.native_pipe",
+    "creo_v2.adapters.workspace",
+    "creo_v2.adapters.reverse_ext",
+    "creo_v2.mcp",
 ]
 py-modules = ["version", "schema", "airfoil", "profile_checks", "bridge", "seeds", "capabilities"]
-package-dir = {creo_mechdog = "src/creo_mechdog"}
+package-dir = {"creo_mechdog" = "src/creo_mechdog", "creo_v2" = "src/creo_v2"}
 
 [tool.setuptools.dynamic]
 version = {attr = "version.VERSION"}
@@ -61,3 +99,7 @@ exclude = [
     "docs/validation/2026-10-15_CREO_0.3.0_旧版ToolkitSDK原生编译失败.md",
     "docs/validation/feedback-2026-10-16/2026-10-16常驻回调注册负担与版本发现缺口.md",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests/v2"]
