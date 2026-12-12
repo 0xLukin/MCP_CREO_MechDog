@@ -67,6 +67,14 @@ NATIVE_TUS = (
     "feature_state.cpp",
     "operation_guard.cpp",
     "worker_daemon.cpp",
+    "v2_inspect.cpp",
+    "v2_export.cpp",
+    "v2_render.cpp",
+    "v2_exec.cpp",
+    "v2_phase2_part.cpp",
+    "v2_assemble.cpp",
+    "v2_kinematics.cpp",
+    "v2_dfm.cpp",
     "drawing.cpp",
     "worker.cpp",
 )
@@ -182,6 +190,19 @@ def build_native(
     if generated.returncode:
         raise RuntimeError(
             f"SDK constant generation failed; see {build / 'generate_constants.log'}"
+        )
+    with (build / "gen_feat_types.log").open("wb") as log:
+        feat_gen = subprocess.run(
+            [sys.executable, str(runtime.root / "tools/gen_feat_types.py")],
+            cwd=runtime.root,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            timeout=30,
+            creationflags=runtime.hidden_flags,
+        )
+    if feat_gen.returncode:
+        raise RuntimeError(
+            f"ProFeatType table generation failed; see {build / 'gen_feat_types.log'}"
         )
     # Repository-native text dependencies hash CRLF→LF-normalized content so a
     # line-ending-only change never invalidates the build or the registered

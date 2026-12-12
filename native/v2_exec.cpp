@@ -1,0 +1,1829 @@
+// v2_exec.cpp - Fast write transaction executor (v2_exec_plan):
+// Reuses battle-tested Pro/TOOLKIT feature kernels via execute_operation(),
+// bridges Selector v2 against in-memory ModelTopologyCache, enforces create anti-overwrite
+// and template cleanup, and verifies save+reload via lightweight geometry fingerprint (<2s).
+#include "pch.h"
+#include "v2_context.h"
+#include "generic_internal.h"
+#include "operation_guard.h"
+#include "preview.h"
+#include <ProReplace.h>
+
+#include <cmath>
+#include <filesystem>
+
+namespace creov2 {
+
+namespace {
+
+struct SelectorFailure : public std::runtime_error {
+    std::string code; // SELECTOR_AMBIGUOUS | SELECTOR_NOT_FOUND
+    J candidates;
+    std::string fix_hint;
+
+    SelectorFailure(std::string c, std::string msg, J cand, std::string hint)
+        : std::runtime_error(std::move(msg)),
+          code(std::move(c)),
+          candidates(std::move(cand)),
+          fix_hint(std::move(hint)) {
+    }
+};
+
+struct ScopedLegacyReset {
+    ScopedLegacyReset() {
+        board_log = nullptr;
+        reset_generic_job_state();
+    }
+    ~ScopedLegacyReset() {
+        board_log = nullptr;
+        reset_generic_job_state();
+    }
+};
+
+// Map user-friendly datum plane names ("TOP", "FRONT", "RIGHT", "XY", "XZ", "YZ")
+// to canonical native sketch plane string ("XY", "XZ", "YZ").
+std::string canonical_plane_str(const std::string &raw) {
+    std::string up = raw;
+    std::transform(up.begin(), up.end(), up.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    if (up == "XY" || up == "FRONT")
+        return "XY";
+    if (up == "XZ" || up == "TOP")
+        return "XZ";
+    if (up == "YZ" || up == "RIGHT")
+        return "YZ";
+    return up;
+}
+
+// Return canonical pull axis datum reference from a pull_dir 3-vector or plane name.
+J pull_dir_to_datum_ref(const J &op) {
+    if (op.contains("neutral_plane") && op["neutral_plane"].is_object())
+        return op["neutral_plane"];
+    if (op.contains("pull_dir") && op["pull_dir"].is_array() && op["pull_dir"].size() == 3) {
+        double vx = std::fabs(op["pull_dir"][0].get<double>());
+        double vy = std::fabs(op["pull_dir"][1].get<double>());
+        double vz = std::fabs(op["pull_dir"][2].get<double>());
+        std::string axis = "z";
+        if (vx >= vy && vx >= vz)
+            axis = "x";
+        else if (vy >= vx && vy >= vz)
+            axis = "y";
+        return J{{"kind", "datum_plane"}, {"axis", axis}};
+    }
+    if (op.contains("plane") && op["plane"].is_string()) {
+        std::string p = canonical_plane_str(op["plane"].get<std::string>());
+        std::string axis = (p == "YZ") ? "x" : (p == "XZ") ? "y" : "z";
+        return J{{"kind", "datum_plane"}, {"axis", axis}};
+    }
+    return J{{"kind", "datum_plane"}, {"axis", "z"}};
+}
+
+// Resolve a Selector v2 object (or bare {id, at_revision}) against current `board`
+// using the fast in-memory ModelTopologyCache. Returns native ref dicts [{kind, id}, ...].
+J resolve_selector_v2(DaemonSessionState &session, ProMdl mdl, const J &sel,
+                      const std::string &default_select = "face") {
+    if (!sel.is_object())
+        throw std::runtime_error("Selector must be a JSON object");
+
+    // Pass through already-native ref {kind: "surface"|"edge"|"datum_plane", ...}
+    if (sel.contains("kind") && !sel.contains("select"))
+        return J::array({sel});
+
+    // Bare ID fast-path {id: N, at_revision: R}
+    if (sel.contains("id") && sel["id"].is_number_integer() && !sel.contains("select")) {
+        std::string kind = (default_select == "edge") ? "edge" : "surface";
+        return J::array({J{{"kind", kind}, {"id", sel["id"].get<int>()}}});
+    }
+
+    const std::string select_kind = sel.value("select", default_select);
+    const J where = sel.contains("where") && sel["where"].is_object() ? sel["where"] : J::object();
+    const std::string cardinality = sel.value("cardinality", "one");
+    const int expected_count = sel.contains("expected_count") && sel["expected_count"].is_number_integer()
+                                   ? sel["expected_count"].get<int>()
+                                   : -1;
+
+    // Resolve optional feature filter (@label -> feature_id via aliases)
+    int filter_feat_id = -1;
+    std::string filter_feat_name;
+    if (where.contains("feature") && where["feature"].is_string()) {
+        std::string fref = where["feature"].get<std::string>();
+        if (!fref.empty() && fref[0] == '@')
+            fref = fref.substr(1);
+        if (const J *ae = alias_entry(fref)) {
+            filter_feat_id = ae->at("feature_id").get<int>();
+        } else {
+            filter_feat_name = fref;
+            std::transform(filter_feat_name.begin(), filter_feat_name.end(),
+                           filter_feat_name.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        }
+    }
+
+    const std::string role = where.value("role", "");
+    const std::string curve_type = where.value("curve_type", "");
+    const double tol_mm = where.value("tol_mm", 0.05);
+    const double tol_deg = where.value("tol_deg", 2.0);
+    const double cos_tol = std::cos(tol_deg * 3.14159265358979323846 / 180.0);
+
+    bool has_normal = where.contains("normal") && where["normal"].is_array() && where["normal"].size() == 3;
+    double wn[3] = {0, 0, 0};
+    if (has_normal) {
+        for (int k = 0; k < 3; ++k) wn[k] = where["normal"][k].get<double>();
+        double nl = std::sqrt(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]);
+        if (nl > 1e-9)
+            for (int k = 0; k < 3; ++k) wn[k] /= nl;
+    }
+
+    bool has_point = where.contains("point") && where["point"].is_array() && where["point"].size() == 3;
+    double wp[3] = {0, 0, 0};
+    if (has_point) {
+        for (int k = 0; k < 3; ++k) wp[k] = where["point"][k].get<double>();
+    }
+
+    bool has_bbox = where.contains("bbox") && where["bbox"].is_object() &&
+                    where["bbox"].contains("min") && where["bbox"].contains("max");
+    double bmin[3] = {}, bmax[3] = {};
+    if (has_bbox) {
+        for (int k = 0; k < 3; ++k) {
+            bmin[k] = where["bbox"]["min"][k].get<double>() - tol_mm;
+            bmax[k] = where["bbox"]["max"][k].get<double>() + tol_mm;
+        }
+    }
+
+    bool has_radius = where.contains("radius_mm") && where["radius_mm"].is_number();
+    double want_radius = has_radius ? where["radius_mm"].get<double>() : 0.0;
+
+    // Parse area_mm2 (range [lo, hi] or scalar) for face selector
+    bool has_area = false;
+    double area_lo = 0.0, area_hi = 0.0;
+    if (where.contains("area_mm2")) {
+        const double area_tol = std::max(tol_mm, 0.05);
+        if (where["area_mm2"].is_array() && where["area_mm2"].size() == 2) {
+            has_area = true;
+            area_lo = where["area_mm2"][0].get<double>() - area_tol;
+            area_hi = where["area_mm2"][1].get<double>() + area_tol;
+        } else if (where["area_mm2"].is_number()) {
+            has_area = true;
+            double v = where["area_mm2"].get<double>();
+            area_lo = v - area_tol;
+            area_hi = v + area_tol;
+        }
+    }
+
+    // Parse length_mm (range [lo, hi] or scalar) for edge selector
+    bool has_length = false;
+    double len_lo = 0.0, len_hi = 0.0;
+    if (where.contains("length_mm")) {
+        if (where["length_mm"].is_array() && where["length_mm"].size() == 2) {
+            has_length = true;
+            len_lo = where["length_mm"][0].get<double>() - tol_mm;
+            len_hi = where["length_mm"][1].get<double>() + tol_mm;
+        } else if (where["length_mm"].is_number()) {
+            has_length = true;
+            double v = where["length_mm"].get<double>();
+            len_lo = v - tol_mm;
+            len_hi = v + tol_mm;
+        }
+    }
+
+    // Parse adjacent_normals ([[nx,ny,nz], ...] or single [nx,ny,nz]) for edge selector
+    std::vector<std::array<double, 3>> req_adj_normals;
+    if (where.contains("adjacent_normals") && where["adjacent_normals"].is_array() &&
+        !where["adjacent_normals"].empty()) {
+        const J &an = where["adjacent_normals"];
+        auto push_norm = [&](const J &v) {
+            if (v.is_array() && v.size() == 3 && v[0].is_number() && v[1].is_number() &&
+                v[2].is_number()) {
+                std::array<double, 3> n = {v[0].get<double>(), v[1].get<double>(),
+                                           v[2].get<double>()};
+                double nl = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                if (nl > 1e-9) {
+                    n[0] /= nl;
+                    n[1] /= nl;
+                    n[2] /= nl;
+                    req_adj_normals.push_back(n);
+                }
+            }
+        };
+        if (an[0].is_number())
+            push_norm(an);
+        else {
+            for (const auto &item : an)
+                push_norm(item);
+        }
+    }
+
+    // Build / hit in-memory topology cache using lightweight key (skip heavy mass/deps/tess/edges unless needed!)
+    const bool need_tess = (role == "inner" || role == "outer" || !filter_feat_name.empty());
+    const bool need_edges = (select_kind == "edge");
+    const bool need_area = has_area;
+    std::string light_key;
+    if (need_tess) {
+        light_key = compute_fast_summary(mdl, &session).state_hash;
+    } else {
+        int *fids = nullptr;
+        ProFeatStatus *fsts = nullptr;
+        int nf = 0;
+        ProArrayAlloc(0, sizeof(int), 1, reinterpret_cast<ProArray *>(&fids));
+        ProArrayAlloc(0, sizeof(ProFeatStatus), 1, reinterpret_cast<ProArray *>(&fsts));
+        if (ProSolidFeatstatusGet(static_cast<ProSolid>(mdl), &fids, &fsts, &nf) == PRO_TK_NO_ERROR)
+            light_key = "light_" + std::to_string(nf) + "_" + (nf > 0 ? std::to_string(fids[nf - 1]) : "0");
+        else
+            light_key = "light_fallback";
+        if (fids) ProArrayFree(reinterpret_cast<ProArray *>(&fids));
+        if (fsts) ProArrayFree(reinterpret_cast<ProArray *>(&fsts));
+    }
+    bool cache_hit = false;
+    auto topo = get_or_build_topology(session, mdl, light_key, cache_hit, need_tess, need_edges, 0,
+                                      nullptr, need_area);
+
+    // Detect extrusion/pull axis for role=top|bottom|side (works on both XY->Z and XZ->Y sketches!)
+    // Default model convention: if global_bbox spans Z, Z is up; if sketch was on XZ, check which axis matches.
+    auto bbox_overlap = [&](const Aabb3 &b) {
+        if (!has_bbox)
+            return true;
+        for (int k = 0; k < 3; ++k) {
+            if (b.hi[k] < bmin[k] || b.lo[k] > bmax[k])
+                return false;
+        }
+        return true;
+    };
+
+    if (select_kind == "face") {
+        // Determine primary height axis from feature or model (default Z, or Y if planar extrude along Y)
+        int up_axis = 2;
+        if (topo->global_bbox.valid()) {
+            // Check if any face has normal along Z vs Y
+            bool has_z_planes = false;
+            for (const auto &sf : topo->surfaces) {
+                if (sf.has_normal && std::fabs(sf.normal[2]) > 0.95) {
+                    has_z_planes = true;
+                    break;
+                }
+            }
+            if (!has_z_planes)
+                up_axis = 1;
+        }
+
+        struct ScoredFace {
+            const TopoSurface *sf;
+            double score;
+        };
+        std::vector<ScoredFace> matches;
+        std::vector<ScoredFace> near_misses;
+
+        for (const auto &sf : topo->surfaces) {
+            bool ok = true;
+            double penalty = 0.0;
+
+            if (filter_feat_id >= 0 && sf.feature_id != filter_feat_id)
+                ok = false;
+            if (!filter_feat_name.empty()) {
+                std::string up_fn = sf.feature_name;
+                std::transform(up_fn.begin(), up_fn.end(), up_fn.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                if (up_fn != filter_feat_name)
+                    ok = false;
+            }
+            if (!role.empty()) {
+                bool role_ok = false;
+                if (role == "inner") {
+                    role_ok = sf.is_inner || sf.role == "inner";
+                } else if (role == "outer") {
+                    role_ok = !sf.is_inner && sf.role != "inner";
+                } else {
+                    role_ok = (sf.role == role);
+                    if (!role_ok && sf.has_normal && topo->global_bbox.valid()) {
+                        if (role == "top")
+                            role_ok = sf.normal[up_axis] > 0.95 &&
+                                      std::fabs(sf.bbox.hi[up_axis] - topo->global_bbox.hi[up_axis]) <=
+                                          std::max(tol_mm, 0.1);
+                        else if (role == "bottom")
+                            role_ok = sf.normal[up_axis] < -0.95 &&
+                                      std::fabs(sf.bbox.lo[up_axis] - topo->global_bbox.lo[up_axis]) <=
+                                          std::max(tol_mm, 0.1);
+                        else if (role == "side")
+                            role_ok = std::fabs(sf.normal[up_axis]) < 0.25;
+                    }
+                }
+                if (!role_ok)
+                    ok = false;
+            }
+            if (has_normal) {
+                if (!sf.has_normal) {
+                    ok = false;
+                } else {
+                    double d = sf.normal[0] * wn[0] + sf.normal[1] * wn[1] + sf.normal[2] * wn[2];
+                    if (d < cos_tol) {
+                        ok = false;
+                        penalty += (1.0 - d) * 10.0;
+                    }
+                }
+            }
+            if (has_point) {
+                double d = std::sqrt(sf.bbox.dist_sq_to_point(wp[0], wp[1], wp[2]));
+                penalty += d;
+                if (d > std::max(tol_mm, 0.5))
+                    ok = false;
+            }
+            if (!bbox_overlap(sf.bbox))
+                ok = false;
+            if (has_radius && std::fabs(sf.radius_mm - want_radius) > tol_mm)
+                ok = false;
+            if (has_area && (sf.area_mm2 < area_lo || sf.area_mm2 > area_hi)) {
+                ok = false;
+                double a_mid = 0.5 * (area_lo + area_hi);
+                penalty += std::fabs(sf.area_mm2 - a_mid) * 0.01;
+            }
+
+            if (ok)
+                matches.push_back({&sf, penalty});
+            else
+                near_misses.push_back({&sf, penalty + 1.0});
+        }
+
+        auto face_cand = [](const TopoSurface &sf) -> J {
+            J c = {{"id", sf.id},
+                   {"feature", sf.feature_name},
+                   {"role", sf.role},
+                   {"area_mm2", std::round(sf.area_mm2 * 100.0) / 100.0},
+                   {"point", {sf.bbox.center(0), sf.bbox.center(1), sf.bbox.center(2)}}};
+            if (sf.has_normal)
+                c["normal"] = {sf.normal[0], sf.normal[1], sf.normal[2]};
+            return c;
+        };
+
+        if (matches.empty()) {
+            std::sort(near_misses.begin(), near_misses.end(),
+                      [](const ScoredFace &a, const ScoredFace &b) { return a.score < b.score; });
+            J cands = J::array();
+            for (size_t i = 0; i < near_misses.size() && i < 3; ++i)
+                cands.push_back(face_cand(*near_misses[i].sf));
+            throw SelectorFailure("SELECTOR_NOT_FOUND",
+                                  "No face matched Selector v2 criteria.", std::move(cands),
+                                  "Relax tol_mm/tol_deg or inspect available faces via creo_inspect(level='topology').");
+        }
+        if ((cardinality == "one" && matches.size() > 1) ||
+            (expected_count >= 0 && static_cast<int>(matches.size()) != expected_count)) {
+            J cands = J::array();
+            for (size_t i = 0; i < matches.size() && i < 5; ++i)
+                cands.push_back(face_cand(*matches[i].sf));
+            throw SelectorFailure(
+                "SELECTOR_AMBIGUOUS",
+                "Selector matched " + std::to_string(matches.size()) +
+                    " faces, violating cardinality/expected_count constraint.",
+                std::move(cands),
+                "Add point, bbox, normal, or change cardinality to 'many' to disambiguate.");
+        }
+        J out = J::array();
+        for (const auto &m : matches)
+            out.push_back({{"kind", "surface"}, {"id", m.sf->id}});
+        return out;
+    }
+
+    if (select_kind == "edge") {
+        struct ScoredEdge {
+            const TopoEdge *te;
+            double score;
+        };
+        std::vector<ScoredEdge> matches;
+        std::vector<ScoredEdge> near_misses;
+
+        const double z_hi = topo->global_bbox.hi[2];
+        const double z_lo = topo->global_bbox.lo[2];
+        const double z_tol = std::max(tol_mm, 0.15);
+
+        for (const auto &te : topo->edges) {
+            bool ok = true;
+            double penalty = 0.0;
+
+            if (filter_feat_id >= 0 && te.feature_id != filter_feat_id &&
+                te.adj_feat_ids[0] != filter_feat_id && te.adj_feat_ids[1] != filter_feat_id)
+                ok = false;
+            if (!curve_type.empty() && te.curve_type != curve_type)
+                ok = false;
+            if (!role.empty() && topo->global_bbox.valid()) {
+                if (role == "top") {
+                    if (std::fabs(te.bbox.lo[2] - z_hi) > z_tol ||
+                        std::fabs(te.bbox.hi[2] - z_hi) > z_tol)
+                        ok = false;
+                } else if (role == "bottom") {
+                    if (std::fabs(te.bbox.lo[2] - z_lo) > z_tol ||
+                        std::fabs(te.bbox.hi[2] - z_lo) > z_tol)
+                        ok = false;
+                } else if (role == "side") {
+                    // Vertical/side edges span between bottom and top
+                    if ((te.bbox.hi[2] - te.bbox.lo[2]) < 0.2)
+                        ok = false;
+                }
+            }
+            if (has_point) {
+                double d = std::sqrt(te.bbox.dist_sq_to_point(wp[0], wp[1], wp[2]));
+                penalty += d;
+                if (d > std::max(tol_mm, 0.5))
+                    ok = false;
+            }
+            if (!bbox_overlap(te.bbox))
+                ok = false;
+            if (has_radius && std::fabs(te.radius_mm - want_radius) > tol_mm)
+                ok = false;
+            if (has_length && (te.length_mm < len_lo || te.length_mm > len_hi)) {
+                ok = false;
+                double l_mid = 0.5 * (len_lo + len_hi);
+                penalty += std::fabs(te.length_mm - l_mid);
+            }
+            if (!req_adj_normals.empty()) {
+                auto dot_adj = [&](int slot, const std::array<double, 3> &rn) -> double {
+                    if (slot < 0 || slot > 1 || !te.adj_has_normal[slot])
+                        return -2.0;
+                    return te.adj_normals[slot][0] * rn[0] + te.adj_normals[slot][1] * rn[1] +
+                           te.adj_normals[slot][2] * rn[2];
+                };
+                if (req_adj_normals.size() == 1) {
+                    double d0 = dot_adj(0, req_adj_normals[0]);
+                    double d1 = dot_adj(1, req_adj_normals[0]);
+                    double best_d = std::max(d0, d1);
+                    if (best_d < cos_tol) {
+                        ok = false;
+                        penalty += (1.0 - std::max(-1.0, best_d)) * 10.0;
+                    }
+                } else if (req_adj_normals.size() == 2) {
+                    double d00 = dot_adj(0, req_adj_normals[0]);
+                    double d11 = dot_adj(1, req_adj_normals[1]);
+                    double d01 = dot_adj(0, req_adj_normals[1]);
+                    double d10 = dot_adj(1, req_adj_normals[0]);
+                    bool match_direct = (d00 >= cos_tol && d11 >= cos_tol);
+                    bool match_swap = (d01 >= cos_tol && d10 >= cos_tol);
+                    if (!match_direct && !match_swap) {
+                        ok = false;
+                        double p1 = (1.0 - std::max(-1.0, d00)) + (1.0 - std::max(-1.0, d11));
+                        double p2 = (1.0 - std::max(-1.0, d01)) + (1.0 - std::max(-1.0, d10));
+                        penalty += std::min(p1, p2) * 10.0;
+                    }
+                } else {
+                    // A manifold edge has at most 2 adjacent faces
+                    ok = false;
+                    penalty += 20.0;
+                }
+            }
+
+            if (ok)
+                matches.push_back({&te, penalty});
+            else
+                near_misses.push_back({&te, penalty + 1.0});
+        }
+
+        auto edge_cand = [](const TopoEdge &te) -> J {
+            J adj = J::array();
+            for (int k = 0; k < 2; ++k) {
+                if (te.adj_has_normal[k]) {
+                    adj.push_back({std::round(te.adj_normals[k][0] * 1000.0) / 1000.0,
+                                   std::round(te.adj_normals[k][1] * 1000.0) / 1000.0,
+                                   std::round(te.adj_normals[k][2] * 1000.0) / 1000.0});
+                }
+            }
+            J c = {{"id", te.id},
+                   {"curve_type", te.curve_type},
+                   {"length_mm", std::round(te.length_mm * 100.0) / 100.0},
+                   {"point", {te.midpoint[0], te.midpoint[1], te.midpoint[2]}},
+                   {"feature_id", te.feature_id}};
+            if (!adj.empty())
+                c["adjacent_normals"] = std::move(adj);
+            return c;
+        };
+
+        if (matches.empty()) {
+            std::sort(near_misses.begin(), near_misses.end(),
+                      [](const ScoredEdge &a, const ScoredEdge &b) { return a.score < b.score; });
+            J cands = J::array();
+            for (size_t i = 0; i < near_misses.size() && i < 3; ++i)
+                cands.push_back(edge_cand(*near_misses[i].te));
+            throw SelectorFailure("SELECTOR_NOT_FOUND",
+                                  "No edge matched Selector v2 criteria.", std::move(cands),
+                                  "Adjust role/point/bbox or inspect edges with creo_inspect(level='topology').");
+        }
+        if ((cardinality == "one" && matches.size() > 1) ||
+            (expected_count >= 0 && static_cast<int>(matches.size()) != expected_count)) {
+            J cands = J::array();
+            for (size_t i = 0; i < matches.size() && i < 5; ++i)
+                cands.push_back(edge_cand(*matches[i].te));
+            throw SelectorFailure(
+                "SELECTOR_AMBIGUOUS",
+                "Selector matched " + std::to_string(matches.size()) +
+                    " edges, violating cardinality/expected_count constraint.",
+                std::move(cands),
+                "Add point/bbox to disambiguate or set cardinality='many'.");
+        }
+        J out = J::array();
+        for (const auto &m : matches)
+            out.push_back({{"kind", "edge"}, {"id", m.te->id}});
+        return out;
+    }
+
+    if (select_kind == "datum") {
+        std::string axis = where.value("axis", "z");
+        return J::array({J{{"kind", "datum_plane"}, {"axis", axis}}});
+    }
+
+    throw std::runtime_error("Unsupported Selector v2 select kind: " + select_kind);
+}
+
+// Normalize a CompiledOp ({op, label, params:{...}}) or flat op dict into a flat dict.
+J flatten_op(const J &raw_op, int op_index) {
+    J flat = raw_op;
+    if (flat.contains("params") && flat["params"].is_object()) {
+        J params = flat["params"];
+        flat.erase("params");
+        for (auto it = params.begin(); it != params.end(); ++it) {
+            if (!flat.contains(it.key()) || flat[it.key()].is_null())
+                flat[it.key()] = it.value();
+        }
+    }
+    if (!flat.contains("label") || flat["label"].is_null() ||
+        (flat["label"].is_string() && flat["label"].get<std::string>().empty())) {
+        flat["label"] = flat.value("op", "feat") + "_" + std::to_string(op_index + 1);
+    }
+    return flat;
+}
+
+// Build a native sketch op from compact profile spec ({type: rect|circle|polygon, ...}).
+J build_sketch_from_profile(const std::string &sk_label, const std::string &plane_str,
+                            const J &profile, double offset_mm = 0.0) {
+    J entities = J::array();
+    std::string ptype = profile.value("type", "rect");
+    if (ptype == "rect" || ptype == "rectangle") {
+        double w = profile.value("w", profile.value("width", 20.0));
+        double h = profile.value("h", profile.value("height", 20.0));
+        double cx = 0.0, cy = 0.0;
+        if (profile.contains("center") && profile["center"].is_array() &&
+            profile["center"].size() == 2) {
+            cx = profile["center"][0].get<double>();
+            cy = profile["center"][1].get<double>();
+        }
+        entities.push_back({
+            {"type", "rectangle"},
+            {"name", "rect_1"},
+            {"min", {cx - w / 2.0, cy - h / 2.0}},
+            {"max", {cx + w / 2.0, cy + h / 2.0}},
+        });
+    } else if (ptype == "circle") {
+        double r = profile.contains("diameter_mm")
+                       ? profile["diameter_mm"].get<double>() / 2.0
+                       : profile.value("r", profile.value("radius", 5.0));
+        J center = profile.contains("center") ? profile["center"] : J::array({0.0, 0.0});
+        entities.push_back({{"type", "circle"}, {"name", "circ_1"}, {"center", center}, {"radius", r}});
+    } else if (ptype == "ring") {
+        double r_out = profile.value("outer_r", profile.value("outer_diameter_mm", 8.0) * 0.5);
+        double r_in = profile.value("inner_r", profile.value("inner_diameter_mm", 4.0) * 0.5);
+        J center = profile.contains("center") ? profile["center"] : J::array({0.0, 0.0});
+        entities.push_back({{"type", "circle"}, {"name", "circ_outer"}, {"center", center}, {"radius", r_out}});
+        if (r_in > 1e-4 && r_in < r_out)
+            entities.push_back({{"type", "circle"}, {"name", "circ_inner"}, {"center", center}, {"radius", r_in}});
+    } else if ((ptype == "polygon" || ptype == "polyline") && profile.contains("points")) {
+        entities.push_back({{"type", "polyline"},
+                            {"name", "poly_1"},
+                            {"points", profile["points"]},
+                            {"closed", true}});
+    } else if (profile.contains("entities") && profile["entities"].is_array()) {
+        entities = profile["entities"];
+    } else {
+        throw std::runtime_error("Unsupported inline profile type: " + ptype);
+    }
+    J sk = {
+        {"op", "sketch"},
+        {"label", sk_label},
+        {"plane", plane_str},
+        {"offset", offset_mm},
+        {"dimensioning", "coordinates"},
+        {"entities", std::move(entities)},
+        {"constraints", J::array()},
+        {"dimensions", J::array()},
+    };
+    return sk;
+}
+
+// Cache principal datum plane surface IDs (axis 0=X, 1=Y, 2=Z) per model to avoid repeated walks.
+std::array<int, 3> get_principal_datum_sids(DaemonSessionState &session, ProMdl mdl) {
+    auto it = session.principal_planes_cache.find(mdl);
+    if (it != session.principal_planes_cache.end())
+        return it->second;
+
+    struct PrincipalPlanes {
+        ProMdl mdl = nullptr;
+        std::array<int, 3> sid = {-1, -1, -1};
+    } pp;
+    pp.mdl = mdl;
+    auto visit_dtm_cb = [](ProFeature *f, ProError st, ProAppData d) -> ProError {
+        if (st != PRO_TK_NO_ERROR)
+            return PRO_TK_NO_ERROR;
+        auto *p = static_cast<PrincipalPlanes *>(d);
+        ProFeattype ft = PRO_FEAT_FIRST_FEAT;
+        ProFeatStatus fs = PRO_FEAT_INVALID;
+        if (ProFeatureTypeGet(f, &ft) != PRO_TK_NO_ERROR || ft != PRO_FEAT_DATUM ||
+            ProFeatureStatusGet(f, &fs) != PRO_TK_NO_ERROR || fs != PRO_FEAT_ACTIVE)
+            return PRO_TK_NO_ERROR;
+        int sid = -1;
+        auto gcb = [](ProGeomitem *gi, ProError gst, ProAppData gd) -> ProError {
+            if (gst == PRO_TK_NO_ERROR && gi->type == PRO_SURFACE) {
+                *static_cast<int *>(gd) = gi->id;
+                return PRO_TK_USER_ABORT;
+            }
+            return PRO_TK_NO_ERROR;
+        };
+        ProFeatureGeomitemVisit(f, PRO_SURFACE, gcb, nullptr, &sid);
+        if (sid < 0)
+            return PRO_TK_NO_ERROR;
+        ProSurface s = nullptr;
+        if (ProSurfaceInit(static_cast<ProSolid>(p->mdl), sid, &s) == PRO_TK_NO_ERROR && s) {
+            ProGeomitemdata *gd = nullptr;
+            if (ProSurfaceDataGet(s, &gd) == PRO_TK_NO_ERROR && gd && gd->data.p_surface_data &&
+                gd->data.p_surface_data->type == PRO_SRF_PLANE) {
+                const auto &pl = gd->data.p_surface_data->srf_shape.plane;
+                if (std::fabs(pl.e3[0]) > 0.999 && p->sid[0] < 0)
+                    p->sid[0] = sid;
+                else if (std::fabs(pl.e3[1]) > 0.999 && p->sid[1] < 0)
+                    p->sid[1] = sid;
+                else if (std::fabs(pl.e3[2]) > 0.999 && p->sid[2] < 0)
+                    p->sid[2] = sid;
+            }
+            if (gd)
+                ProGeomitemdataFree(&gd);
+        }
+        return (p->sid[0] >= 0 && p->sid[1] >= 0 && p->sid[2] >= 0) ? PRO_TK_USER_ABORT
+                                                                     : PRO_TK_NO_ERROR;
+    };
+    ProSolidFeatVisit(static_cast<ProSolid>(mdl), visit_dtm_cb, nullptr, &pp);
+    if (pp.sid[0] >= 0 && pp.sid[1] >= 0 && pp.sid[2] >= 0)
+        session.principal_planes_cache[mdl] = pp.sid;
+    return pp.sid;
+}
+
+// Fast 1-feature inline extrude for rect/circle/polygon on principal XY/XZ/YZ datum planes.
+// Skips legacy 65x polyline sketch diagnostics while using identical verified Pro/TOOLKIT trees.
+bool try_fast_inline_extrude(DaemonSessionState &session, const J &op, bool is_cut,
+                             const std::string &label) {
+    if (op.value("mode", "add") == "surface")
+        return false;
+    if (op.contains("sketch") || !op.contains("profile") || !op["profile"].is_object())
+        return false;
+    double off = op.value("offset_mm", op.value("offset", 0.0));
+    if (std::fabs(off) > 1e-6)
+        return false;
+    if (op.contains("plane") && !op["plane"].is_string())
+        return false;
+    std::string raw_plane = op.value("plane", "XY");
+    std::string plane_s =
+        (raw_plane == "TOP" || raw_plane == "top") ? "XY" : canonical_plane_str(raw_plane);
+    if (plane_s != "XY" && plane_s != "XZ" && plane_s != "YZ")
+        return false;
+
+    const J &prof = op["profile"];
+    std::string ptype = prof.value("type", "rect");
+    if (ptype != "rect" && ptype != "rectangle" && ptype != "circle" && ptype != "polygon" &&
+        ptype != "polyline")
+        return false;
+
+    std::array<int, 3> dtm = get_principal_datum_sids(session, board);
+    int sk_sid = (plane_s == "XY") ? dtm[2] : (plane_s == "XZ") ? dtm[1] : dtm[0];
+    int up_sid = (plane_s == "XY") ? dtm[1] : dtm[2];
+    int h_sid = (plane_s == "YZ") ? dtm[1] : dtm[0];
+    if (sk_sid < 0 || up_sid < 0 || h_sid < 0)
+        return false;
+
+    double depth_mm = op.value("depth_mm", op.value("depth", 10.0));
+    std::string depth_type = op.value("depth_type", "blind");
+    std::string dir_str = op.value("direction", "positive");
+
+    ProSelection sk_sel = selection(sk_sid, PRO_SURFACE);
+    ProSelection up_sel = selection(up_sid, PRO_SURFACE);
+    ProSelection h_sel = selection(h_sid, PRO_SURFACE);
+
+    ProElement root = node(nullptr, PRO_E_FEATURE_TREE);
+    integer(root, PRO_E_FEATURE_TYPE, is_cut ? PRO_FEAT_CUT : PRO_FEAT_PROTRUSION);
+    integer(root, PRO_E_FEATURE_FORM, PRO_EXTRUDE);
+    integer(root, PRO_E_EXT_SURF_CUT_SOLID_TYPE, PRO_EXT_FEAT_TYPE_SOLID);
+    integer(root, PRO_E_REMOVE_MATERIAL,
+            is_cut ? PRO_EXT_MATERIAL_REMOVE : PRO_EXT_MATERIAL_ADD);
+    text(root, PRO_E_STD_FEATURE_NAME, wide(label).c_str());
+
+    ProElement sec = node(root, PRO_E_STD_SECTION);
+    ProElement setup = node(sec, PRO_E_STD_SEC_SETUP_PLANE);
+    ref(setup, PRO_E_STD_SEC_PLANE, sk_sel);
+    integer(setup, PRO_E_STD_SEC_PLANE_VIEW_DIR,
+            dir_str == "negative" ? PRO_SEC_VIEW_DIR_SIDE_TWO : PRO_SEC_VIEW_DIR_SIDE_ONE);
+    integer(setup, PRO_E_STD_SEC_PLANE_ORIENT_DIR, PRO_SEC_ORIENT_DIR_UP);
+    ref(setup, PRO_E_STD_SEC_PLANE_ORIENT_REF, up_sel);
+
+    ProElement depth = node(root, PRO_E_STD_EXT_DEPTH);
+    ProElement from = node(depth, PRO_E_EXT_DEPTH_FROM);
+    ProElement to = node(depth, PRO_E_EXT_DEPTH_TO);
+    if (depth_type == "symmetric") {
+        integer(from, PRO_E_EXT_DEPTH_FROM_TYPE, PRO_EXT_DEPTH_FROM_BLIND);
+        real(from, PRO_E_EXT_DEPTH_FROM_VALUE, depth_mm * 0.5);
+        integer(to, PRO_E_EXT_DEPTH_TO_TYPE, PRO_EXT_DEPTH_TO_BLIND);
+        real(to, PRO_E_EXT_DEPTH_TO_VALUE, depth_mm * 0.5);
+    } else if (depth_type == "through_all") {
+        integer(from, PRO_E_EXT_DEPTH_FROM_TYPE, PRO_EXT_DEPTH_FROM_NONE);
+        integer(to, PRO_E_EXT_DEPTH_TO_TYPE, PRO_EXT_DEPTH_TO_ALL);
+    } else {
+        integer(from, PRO_E_EXT_DEPTH_FROM_TYPE, PRO_EXT_DEPTH_FROM_NONE);
+        integer(to, PRO_E_EXT_DEPTH_TO_TYPE, PRO_EXT_DEPTH_TO_BLIND);
+        real(to, PRO_E_EXT_DEPTH_TO_VALUE, depth_mm);
+    }
+
+    bool used_default_body = false;
+    if (!is_cut) {
+        ProSolidBody def_b = {};
+        if (!op.value("new_body", false) &&
+            ProSolidDefaultBodyGet(static_cast<ProSolid>(board), &def_b) == PRO_TK_NO_ERROR &&
+            def_b.id > 0) {
+            ProElement be = node(root, PRO_E_BODY);
+            integer(be, PRO_E_BODY_USE, PRO_BODY_USE_SELECTED);
+            ProSelection bsel = selection(def_b.id, PRO_BODY);
+            ref(be, PRO_E_BODY_SELECT, bsel);
+            ProSelectionFree(&bsel);
+            used_default_body = true;
+        } else {
+            integer(node(root, PRO_E_BODY), PRO_E_BODY_USE, PRO_BODY_USE_NEW);
+        }
+    }
+
+    ProFeature f = create(root, PRO_FEAT_CR_INCOMPLETE_FEAT);
+    ProElementFree(&root);
+
+    CK(ProFeatureElemtreeExtract(&f, nullptr, PRO_FEAT_EXTRACT_NO_OPTS, &root));
+    ProElement sketch_elem = get(root, {PRO_E_STD_SECTION, PRO_E_SKETCHER});
+    ProSection section = nullptr;
+    CK(ProElementSpecialvalueGet(sketch_elem, nullptr, reinterpret_cast<ProAppData *>(&section)));
+
+    int ref_id = 0;
+    ProSectionEntityFromProjection(section, up_sel, &ref_id);
+    ProSectionEntityFromProjection(section, h_sel, &ref_id);
+
+    ProMatrix loc = {};
+    CK(ProSectionLocationGet(section, loc));
+
+    auto project_2d = [&](double u, double v, double out_uv[2]) {
+        double p3[3] = {0, 0, 0};
+        if (plane_s == "XY") {
+            p3[0] = u;
+            p3[1] = v;
+        } else if (plane_s == "XZ") {
+            p3[0] = u;
+            p3[2] = v;
+        } else {
+            p3[1] = u;
+            p3[2] = v;
+        }
+        double d[3] = {p3[0] - loc[3][0], p3[1] - loc[3][1], p3[2] - loc[3][2]};
+        out_uv[0] = d[0] * loc[0][0] + d[1] * loc[0][1] + d[2] * loc[0][2];
+        out_uv[1] = d[0] * loc[1][0] + d[1] * loc[1][1] + d[2] * loc[1][2];
+    };
+
+    CK(ProSectionIntentManagerModeSet(section, PRO_B_FALSE));
+    Pro2dCoordSysdef cs = {};
+    cs.type = PRO_2D_COORD_SYS;
+    int csid = 0;
+    ProSectionEntityAdd(section, reinterpret_cast<Pro2dEntdef *>(&cs), &csid);
+
+    double eps = 0.05;
+    if (ptype == "rect" || ptype == "rectangle") {
+        double w = prof.value("w", prof.value("width", 20.0));
+        double h = prof.value("h", prof.value("height", 20.0));
+        double cx = 0.0, cy = 0.0;
+        if (prof.contains("center") && prof["center"].is_array() && prof["center"].size() == 2) {
+            cx = prof["center"][0].get<double>();
+            cy = prof["center"][1].get<double>();
+        }
+        eps = std::min(0.1, std::min(w, h) * 0.01);
+        double corners[4][2] = {{cx - w * 0.5, cy - h * 0.5},
+                                {cx + w * 0.5, cy - h * 0.5},
+                                {cx + w * 0.5, cy + h * 0.5},
+                                {cx - w * 0.5, cy + h * 0.5}};
+        double uv[4][2];
+        for (int i = 0; i < 4; ++i)
+            project_2d(corners[i][0], corners[i][1], uv[i]);
+        for (int i = 0; i < 4; ++i) {
+            Pro2dLinedef l = {};
+            l.type = PRO_2D_LINE;
+            memcpy(l.end1, uv[i], sizeof(l.end1));
+            memcpy(l.end2, uv[(i + 1) % 4], sizeof(l.end2));
+            int eid = 0;
+            CK(ProSectionEntityAdd(section, reinterpret_cast<Pro2dEntdef *>(&l), &eid));
+        }
+    } else if (ptype == "circle") {
+        double r = prof.contains("diameter_mm") ? prof["diameter_mm"].get<double>() * 0.5
+                                                : prof.value("r", prof.value("radius", 5.0));
+        double cx = 0.0, cy = 0.0;
+        if (prof.contains("center") && prof["center"].is_array() && prof["center"].size() == 2) {
+            cx = prof["center"][0].get<double>();
+            cy = prof["center"][1].get<double>();
+        }
+        eps = std::min(0.1, r * 0.02);
+        Pro2dCircledef c = {};
+        c.type = PRO_2D_CIRCLE;
+        project_2d(cx, cy, c.center);
+        c.radius = r;
+        int eid = 0;
+        CK(ProSectionEntityAdd(section, reinterpret_cast<Pro2dEntdef *>(&c), &eid));
+    } else {
+        const J &pts = prof.at("points");
+        std::vector<std::array<double, 2>> uvs(pts.size());
+        for (size_t i = 0; i < pts.size(); ++i)
+            project_2d(pts[i][0].get<double>(), pts[i][1].get<double>(), uvs[i].data());
+        for (size_t i = 0; i < uvs.size(); ++i) {
+            Pro2dLinedef l = {};
+            l.type = PRO_2D_LINE;
+            memcpy(l.end1, uvs[i].data(), sizeof(l.end1));
+            memcpy(l.end2, uvs[(i + 1) % uvs.size()].data(), sizeof(l.end2));
+            int eid = 0;
+            CK(ProSectionEntityAdd(section, reinterpret_cast<Pro2dEntdef *>(&l), &eid));
+        }
+    }
+
+    ProSectionEpsilonSet(section, eps);
+    ProWSecerror se = nullptr;
+    CK(ProSecerrorAlloc(&se));
+    ProError ad_err = ProSectionAutodim(section, &se);
+    if (ad_err != PRO_TK_NO_ERROR) {
+        ProSectionSolve(section, &se);
+        ad_err = ProSectionAutodim(section, &se);
+    }
+    if (ad_err != PRO_TK_NO_ERROR) {
+        ProSecerrorFree(&se);
+        ProFeatureElemtreeFree(&f, root);
+        ProSelectionFree(&sk_sel);
+        ProSelectionFree(&up_sel);
+        ProSelectionFree(&h_sel);
+        check(ad_err, "fast_extrude_autodim");
+    }
+    CK(ProSectionRegenerate(section, &se));
+    ProSecerrorFree(&se);
+
+    CK(ProElementSpecialvalueSet(sketch_elem, reinterpret_cast<ProAppData>(section)));
+    ProFeatureCreateOptions *opts = nullptr;
+    CK(ProArrayAlloc(1, sizeof(ProFeatureCreateOptions), 1, reinterpret_cast<ProArray *>(&opts)));
+    opts[0] = PRO_FEAT_CR_DEFINE_MISS_ELEMS;
+    ProErrorlist es = {};
+    ProError rd_err =
+        ProFeatureWithoptionsRedefine(nullptr, &f, root, opts, PRO_REGEN_NO_FLAGS, &es);
+    errors(es);
+    ProArrayFree(reinterpret_cast<ProArray *>(&opts));
+    ProFeatureElemtreeFree(&f, root);
+    ProSelectionFree(&sk_sel);
+    ProSelectionFree(&up_sel);
+    ProSelectionFree(&h_sel);
+    check(rd_err, "fast_extrude_complete");
+
+    if (!is_cut && !used_default_body && active_body_count() == 1)
+        remove_empty_body();
+    aliases[label] = {{"feature_id", f.id}, {"type", is_cut ? "cut" : "protrusion"}};
+    return true;
+}
+
+// Fast constant-radius round: packs all selected edges into 1 PRO_E_RNDCH_SET without post-round surface metric walks.
+bool try_fast_round(const J &op, const std::string &label, const J &edge_refs, double radius_mm) {
+    if (edge_refs.empty())
+        return false;
+    ProElement root = node(nullptr, PRO_E_FEATURE_TREE);
+    integer(root, PRO_E_FEATURE_TYPE, PRO_FEAT_ROUND);
+    text(root, PRO_E_STD_FEATURE_NAME, wide(label).c_str());
+    ProElement sets = node(root, PRO_E_RNDCH_SETS);
+    ProElement set = node(sets, PRO_E_RNDCH_SET);
+    integer(set, PRO_E_RNDCH_SHAPE_OPTIONS, PRO_ROUND_TYPE_CONSTANT);
+    integer(node(set, PRO_E_RNDCH_COMPOUND_CONIC), PRO_E_RNDCH_CONIC_TYPE,
+            PRO_ROUND_CONIC_DISABLE);
+    integer(node(set, PRO_E_RNDCH_COMPOUND_SPINE), PRO_E_RNDCH_BALL_SPINE, PRO_ROUND_ROLLING_BALL);
+
+    ProElement r = node(set, PRO_E_RNDCH_REFERENCES);
+    integer(r, PRO_E_RNDCH_REFERENCE_TYPE, PRO_ROUND_REF_EDGE);
+    curve_collection_with_propagation(node(r, PRO_E_STD_CURVE_COLLECTION_APPL), edge_refs,
+                                      op.value("propagate", false));
+
+    ProElement rad = node(node(set, PRO_E_RNDCH_RADII), PRO_E_RNDCH_RADIUS);
+    ProElement leg = node(rad, PRO_E_RNDCH_LEG1);
+    integer(leg, PRO_E_RNDCH_LEG_TYPE, PRO_ROUND_RADIUS_TYPE_VALUE);
+    real(leg, PRO_E_RNDCH_LEG_VALUE, radius_mm);
+
+    integer(root, PRO_E_RNDCH_ATTACH_TYPE, PRO_ROUND_ATTACHED);
+    node(root, PRO_E_RNDCH_TRANSITIONS);
+
+    ProFeature f = create(root);
+    ProElementFree(&root);
+    aliases[label] = {{"feature_id", f.id}, {"type", "round"}};
+    return true;
+}
+
+// Fast draft without post-create element-tree re-extraction diagnostics or legacy refresh_planes().
+bool try_fast_draft(DaemonSessionState &session, const J &op, const std::string &label,
+                    const J &surf_refs, const J &neutral_ref, double angle_deg) {
+    if (surf_refs.empty())
+        return false;
+    ProElement root = node(nullptr, PRO_E_FEATURE_TREE);
+    integer(root, PRO_E_FEATURE_TYPE, PRO_FEAT_DRAFT);
+    text(root, PRO_E_STD_FEATURE_NAME, wide(label).c_str());
+    integer(root, PRO_E_DRAFT_TWEAK_OR_INTERSEC, PRO_DRAFT_UI_INTERSECT);
+    integer(root, PRO_E_DRAFT_EXTEND, PRO_DRAFT_UI_NO_EXTEND);
+    integer(root, PRO_E_DRAFT_SPLIT, PRO_DRAFT_UI_SPLIT_NONE);
+    integer(root, PRO_E_DRAFT_CONSTANT_OR_VARIABLE, PRO_DRAFT_UI_CONSTANT);
+    integer(root, PRO_E_DRAFT_INCLUDE_TANGENT,
+            op.value("include_tangent", false) ? PRO_DRAFT_UI_INC_TANG : PRO_DRAFT_UI_NOT_INC_TANG);
+
+    surface_collection(node(root, PRO_E_STD_SURF_COLLECTION_APPL), surf_refs);
+
+    ProSelection neutral = nullptr;
+    if (neutral_ref.is_object() && neutral_ref.value("kind", "") == "datum_plane" &&
+        neutral_ref.contains("axis") && neutral_ref["axis"].is_string()) {
+        std::string ax = neutral_ref["axis"].get<std::string>();
+        int idx = (ax == "x" || ax == "X") ? 0 : (ax == "y" || ax == "Y") ? 1 : 2;
+        std::array<int, 3> dtm = get_principal_datum_sids(session, board);
+        if (dtm[static_cast<size_t>(idx)] >= 0)
+            neutral = selection(dtm[static_cast<size_t>(idx)], PRO_SURFACE);
+    } else if (neutral_ref.is_object() && neutral_ref.value("kind", "") == "surface" &&
+               neutral_ref.contains("id") && neutral_ref["id"].is_number_integer()) {
+        neutral = selection(neutral_ref["id"].get<int>(), PRO_SURFACE);
+    }
+    if (!neutral)
+        neutral = resolve(neutral_ref);
+    ProElement direction = node(root, PRO_E_DIRECTION_COMPOUND);
+    ref(direction, PRO_E_DIRECTION_REFERENCE, neutral);
+    integer(direction, PRO_E_DIRECTION_FLIP,
+            op.value("flip", false) ? PRO_DIRECTION_FLIP_AGAINST : PRO_DIRECTION_FLIP_ALONG);
+
+    ProElement side = node(root, PRO_E_DRAFT_SIDE_1);
+    integer(side, PRO_E_DRAFT_NEUTRAL_OBJECT_TYPE_1, PRO_DRAFT_UI_PLANE);
+    ref(side, PRO_E_DRAFT_NEUTRAL_PLANE_1, neutral);
+    ProSelectionFree(&neutral);
+    integer(side, PRO_E_DRAFT_DEPENDENT_1, PRO_DRAFT_UI_INDEPENDENT);
+    real(side, PRO_E_DRAFT_ANGLE_1, angle_deg);
+
+    ProFeature f = create(root);
+    ProElementFree(&root);
+    aliases[label] = {{"feature_id", f.id}, {"type", "draft"}};
+    return true;
+}
+
+// Resolve a feature handle on active `board` by label/alias/name (strips optional leading '@').
+bool find_feature_by_label(const std::string &raw_name, ProFeature &out_feat) {
+    std::string nm = raw_name;
+    if (!nm.empty() && nm[0] == '@')
+        nm = nm.substr(1);
+    if (nm.empty())
+        return false;
+    if (aliases.contains(nm) && aliases[nm].is_object() &&
+        aliases[nm].contains("feature_id") && aliases[nm]["feature_id"].is_number_integer()) {
+        int fid = aliases[nm]["feature_id"].get<int>();
+        if (ProFeatureInit(static_cast<ProSolid>(board), fid, &out_feat) == PRO_TK_NO_ERROR)
+            return true;
+    }
+    struct FeatNameFind {
+        std::string want_up;
+        ProFeature found = {};
+        bool ok = false;
+    } fnf;
+    fnf.want_up = nm;
+    std::transform(fnf.want_up.begin(), fnf.want_up.end(), fnf.want_up.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    auto cb = [](ProFeature *f, ProError st, ProAppData d) -> ProError {
+        if (st != PRO_TK_NO_ERROR)
+            return PRO_TK_NO_ERROR;
+        auto *p = static_cast<FeatNameFind *>(d);
+        ProName pn = {};
+        if (ProModelitemNameGet(f, pn) == PRO_TK_NO_ERROR) {
+            std::string s = utf8(pn);
+            std::transform(s.begin(), s.end(), s.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            if (s == p->want_up) {
+                p->found = *f;
+                p->ok = true;
+                return PRO_TK_USER_ABORT;
+            }
+        }
+        return PRO_TK_NO_ERROR;
+    };
+    ProSolidFeatVisit(static_cast<ProSolid>(board), cb, nullptr, &fnf);
+    if (fnf.ok) {
+        out_feat = fnf.found;
+        return true;
+    }
+    return false;
+}
+
+// Execute PRO_FEAT_REPLACE_SURF (ProReplace.h:14-48) on active `board`.
+void execute_replace_surface(DaemonSessionState &session, const J &op, const std::string &label) {
+    const J *tgt_spec = nullptr;
+    for (const char *k : {"target_face", "replaced_face", "face", "replaced_surface"}) {
+        if (op.contains(k) && !op[k].is_null()) {
+            tgt_spec = &op[k];
+            break;
+        }
+    }
+    const J *rep_spec = nullptr;
+    for (const char *k :
+         {"replacement", "replacement_surface", "replacement_quilt", "quilt", "with"}) {
+        if (op.contains(k) && !op[k].is_null()) {
+            rep_spec = &op[k];
+            break;
+        }
+    }
+    if (!tgt_spec || !rep_spec)
+        throw std::runtime_error(
+            "replace_surface requires both 'target_face' and 'replacement' references.");
+
+    // 1. Resolve replaced solid surface (PRO_SURFACE)
+    int tgt_sid = -1;
+    if (tgt_spec->is_number_integer()) {
+        tgt_sid = tgt_spec->get<int>();
+    } else if (tgt_spec->is_object() && tgt_spec->value("kind", "") == "surface" &&
+               tgt_spec->contains("id")) {
+        tgt_sid = (*tgt_spec)["id"].get<int>();
+    } else if (tgt_spec->is_object()) {
+        J resolved = resolve_selector_v2(session, board, *tgt_spec, "face");
+        if (resolved.empty() || !resolved[0].contains("id"))
+            throw std::runtime_error("replace_surface: target_face selector matched no surface.");
+        tgt_sid = resolved[0]["id"].get<int>();
+    }
+    if (tgt_sid <= 0)
+        throw std::runtime_error("replace_surface: invalid target_face surface id.");
+
+    // 2. Resolve replacement quilt (PRO_QUILT) or surface (PRO_SURFACE)
+    int rep_id = -1;
+    ProType rep_type = PRO_SURFACE;
+
+    auto extract_geom_from_feature = [&](ProFeature &feat, bool prefer_quilt) -> bool {
+        auto gcb = [](ProGeomitem *gi, ProError gst, ProAppData d) -> ProError {
+            if (gst == PRO_TK_NO_ERROR) {
+                *static_cast<int *>(d) = gi->id;
+                return PRO_TK_USER_ABORT;
+            }
+            return PRO_TK_NO_ERROR;
+        };
+        if (prefer_quilt) {
+            int qid = -1;
+            ProFeatureGeomitemVisit(&feat, PRO_QUILT, gcb, nullptr, &qid);
+            if (qid > 0) {
+                rep_id = qid;
+                rep_type = PRO_QUILT;
+                return true;
+            }
+        }
+        int sid = -1;
+        ProFeatureGeomitemVisit(&feat, PRO_SURFACE, gcb, nullptr, &sid);
+        if (sid > 0) {
+            rep_id = sid;
+            rep_type = PRO_SURFACE;
+            return true;
+        }
+        if (!prefer_quilt) {
+            int qid = -1;
+            ProFeatureGeomitemVisit(&feat, PRO_QUILT, gcb, nullptr, &qid);
+            if (qid > 0) {
+                rep_id = qid;
+                rep_type = PRO_QUILT;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (rep_spec->is_string()) {
+        ProFeature rf = {};
+        if (!find_feature_by_label(rep_spec->get<std::string>(), rf) ||
+            !extract_geom_from_feature(rf, true)) {
+            throw std::runtime_error("replace_surface: replacement feature/quilt not found: " +
+                                     rep_spec->get<std::string>());
+        }
+    } else if (rep_spec->is_number_integer()) {
+        rep_id = rep_spec->get<int>();
+        rep_type = PRO_SURFACE;
+    } else if (rep_spec->is_object()) {
+        std::string rk = rep_spec->value("kind", "");
+        if (rk == "quilt" && rep_spec->contains("id")) {
+            rep_id = (*rep_spec)["id"].get<int>();
+            rep_type = PRO_QUILT;
+        } else if (rk == "surface" && rep_spec->contains("id")) {
+            rep_id = (*rep_spec)["id"].get<int>();
+            rep_type = PRO_SURFACE;
+        } else if (rep_spec->contains("feature") && (*rep_spec)["feature"].is_string() &&
+                   !rep_spec->contains("select")) {
+            ProFeature rf = {};
+            if (!find_feature_by_label((*rep_spec)["feature"].get<std::string>(), rf) ||
+                !extract_geom_from_feature(rf, true)) {
+                throw std::runtime_error(
+                    "replace_surface: replacement feature has no quilt or surface.");
+            }
+        } else if (rep_spec->contains("select")) {
+            // Check if selector targets a quilt/datum feature exclusively
+            bool handled_feat = false;
+            if (rep_spec->contains("where") && (*rep_spec)["where"].is_object()) {
+                const J &w = (*rep_spec)["where"];
+                if (w.size() == 1 && w.contains("feature") && w["feature"].is_string()) {
+                    ProFeature rf = {};
+                    if (find_feature_by_label(w["feature"].get<std::string>(), rf) &&
+                        extract_geom_from_feature(rf, true)) {
+                        handled_feat = true;
+                    }
+                }
+            }
+            if (!handled_feat) {
+                J resolved = resolve_selector_v2(session, board, *rep_spec, "face");
+                if (resolved.empty() || !resolved[0].contains("id"))
+                    throw std::runtime_error(
+                        "replace_surface: replacement selector matched no surface.");
+                rep_id = resolved[0]["id"].get<int>();
+                rep_type = PRO_SURFACE;
+            }
+        }
+    }
+
+    if (rep_id <= 0)
+        throw std::runtime_error("replace_surface: failed to resolve replacement quilt/surface.");
+
+    ProSelection tgt_sel = selection(tgt_sid, PRO_SURFACE);
+    ProSelection rep_sel = selection(rep_id, rep_type);
+    ProElement root = node(nullptr, PRO_E_FEATURE_TREE);
+    integer(root, PRO_E_FEATURE_TYPE, PRO_FEAT_REPLACE_SURF);
+    ref(root, PRO_E_STD_REPLACED_SURF, tgt_sel);
+    ref(root, PRO_E_STD_REPLACEMENT_SURF, rep_sel);
+    if (rep_type == PRO_QUILT && op.value("keep_quilt", true)) {
+        integer(root, PRO_E_STD_KEEP_QUILT, 1);
+    }
+    ProSelectionFree(&tgt_sel);
+    ProSelectionFree(&rep_sel);
+
+    ProFeature f = create(root);
+    ProElementFree(&root);
+
+    std::wstring wn = wide(label);
+    if (wn.size() >= PRO_NAME_SIZE)
+        wn = wn.substr(0, PRO_NAME_SIZE - 1);
+    ProName pn = {};
+    wcscpy_s(pn, PRO_NAME_SIZE, wn.c_str());
+    ProModelitemNameSet(&f, pn);
+
+    aliases[label] = {
+        {"feature_id", f.id},
+        {"type", "replace_surface"},
+        {"replaced_surface_id", tgt_sid},
+        {"replacement_id", rep_id},
+        {"replacement_type", rep_type == PRO_QUILT ? "quilt" : "surface"},
+    };
+}
+
+// Execute one v2 op against active `board`, adapting compact v2 DSL & Selector v2 to native ops.
+void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
+                   std::vector<std::string> &created_labels) {
+    J op = flatten_op(raw_op, op_index);
+    std::string kind = op.at("op").get<std::string>();
+    std::string label = op.at("label").get<std::string>();
+
+    // Built-in v2 native ops not in legacy generic_dispatch
+    if (kind == "set_accuracy") {
+        double acc = op.value("accuracy_mm", op.value("accuracy", 0.001));
+        CK(apply_absolute_accuracy_mm(session, board, acc));
+        created_labels.push_back(label);
+        return;
+    }
+    if (kind == "replace_surface") {
+        execute_replace_surface(session, op, label);
+        created_labels.push_back(label);
+        session.invalidate_topo_cache(board);
+        return;
+    }
+
+    // Normalize extrude / extrude_cut (use 1-feature fast path when inline rect/circle/polygon)
+    if (kind == "extrude" || kind == "extrude_cut") {
+        bool is_cut = (kind == "extrude_cut") || (op.value("mode", "add") == "cut");
+        if (op.contains("plane") && op["plane"].is_string() &&
+            try_fast_inline_extrude(session, op, is_cut, label)) {
+            created_labels.push_back(label);
+            session.invalidate_topo_cache(board);
+            return;
+        }
+        if (!op.contains("plane") && try_fast_inline_extrude(session, op, is_cut, label)) {
+            created_labels.push_back(label);
+            session.invalidate_topo_cache(board);
+            return;
+        }
+        if (!op.contains("sketch") && op.contains("profile") && op["profile"].is_object()) {
+            double off = op.value("offset_mm", op.value("offset", 0.0));
+            std::string sk_label = label + "_sk";
+            std::string plane_s = "XY";
+            if (op.contains("plane") && op["plane"].is_string()) {
+                std::string raw_plane = op["plane"].get<std::string>();
+                plane_s = (raw_plane == "TOP" || raw_plane == "top")
+                              ? "XY"
+                              : canonical_plane_str(raw_plane);
+            }
+            J sk_op = build_sketch_from_profile(sk_label, plane_s, op["profile"], off);
+            if (op.contains("plane") && op["plane"].is_object()) {
+                J pref = resolve_selector_v2(session, board, op["plane"], "face");
+                if (!pref.empty()) {
+                    sk_op.erase("plane");
+                    sk_op["plane_ref"] = pref[0];
+                }
+            }
+            operation_position = op_index;
+            execute_operation(sk_op);
+            op["sketch"] = sk_label;
+        }
+        op["op"] = "extrude";
+        op["mode"] = is_cut ? "cut" : op.value("mode", "add");
+        if (op.contains("depth_mm") && !op.contains("depth"))
+            op["depth"] = op["depth_mm"];
+        operation_position = op_index;
+        execute_operation(op);
+        created_labels.push_back(label);
+        session.invalidate_topo_cache(board);
+        return;
+    }
+
+    // Normalize draft (fast direct Pro/TOOLKIT path for constant draft)
+    if (kind == "draft") {
+        double angle_deg = op.value("angle_deg", op.value("angle", 1.5));
+        J surf_refs;
+        if (op.contains("surfaces")) {
+            surf_refs = op["surfaces"];
+        } else {
+            J sel = op.contains("selector") ? op["selector"]
+                    : op.contains("faces")  ? op["faces"]
+                                            : J();
+            if (sel.is_array()) {
+                surf_refs = J::array();
+                for (const auto &item : sel) {
+                    J r = resolve_selector_v2(session, board, item, "face");
+                    for (auto &x : r) surf_refs.push_back(std::move(x));
+                }
+            } else if (sel.is_object()) {
+                surf_refs = resolve_selector_v2(session, board, sel, "face");
+            }
+        }
+        J neutral_ref;
+        if (op.contains("neutral_plane")) {
+            neutral_ref = op["neutral_plane"];
+        } else if (op.contains("hinge_face") && op["hinge_face"].is_object()) {
+            J hr = resolve_selector_v2(session, board, op["hinge_face"], "face");
+            neutral_ref = hr.empty() ? pull_dir_to_datum_ref(op) : hr[0];
+        } else {
+            neutral_ref = pull_dir_to_datum_ref(op);
+        }
+        if (try_fast_draft(session, op, label, surf_refs, neutral_ref, angle_deg)) {
+            created_labels.push_back(label);
+            session.invalidate_topo_cache(board);
+            return;
+        }
+        op["angle"] = angle_deg;
+        op["surfaces"] = std::move(surf_refs);
+        op["neutral_plane"] = std::move(neutral_ref);
+        operation_position = op_index;
+        execute_operation(op);
+        created_labels.push_back(label);
+        session.invalidate_topo_cache(board);
+        return;
+    }
+
+    // Normalize round / fillet / chamfer (fast direct path for standard constant round)
+    if (kind == "round" || kind == "fillet" || kind == "chamfer") {
+        bool is_chamfer = (kind == "chamfer");
+        op["op"] = is_chamfer ? "chamfer" : "round";
+        double size_val = op.value("size", op.value("radius_mm",
+                                                    op.value("radius", op.value("distance_mm", 0.0))));
+        if (!op.contains("size") && size_val > 0.0)
+            op["size"] = size_val;
+
+        J edge_refs = J::array();
+        if (!op.contains("references")) {
+            J sel = op.contains("selector") ? op["selector"]
+                    : op.contains("edges")  ? op["edges"]
+                                            : J();
+            if (sel.is_array()) {
+                for (const auto &item : sel) {
+                    J r = resolve_selector_v2(session, board, item, "edge");
+                    for (auto &e : r) edge_refs.push_back(std::move(e));
+                }
+            } else if (sel.is_object()) {
+                edge_refs = resolve_selector_v2(session, board, sel, "edge");
+            }
+            if (!is_chamfer && size_val > 0.0 && !op.value("curvature_continuous", false) &&
+                op.value("round_kind", "constant") == "constant" && !edge_refs.empty()) {
+                if (try_fast_round(op, label, edge_refs, size_val)) {
+                    created_labels.push_back(label);
+                    session.invalidate_topo_cache(board);
+                    return;
+                }
+            }
+            J refs_out = J::array();
+            for (auto &e : edge_refs) refs_out.push_back({{"edge", std::move(e)}});
+            op["references"] = std::move(refs_out);
+        }
+        operation_position = op_index;
+        execute_operation(op);
+        created_labels.push_back(label);
+        session.invalidate_topo_cache(board);
+        return;
+    }
+
+    // Normalize shell (fast direct Pro/TOOLKIT path for single-body open/closed shell)
+    if (kind == "shell") {
+        double thick = op.value("thickness", op.value("thickness_mm", 1.4));
+        J rem = J::array();
+        if (op.contains("remove_surfaces")) {
+            rem = op["remove_surfaces"];
+        } else if (op.contains("open_faces") && op["open_faces"].is_array()) {
+            for (const auto &item : op["open_faces"]) {
+                J r = resolve_selector_v2(session, board, item, "face");
+                for (auto &s : r) rem.push_back(std::move(s));
+            }
+        } else if (op.contains("open_faces") && op["open_faces"].is_object()) {
+            rem = resolve_selector_v2(session, board, op["open_faces"], "face");
+        } else if (op.contains("selector") && op["selector"].is_object()) {
+            rem = resolve_selector_v2(session, board, op["selector"], "face");
+        }
+        if (!op.contains("body_id")) {
+            ProElement root = node(nullptr, PRO_E_FEATURE_TREE);
+            integer(root, PRO_E_FEATURE_TYPE, PRO_FEAT_SHELL);
+            text(root, PRO_E_STD_FEATURE_NAME, wide(label).c_str());
+            ProElement b = node(root, PRO_E_BODY);
+            integer(b, PRO_E_BODY_USE, PRO_BODY_USE_SELECTED);
+            ProSolidBody def_b = {};
+            CK(ProSolidDefaultBodyGet(static_cast<ProSolid>(board), &def_b));
+            ProSelection bsel = selection(def_b.id, PRO_BODY);
+            ref(b, PRO_E_BODY_SELECT, bsel);
+            ProSelectionFree(&bsel);
+            real(root, PRO_E_SHELL_THICK, thick);
+            integer(root, PRO_E_SHELL_FLIP,
+                    op.value("outward", false) ? PRO_SHELL_OUTSIDE : PRO_SHELL_INSIDE);
+            if (!rem.empty())
+                set_refs(node(root, PRO_E_SHELL_SRF), rem);
+            ProFeature f = create(root);
+            ProElementFree(&root);
+            aliases[label] = {{"feature_id", f.id}, {"type", "shell"}};
+            created_labels.push_back(label);
+            session.invalidate_topo_cache(board);
+            return;
+        }
+        op["thickness"] = thick;
+        op["remove_surfaces"] = std::move(rem);
+        operation_position = op_index;
+        execute_operation(op);
+        created_labels.push_back(label);
+        session.invalidate_topo_cache(board);
+        return;
+    }
+
+    // Normalize sketch plane shorthand
+    if (kind == "sketch" && op.contains("plane") && op["plane"].is_string()) {
+        std::string rp = op["plane"].get<std::string>();
+        op["plane"] = (rp == "TOP" || rp == "top") ? "XY" : canonical_plane_str(rp);
+        if (!op.contains("dimensioning"))
+            op["dimensioning"] = "coordinates";
+        if (!op.contains("constraints"))
+            op["constraints"] = J::array();
+        if (!op.contains("dimensions"))
+            op["dimensions"] = J::array();
+    }
+
+    // Pass through to verified native operation dispatcher
+    operation_position = op_index;
+    execute_operation(op);
+    created_labels.push_back(label);
+    session.invalidate_topo_cache(board);
+}
+
+std::wstring default_part_template(const J &req) {
+    namespace fs = std::filesystem;
+    if (req.contains("template_path") && req["template_path"].is_string()) {
+        std::wstring tp = wide(req["template_path"].get<std::string>());
+        if (fs::is_regular_file(tp))
+            return tp;
+    }
+    const wchar_t *fallback =
+        L"F:\\creo12\\Creo 12.4.0.0\\Common Files\\templates\\mmns_part_solid_abs.prt";
+    if (fs::is_regular_file(fallback))
+        return fallback;
+    return L"";
+}
+
+} // namespace
+
+J handle_v2_exec_plan(JobContext &ctx, const J &req) {
+    namespace fs = std::filesystem;
+    const std::string target = req.value("target", "");
+    const bool create_mode = req.value("create", false);
+    const std::string model_type_str = req.value("model_type", "part");
+    const bool do_save = req.value("save", true);
+    const bool do_verify_reload = req.value("verify_reload", true);
+    const J ops = req.contains("ops") && req["ops"].is_array() ? req["ops"] : J::array();
+
+    if (target.empty())
+        return ctx.err("VALIDATION_ERROR", "target is required for v2_exec_plan");
+    if (ops.empty())
+        return ctx.err("VALIDATION_ERROR", "ops must be a non-empty array for v2_exec_plan");
+
+    // Pre-flight guard: reject if Creo is paused in Sketcher mode
+    ctx.set_stage("preflight_guard");
+    try {
+        mechdog::guard::check_sketcher_not_active(false);
+    } catch (const mechdog::guard::GuardFailure &gf) {
+        return ctx.err("TOOLKIT_BUSY", gf.what(), "preflight_guard");
+    }
+
+    std::wstring raw_path, mname;
+    ProMdlType mdl_type = PRO_MDL_PART;
+    DaemonSessionState::parse_target_spec(target, raw_path, mname, mdl_type);
+    if (model_type_str == "assembly")
+        mdl_type = PRO_MDL_ASSEMBLY;
+
+    fs::path target_p(raw_path);
+    fs::path out_dir;
+    if (req.contains("work_dir") && req["work_dir"].is_string() &&
+        !req["work_dir"].get<std::string>().empty()) {
+        fs::path wd(wide(req["work_dir"].get<std::string>()));
+        target_p = target_p.is_absolute() ? target_p : (wd / target_p);
+        out_dir = target_p.parent_path();
+    } else {
+        out_dir = target_p.has_parent_path() ? target_p.parent_path() : fs::current_path();
+    }
+    std::error_code ec;
+    fs::create_directories(out_dir, ec);
+    out_dir = fs::absolute(out_dir, ec);
+
+    const auto t_base0 = std::chrono::steady_clock::now();
+    ScopedLegacyReset legacy_guard;
+    model_name = mname;
+    folder = out_dir.wstring();
+
+    ProMdlName mn = {};
+    if (mname.size() >= PRO_MDLNAME_SIZE)
+        return ctx.err("VALIDATION_ERROR", "Model name exceeds Creo 31-char limit: " + utf8(mname));
+    wcscpy_s(mn, PRO_MDLNAME_SIZE, mname.c_str());
+    ProMdlfileType ftype = (mdl_type == PRO_MDL_ASSEMBLY) ? PRO_MDLFILE_ASSEMBLY : PRO_MDLFILE_PART;
+
+    ProMdl existing_in_session = nullptr;
+    bool in_session =
+        (ProMdlnameInit(mn, ftype, &existing_in_session) == PRO_TK_NO_ERROR && existing_in_session);
+
+    bool created_fresh_model = false;
+    if (create_mode) {
+        // Anti-overwrite guard: refuse if model already exists in Creo session OR on disk
+        if (in_session) {
+            return ctx.err("VALIDATION_ERROR",
+                           "Model '" + utf8(mname) +
+                               "' already exists in the Creo session (create=true refuses overwrite).",
+                           "preflight_create", nullptr, -1, "", nullptr,
+                           "Use create=false with expected_revision, choose a new name, or erase the session model first.");
+        }
+        std::wstring disk_existing = DaemonSessionState::resolve_disk_file(
+            (out_dir / (mname + (mdl_type == PRO_MDL_ASSEMBLY ? L".asm" : L".prt"))).wstring());
+        if (!disk_existing.empty()) {
+            return ctx.err("VALIDATION_ERROR",
+                           "Target file already exists on disk: " + utf8(disk_existing) +
+                               " (create=true refuses silent overwrite).",
+                           "preflight_create", nullptr, -1, "", nullptr,
+                           "Choose a different filename or set create=false with expected_revision.");
+        }
+
+        std::wstring tmpl = default_part_template(req);
+        if (tmpl.empty()) {
+            return ctx.err("VALIDATION_ERROR",
+                           "Creo mmns_part_solid_abs.prt template not found.",
+                           "preflight_create");
+        }
+        template_file = tmpl;
+
+        // Check if template was already in session so we only erase it if we loaded it
+        ProMdlName tmpl_mn = L"mmns_part_solid_abs";
+        ProMdl tmpl_mdl = nullptr;
+        bool tmpl_already =
+            (ProMdlnameInit(tmpl_mn, PRO_MDLFILE_PART, &tmpl_mdl) == PRO_TK_NO_ERROR && tmpl_mdl);
+
+        if (!tmpl_already) {
+            ProPath tp = {};
+            wcscpy_s(tp, PRO_PATH_SIZE, tmpl.c_str());
+            ProError lerr = ProMdlFiletypeLoad(tp, PRO_MDLFILE_UNUSED, PRO_B_FALSE, &tmpl_mdl);
+            if (lerr != PRO_TK_NO_ERROR || !tmpl_mdl)
+                return ctx.err("REGEN_FAILED", "Failed to load part template", "preflight_create",
+                               static_cast<int>(lerr));
+        }
+        ProError cerr = ProMdlnameCopy(tmpl_mdl, mn, &board);
+        // Immediately erase template if loaded by this tx (fixes legacy template memory leak!)
+        if (!tmpl_already && tmpl_mdl)
+            ProMdlErase(tmpl_mdl);
+        if (cerr != PRO_TK_NO_ERROR || !board)
+            return ctx.err("REGEN_FAILED", "ProMdlnameCopy from template failed", "preflight_create",
+                           static_cast<int>(cerr));
+        created_fresh_model = true;
+    } else {
+        if (in_session) {
+            board = existing_in_session;
+        } else {
+            bool loaded_by_daemon = false;
+            std::string errmsg;
+            ProError lerr = ctx.session.resolve_or_load_model(
+                utf8(target_p.wstring()), board, loaded_by_daemon, errmsg);
+            if (lerr != PRO_TK_NO_ERROR || !board)
+                return ctx.err("VALIDATION_ERROR", errmsg, "load_existing",
+                               static_cast<int>(lerr));
+        }
+    }
+
+    const long long baseline_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - t_base0)
+                                      .count();
+
+    // Execute ops sequentially using verified native feature kernels
+    const auto t_exec0 = std::chrono::steady_clock::now();
+    std::vector<std::string> created_labels;
+    J produced_models = J::array();
+    J deferred_derived_ops = J::array();
+    J per_op_ms = J::array();
+    int current_op_index = -1;
+    std::string current_op_label;
+    try {
+        if (req.contains("accuracy_mm") && req["accuracy_mm"].is_number()) {
+            CK(apply_absolute_accuracy_mm(ctx.session, board, req["accuracy_mm"].get<double>()));
+        }
+        for (size_t i = 0; i < ops.size(); ++i) {
+            const auto top0 = std::chrono::steady_clock::now();
+            current_op_index = static_cast<int>(i);
+            std::string op_kind = ops[i].value("op", "");
+            current_op_label = ops[i].value("label", op_kind);
+            if (op_kind == "mirror_part" || op_kind == "split_bodies") {
+                deferred_derived_ops.push_back(flatten_op(ops[i], current_op_index));
+                continue;
+            }
+            ctx.set_stage("exec_" + (op_kind.empty() ? "op" : op_kind), current_op_index);
+            execute_v2_op(ctx.session, ops[i], current_op_index, created_labels);
+            per_op_ms.push_back(
+                {{"op", op_kind},
+                 {"label", current_op_label},
+                 {"ms", std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - top0)
+                            .count()}});
+        }
+    } catch (const SelectorFailure &sf) {
+        if (created_fresh_model && board) {
+            ctx.session.forget_loaded(board);
+            ProMdlErase(board);
+        }
+        return ctx.err(sf.code, sf.what(), "native_exec", nullptr, current_op_index,
+                       current_op_label, sf.candidates, sf.fix_hint);
+    } catch (const std::exception &ex) {
+        std::string msg = ex.what();
+        if (!last_feature_errors.empty())
+            msg += " [" + last_feature_errors + "]";
+        if (created_fresh_model && board) {
+            ctx.session.forget_loaded(board);
+            ProMdlErase(board);
+        }
+        return ctx.err("REGEN_FAILED", msg, "native_exec", nullptr, current_op_index,
+                       current_op_label);
+    } catch (ProError perr) {
+        if (created_fresh_model && board) {
+            ctx.session.forget_loaded(board);
+            ProMdlErase(board);
+        }
+        return ctx.err("REGEN_FAILED",
+                       "Creo Toolkit error during feature execution (" +
+                           std::to_string(static_cast<int>(perr)) + ")",
+                       "native_exec", static_cast<int>(perr), current_op_index, current_op_label);
+    }
+
+    const long long exec_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t_exec0)
+                                  .count();
+
+    // Lightweight pre-save fingerprint & health check (replaces 3~4x legacy full inspections!)
+    ctx.set_stage("fingerprint_pre_save");
+    const bool will_reload = do_save && do_verify_reload;
+    FastSummaryResult pre_save =
+        compute_fast_summary(board, &ctx.session, !will_reload, !will_reload);
+    if (pre_save.features_failed > 0 || pre_save.features_incomplete > 0) {
+        if (created_fresh_model && board) {
+            ctx.session.forget_loaded(board);
+            ProMdlErase(board);
+        }
+        return ctx.err("REGEN_FAILED",
+                       "Model contains " + std::to_string(pre_save.features_failed) +
+                           " failed and " + std::to_string(pre_save.features_incomplete) +
+                           " incomplete features after regeneration.",
+                       "verify_health");
+    }
+
+    // Optional lightweight assertions check (min_volume_mm3, max_volume_mm3, expect_solid, etc.)
+    bool assertions_passed = true;
+    if (req.contains("assertions") && req["assertions"].is_object()) {
+        const J &asrt = req["assertions"];
+        if (asrt.value("expect_solid", false) && !pre_save.solid)
+            assertions_passed = false;
+        if (asrt.contains("min_volume_mm3") && asrt["min_volume_mm3"].is_number() &&
+            pre_save.volume_mm3 < asrt["min_volume_mm3"].get<double>())
+            assertions_passed = false;
+        if (asrt.contains("max_volume_mm3") && asrt["max_volume_mm3"].is_number() &&
+            pre_save.volume_mm3 > asrt["max_volume_mm3"].get<double>())
+            assertions_passed = false;
+        if (!assertions_passed) {
+            if (created_fresh_model && board) {
+                ctx.session.forget_loaded(board);
+                ProMdlErase(board);
+            }
+            return ctx.err("ASSERTION_FAILED", "Post-execution geometry assertions failed.",
+                           "verify_assertions");
+        }
+    }
+
+    // Save + Erase + Reload + Lightweight Fingerprint Match
+    long long save_ms = 0;
+    long long reload_verify_ms = 0;
+    bool saved_reloaded = false;
+    bool fp_matched = true;
+    std::wstring saved_disk_path;
+    FastSummaryResult final_summary = pre_save;
+
+    if (do_save) {
+        const auto t_save0 = std::chrono::steady_clock::now();
+        ctx.set_stage("save_backup");
+        ProPath dest = {};
+        wcscpy_s(dest, PRO_PATH_SIZE, out_dir.wstring().c_str());
+        ProError serr = ProMdlnameBackup(board, dest);
+        if (serr != PRO_TK_NO_ERROR) {
+            return ctx.err("REGEN_FAILED",
+                           "ProMdlnameBackup failed (code=" +
+                               std::to_string(static_cast<int>(serr)) + ")",
+                           "save_backup", static_cast<int>(serr));
+        }
+        std::wstring base_file =
+            (out_dir / (mname + (mdl_type == PRO_MDL_ASSEMBLY ? L".asm" : L".prt"))).wstring();
+        saved_disk_path = DaemonSessionState::resolve_disk_file(base_file);
+        save_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t_save0)
+                      .count();
+
+        if (do_verify_reload && !saved_disk_path.empty()) {
+            const auto t_rel0 = std::chrono::steady_clock::now();
+            ctx.set_stage("reload_verify");
+            ctx.session.forget_loaded(board);
+            int open_win = -1;
+            if (ProMdlWindowGet(board, &open_win) == PRO_TK_NO_ERROR && open_win >= 0)
+                ProWindowDelete(open_win);
+            ProError eerr = ProMdlErase(board);
+            board = nullptr;
+            if (eerr != PRO_TK_NO_ERROR) {
+                return ctx.err("REGEN_FAILED",
+                               "ProMdlErase before reload verification failed (code=" +
+                                   std::to_string(static_cast<int>(eerr)) + ")",
+                               "reload_erase", static_cast<int>(eerr));
+            }
+            ScopedWorkDir wd_reload;
+            if (mdl_type == PRO_MDL_ASSEMBLY)
+                wd_reload.change_to(out_dir.wstring());
+            ProPath rpath = {};
+            wcscpy_s(rpath, PRO_PATH_SIZE, saved_disk_path.c_str());
+            ProError lerr = ProMdlFiletypeLoad(rpath, PRO_MDLFILE_UNUSED, PRO_B_FALSE, &board);
+            if (lerr != PRO_TK_NO_ERROR || !board) {
+                return ctx.err("REGEN_FAILED",
+                               "ProMdlFiletypeLoad during reload verification failed (code=" +
+                                   std::to_string(static_cast<int>(lerr)) + ")",
+                               "reload_load", static_cast<int>(lerr));
+            }
+            ProError rerr = ProSolidRegenerate(static_cast<ProSolid>(board), PRO_REGEN_NO_FLAGS);
+            if (rerr != PRO_TK_NO_ERROR) {
+                return ctx.err("REGEN_FAILED",
+                               "ProSolidRegenerate after reload failed (code=" +
+                                   std::to_string(static_cast<int>(rerr)) + ")",
+                               "reload_regen", static_cast<int>(rerr));
+            }
+            final_summary = compute_fast_summary(board, &ctx.session);
+            fp_matched = pre_save.fingerprint_matches(final_summary);
+            if (!fp_matched) {
+                return ctx.err("ASSERTION_FAILED",
+                               "Lightweight geometry fingerprint drifted after save/reload.",
+                               "reload_compare");
+            }
+            saved_reloaded = true;
+            reload_verify_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - t_rel0)
+                                   .count();
+        }
+    }
+
+    // Track newly created/reloaded model in daemon LRU (if not already tracked)
+    if (board && !ctx.session.is_daemon_loaded(board)) {
+        ctx.session.loaded_lru.push_back(DaemonLoadedEntry{
+            board, DaemonSessionState::to_upper(mname), mdl_type,
+            saved_disk_path.empty() ? raw_path : saved_disk_path, ++ctx.session.access_seq});
+        ctx.session.enforce_lru_cap(board);
+    }
+
+    // Optional inline quick preview raster if requested (with instant-view config guard)
+    std::string preview_out;
+    long long preview_ms = 0;
+    if (board && req.contains("render_preview_path") && req["render_preview_path"].is_string() &&
+        !req["render_preview_path"].get<std::string>().empty()) {
+        const auto t_p0 = std::chrono::steady_clock::now();
+        ProName k1 = L"MAX_ANIMATION_TIME", k2 = L"MIN_ANIMATION_STEPS";
+        ProPath v1_old = {}, v2_old = {}, zero_v = L"0.0", one_v = L"1";
+        bool has1 = (ProConfigoptionGet(k1, v1_old) == PRO_TK_NO_ERROR);
+        bool has2 = (ProConfigoptionGet(k2, v2_old) == PRO_TK_NO_ERROR);
+        if (has1) ProConfigoptSet(k1, zero_v);
+        if (has2) ProConfigoptSet(k2, one_v);
+
+        std::wstring ppath = wide(req["render_preview_path"].get<std::string>());
+        PreviewStepOutcome pout =
+            capture_preview(board, ppath, true, 6.4, 4.8, PRORASTERTYPE_JPEG);
+        if (preview_written(pout))
+            preview_out = utf8(ppath);
+
+        if (has1) ProConfigoptSet(k1, v1_old);
+        if (has2) ProConfigoptSet(k2, v2_old);
+        preview_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - t_p0)
+                         .count();
+    }
+
+    // Execute any deferred derived-model ops (mirror_part / split_bodies) after main part is saved & verified
+    for (const auto &dop : deferred_derived_ops) {
+        std::string dkind = dop.value("op", "");
+        J sub_req = dop;
+        if (!sub_req.contains("target") || sub_req["target"].get<std::string>().empty()) {
+            sub_req["target"] = saved_disk_path.empty() ? utf8(mname) : utf8(saved_disk_path);
+        }
+        if (!sub_req.contains("output_dir") && dkind == "split_bodies")
+            sub_req["output_dir"] = utf8(out_dir.wstring());
+        if (!sub_req.contains("save"))
+            sub_req["save"] = do_save;
+        if (!sub_req.contains("verify_reload"))
+            sub_req["verify_reload"] = do_verify_reload;
+        J sub_resp = (dkind == "mirror_part") ? handle_v2_mirror_part(ctx, sub_req)
+                                              : handle_v2_split_bodies(ctx, sub_req);
+        if (!sub_resp.value("ok", false))
+            return sub_resp;
+        if (sub_resp.contains("data") && sub_resp["data"].contains("produced_models") &&
+            sub_resp["data"]["produced_models"].is_array()) {
+            for (const auto &pm : sub_resp["data"]["produced_models"])
+                produced_models.push_back(pm);
+        }
+    }
+
+    J data = {
+        {"model",
+         {{"name", final_summary.model_name},
+          {"type", final_summary.model_type},
+          {"path", saved_disk_path.empty() ? final_summary.origin_path : utf8(saved_disk_path)},
+          {"state_hash", final_summary.state_hash}}},
+        {"state_hash", final_summary.state_hash},
+        {"summary", final_summary.to_summary_json()},
+        {"fingerprint", final_summary.to_fingerprint_json()},
+        {"changes", {{"created", created_labels}, {"modified", J::array()}, {"deleted", J::array()}}},
+        {"verified",
+         {{"saved_reloaded", saved_reloaded},
+          {"fingerprint_matched", fp_matched},
+          {"assertions_passed", assertions_passed}}},
+        {"produced_models", std::move(produced_models)},
+        {"timings_ms",
+         {{"baseline", baseline_ms},
+          {"exec", exec_ms},
+          {"per_op", std::move(per_op_ms)},
+          {"save", save_ms},
+          {"reload_verify", reload_verify_ms},
+          {"preview", preview_ms}}},
+    };
+    if (!preview_out.empty())
+        data["preview_path"] = preview_out;
+    return ctx.ok(std::move(data));
+}
+
+ProError apply_absolute_accuracy_mm(DaemonSessionState &session, ProMdl mdl, double accuracy_mm) {
+    if (!mdl || accuracy_mm <= 0.0)
+        return PRO_TK_BAD_INPUTS;
+    double s = 1.0;
+    auto it = session.mm_scale_cache.find(mdl);
+    if (it != session.mm_scale_cache.end() && it->second > 0.0) {
+        s = it->second;
+    } else {
+        InspectionLengthUnits lu = inspect_length_units(mdl);
+        if (lu.length.name == L"cm")
+            s = 10.0;
+        else if (lu.length.name == L"m")
+            s = 1000.0;
+        else if (lu.length.name == L"in" || lu.length.name == L"inch")
+            s = 25.4;
+        else if (lu.length.name == L"ft")
+            s = 304.8;
+        session.mm_scale_cache[mdl] = s;
+    }
+    const double acc_native = accuracy_mm / s;
+    ProError err = ProSolidAccuracySet(static_cast<ProSolid>(mdl), PRO_ACCURACY_ABSOLUTE, acc_native);
+    if (err != PRO_TK_NO_ERROR)
+        return err;
+    err = ProSolidRegenerate(static_cast<ProSolid>(mdl), PRO_REGEN_NO_FLAGS);
+    session.invalidate_topo_cache(mdl);
+    return err;
+}
+
+J resolve_selector_v2_public(DaemonSessionState &session, ProMdl mdl, const J &sel,
+                             const std::string &default_select) {
+    return resolve_selector_v2(session, mdl, sel, default_select);
+}
+
+} // namespace creov2

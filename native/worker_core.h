@@ -62,9 +62,6 @@
 using J = nlohmann::json;
 using V = std::array<double, 3>;
 
-struct Hole {
-    double x, y, diameter;
-};
 struct Plane {
     int id;
     int feature_id = 0;
@@ -86,8 +83,6 @@ extern FILE *board_log;
 extern ProMdl board;
 extern int win;
 extern std::wstring folder, model_name, template_file;
-extern double length_mm, width_mm, thickness_mm, radius_mm;
-extern std::vector<Hole> holes;
 extern std::string last_toolkit_error;
 extern std::string last_feature_errors;
 extern std::vector<FeatureErrorEntry> feature_error_entries;
@@ -96,7 +91,6 @@ extern std::vector<std::string> section_error_messages;
 extern int section_error_total;
 extern bool section_error_captured;
 extern std::vector<Plane> planes;
-extern int counts[3];
 
 void log(const char *fmt, ...);
 void check(ProError e, const char *op);
@@ -115,13 +109,7 @@ void capture_section_error(const char *phase, const char *message);
 ProSolidBody active_body();
 ProError outline(Pro3dPnt bounds[2]);
 nlohmann::json remove_empty_body();
-void refresh_planes();
 double volume();
-void expect_volume(double wanted);
-void extrude();
-void rounds();
-void hole(int index, double x, double y, double dia);
-ProError audit_cb(ProFeature *f, ProError status, ProAppData);
 ProError geom_cb(ProGeomitem *gi, ProError status, ProAppData data);
 
 // Generated Toolkit constant table (native/constants.inc) stays private to the

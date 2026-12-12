@@ -21,6 +21,7 @@
 #include "constraint_names.h"
 #include "constraint_compare.h"
 #include "preview.h"
+#include "feat_types_generated.inc"
 #include "inspection_sidecar.h"
 #include "stl_export.h"
 #include <algorithm>
@@ -296,23 +297,5 @@ ProFeature feature(const J &ref) {
     return f;
 }
 std::string type_name(int t) {
-    if (t == PRO_FEAT_CURVE)
-        return "sketch_or_curve";
-    if (t == PRO_FEAT_PROTRUSION || t == PRO_FEAT_FIRST_FEAT)
-        return "protrusion";
-    if (t == PRO_FEAT_CUT)
-        return "cut";
-    if (t == PRO_FEAT_ROUND)
-        return "round";
-    if (t == PRO_FEAT_CHAMFER)
-        return "chamfer";
-    if (t == PRO_FEAT_HOLE)
-        return "hole";
-    if (t == PRO_FEAT_SHELL)
-        return "shell";
-    if (t == PRO_FEAT_DATUM)
-        return "datum_plane";
-    if (t == PRO_FEAT_DATUM_AXIS)
-        return "datum_axis";
-    return "other";
+    return creov2::feat_type_name(t);
 }
