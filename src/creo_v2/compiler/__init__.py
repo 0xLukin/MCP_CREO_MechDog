@@ -10,6 +10,7 @@ from creo_v2.compiler.dsl_parser import (
     KNOWN_OPS,
     CompiledOp,
     canonical_plan_json,
+    normalize_sketch_entities,
     parse_raw_ops,
     validate_and_normalize_ops,
 )
@@ -45,6 +46,30 @@ class CompiledPlan(BaseModel):
         return out
 
 
+def _extract_feature_names(
+    existing_features: set[str] | list[dict[str, Any]] | None,
+    existing_feature_history: list[dict[str, Any]] | None,
+) -> set[str]:
+    names: set[str] = set()
+    if isinstance(existing_features, set):
+        names.update(existing_features)
+    elif isinstance(existing_features, list):
+        for item in existing_features:
+            if isinstance(item, dict):
+                for k in ("name", "label"):
+                    v = item.get(k)
+                    if isinstance(v, str) and v:
+                        names.add(v)
+    if isinstance(existing_feature_history, list):
+        for item in existing_feature_history:
+            if isinstance(item, dict):
+                for k in ("name", "label"):
+                    v = item.get(k)
+                    if isinstance(v, str) and v:
+                        names.add(v)
+    return names
+
+
 def compile_model_plan(
     ops_input: list[dict[str, Any]] | str,
     *,
@@ -53,15 +78,17 @@ def compile_model_plan(
     surface_finish: SurfaceFinish = "spark_erode",
     create: bool = False,
     current_revision: int | None = None,
-    existing_features: set[str] | None = None,
+    existing_features: set[str] | list[dict[str, Any]] | None = None,
+    existing_feature_history: list[dict[str, Any]] | None = None,
     skeleton: SkeletonDocument | None = None,
     lower_macros: bool = True,
 ) -> CompiledPlan:
-    """Compile, run dual-route plastic pre-check, and lower Phase 2 macros offline."""
+    """Compile, run cross-transaction dual-route plastic pre-check, and lower industrial macros offline."""
+    feature_names = _extract_feature_names(existing_features, existing_feature_history)
     compiled_ops = validate_and_normalize_ops(
         ops_input,
         current_revision=current_revision,
-        existing_features=existing_features,
+        existing_features=feature_names,
     )
     report = check_plastic_process(
         compiled_ops,
@@ -69,6 +96,8 @@ def compile_model_plan(
         material_profile=material_profile,
         surface_finish=surface_finish,
         create=create,
+        existing_features=existing_features,
+        existing_feature_history=existing_feature_history,
     )
     macro_warnings: list[str] = []
     macros_count = sum(1 for item in compiled_ops if item.op in LOWERABLE_MACROS)
@@ -95,6 +124,7 @@ __all__ = [
     "check_plastic_process",
     "compile_model_plan",
     "lower_plastic_macros",
+    "normalize_sketch_entities",
     "parse_raw_ops",
     "validate_and_normalize_ops",
 ]

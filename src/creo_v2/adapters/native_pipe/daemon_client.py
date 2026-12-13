@@ -60,6 +60,7 @@ from creo_v2.ports.dfm_heatmap import DFM_FLAG_SOLID_CORE, DfmMeshScalars
 DEFAULT_IDLE_SECONDS = 300
 STARTUP_WAIT_SECONDS = 20.0
 WATCHDOG_TIMEOUT_SECONDS = 2.0
+DEFAULT_LONG_OP_TIMEOUT_SECONDS = 300.0
 
 TransportFn = Callable[[str, dict[str, object], int, float], dict[str, object]]
 _CODE_MAP: dict[str, ErrorCode] = {e.value: e for e in ErrorCode}
@@ -396,7 +397,7 @@ class NativePipeCreoEngine(CreoEnginePort):
     def execute_plan(
         self, target: ModelRef, *, create: bool, model_type: ModelType, ops: list[dict[str, Any]],
         verify: dict[str, Any] | None = None, work_dir: str | None = None,
-        render_preview_path: str | None = None, timeout_s: float = 25.0,
+        render_preview_path: str | None = None, timeout_s: float = DEFAULT_LONG_OP_TIMEOUT_SECONDS,
     ) -> EngineExecResult:
         params: dict[str, Any] = {
             "target": target.ref, "create": create, "model_type": model_type,
@@ -435,7 +436,7 @@ class NativePipeCreoEngine(CreoEnginePort):
     def mirror_part(
         self, target: ModelRef, *, output_path: str, mirror_plane: str | dict[str, Any] = "RIGHT",
         mode: str = "shell_pair_mirror", strategy: str = "auto", break_dependency: bool = False,
-        overwrite: bool = False, timeout_s: float = 25.0,
+        overwrite: bool = False, timeout_s: float = DEFAULT_LONG_OP_TIMEOUT_SECONDS,
     ) -> EngineExecResult:
         params: dict[str, Any] = {
             "target": target.ref, "output_path": output_path, "mirror_plane": mirror_plane,
@@ -464,7 +465,8 @@ class NativePipeCreoEngine(CreoEnginePort):
     def split_bodies(
         self, target: ModelRef, *, output_dir: str, mode: str = "independent",
         break_dependency: bool = False, bodies: list[dict[str, Any]] | None = None,
-        assemble_into: str | None = None, overwrite: bool = False, timeout_s: float = 25.0,
+        assemble_into: str | None = None, overwrite: bool = False,
+        timeout_s: float = DEFAULT_LONG_OP_TIMEOUT_SECONDS,
     ) -> EngineExecResult:
         params: dict[str, Any] = {
             "target": target.ref, "output_dir": output_dir, "mode": mode,
@@ -493,12 +495,40 @@ class NativePipeCreoEngine(CreoEnginePort):
             extra_meta=extra, elapsed_ms=int(data.get("elapsed_ms", 0)),
         )
 
+    def import_geometry(
+        self, target: ModelRef, *, file_path: str, fmt: str | None = None,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> EngineExecResult:
+        params: dict[str, Any] = {
+            "file_path": file_path, "target": target.ref, "save": True, "verify_reload": True,
+        }
+        if fmt:
+            params["format"] = fmt.lower()
+        if work_dir:
+            params["work_dir"] = work_dir
+        data = self._call_v2("v2_import", params, timeout_s=timeout_s, kill_on_timeout=True)
+        model_raw, summary_raw = _as_dict(data.get("model")), _as_dict(data.get("summary"))
+        verified_raw = _as_dict(data.get("verified"))
+        state_hash = str(model_raw.get("state_hash") or data.get("state_hash") or "")
+        summary = _parse_summary(summary_raw, data)
+        fp = GeometryFingerprint(
+            units=summary.units, active_bodies=summary.bodies, volume_mm3=summary.volume_mm3,
+            area_mm2=summary.area_mm2, bbox_mm=summary.bbox_mm, feature_digest=state_hash,
+        )
+        return EngineExecResult(
+            ok=True, model=ModelIdentity(ref=target.ref, revision=0, state_hash=state_hash),
+            summary=summary, fingerprint=fp, changes=ModelChanges(created=["import_geometry"]),
+            saved_reloaded=bool(verified_raw.get("saved_reloaded", True)),
+            assertions_passed=bool(verified_raw.get("assertions_passed", True)),
+            elapsed_ms=int(data.get("elapsed_ms", 0)),
+        )
+
     def assemble(
         self, target: ModelRef, *, create: bool, actions: list[dict[str, Any]],
         check_interference: bool = True, compute_clearance: bool = True,
         interference_allowlist: list[dict[str, Any]] | None = None,
         kinematic_sweep: dict[str, Any] | None = None,
-        work_dir: str | None = None, timeout_s: float = 25.0,
+        work_dir: str | None = None, timeout_s: float = DEFAULT_LONG_OP_TIMEOUT_SECONDS,
     ) -> EngineAssembleResult:
         params: dict[str, Any] = {
             "target": target.ref, "create": create, "actions": actions,
@@ -549,8 +579,9 @@ class NativePipeCreoEngine(CreoEnginePort):
         material: str = "ABS", nominal_wall_mm: float | None = None,
         surface_finish: str = "spark_erode", shutoff_check: bool = True,
         shutoff_selectors: list[dict[str, Any]] | None = None,
+        interference_allowlist: list[dict[str, Any]] | None = None,
         include_mesh_scalars: bool = False, work_dir: str | None = None,
-        timeout_s: float = 20.0,
+        timeout_s: float = 60.0,
     ) -> EngineDfmResult:
         params: dict[str, Any] = {
             "target": target.ref, "main_pull_dir": list(main_pull_dir),
@@ -562,6 +593,8 @@ class NativePipeCreoEngine(CreoEnginePort):
             "shutoff_selectors": shutoff_selectors or [],
             "include_mesh_scalars": include_mesh_scalars, "max_defects": 32,
         }
+        if interference_allowlist:
+            params["interference_allowlist"] = interference_allowlist
         if nominal_wall_mm is not None:
             params["nominal_wall_mm"] = nominal_wall_mm
         if work_dir:
@@ -758,3 +791,9 @@ class NativePipeCreoEngine(CreoEnginePort):
             if low in (w_name, w_file) or low.startswith(f"{w_file}."):
                 return True
         return False
+
+    def raw_command(
+        self, cmd: str, params: dict[str, Any] | None = None, *, timeout_s: float = 30.0
+    ) -> dict[str, Any]:
+        """Developer-mode passthrough (only exposed when CREO_MCP_DEV=1)."""
+        return self._call_v2(cmd, params or {}, timeout_s=timeout_s)

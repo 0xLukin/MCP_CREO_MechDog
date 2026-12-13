@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "MCP_CREO_MechDog"
 dynamic = ["version"]
-description = "Local Creo Toolkit MCP service, installed from a source checkout"
+description = "Creo-MCP v2: AI-Native PTC Creo 12.4 Toolkit CAD, reverse engineering & plastic DFM MCP service"
 requires-python = ">=3.12"
 license = "MIT"
 dependencies = [
@@ -35,6 +35,7 @@ dev = [
 ]
 
 [project.scripts]
+creo-mcp = "creo_v2.__main__:main"
 creo-mcp-v2 = "creo_v2.__main__:main"
 
 [tool.setuptools]

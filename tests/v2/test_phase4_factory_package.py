@@ -217,8 +217,9 @@ def test_factory_package_flags_accuracy_and_naming_issues(tmp_path: Path) -> Non
     store.save_skeleton(_verified_skeleton())
 
     out_dir = tmp_path / "pkg_audit_warn"
-    res = app.export_svc.export(target="000s.asm", output_dir=str(out_dir), mode="factory_package")
-    assert res["native_audit_passed"] is False
+    with pytest.raises(CreoV2Error) as exc_info:
+        app.export_svc.export(target="000s.asm", output_dir=str(out_dir), mode="factory_package")
+    assert exc_info.value.error.code == ErrorCode.VALIDATION_ERROR
     nat = json.loads((out_dir / "01_Creo_Native/native_audit.json").read_text(encoding="utf-8"))
     assert nat["passed"] is False
     assert nat["accuracy_ok"] is False

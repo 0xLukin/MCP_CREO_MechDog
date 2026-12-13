@@ -725,12 +725,13 @@ void append_tess_tris_recursive(DaemonSessionState &session, ProMdl mdl, const d
                     continue;
                 double p[3][3];
                 for (int c = 0; c < 3; ++c) {
-                    const double lx = tess[i].vertices[idx[c]][0];
-                    const double ly = tess[i].vertices[idx[c]][1];
-                    const double lz = tess[i].vertices[idx[c]][2];
-                    p[c][0] = (lx * trf[0][0] + ly * trf[1][0] + lz * trf[2][0] + trf[3][0]) * s;
-                    p[c][1] = (lx * trf[0][1] + ly * trf[1][1] + lz * trf[2][1] + trf[3][1]) * s;
-                    p[c][2] = (lx * trf[0][2] + ly * trf[1][2] + lz * trf[2][2] + trf[3][2]) * s;
+                    // Convert local part vertex to mm first; `trf` is maintained strictly in mm world space!
+                    const double lx = tess[i].vertices[idx[c]][0] * s;
+                    const double ly = tess[i].vertices[idx[c]][1] * s;
+                    const double lz = tess[i].vertices[idx[c]][2] * s;
+                    p[c][0] = lx * trf[0][0] + ly * trf[1][0] + lz * trf[2][0] + trf[3][0];
+                    p[c][1] = lx * trf[0][1] + ly * trf[1][1] + lz * trf[2][1] + trf[3][1];
+                    p[c][2] = lx * trf[0][2] + ly * trf[1][2] + lz * trf[2][2] + trf[3][2];
                 }
                 double e1[3] = {p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]};
                 double e2[3] = {p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]};
@@ -780,14 +781,16 @@ void append_tess_tris_recursive(DaemonSessionState &session, ProMdl mdl, const d
     }
 
     if (mt == PRO_MDL_ASSEMBLY) {
+        const double asm_scale = read_export_mm_scale(session, mdl);
         struct WalkStl {
             DaemonSessionState *session;
             const double (*parent_trf)[4];
+            double asm_scale;
             double chord_mm;
             double angle_ctrl;
             std::vector<BinaryStlTri> *tris;
             int depth;
-        } ws{&session, trf, chord_mm, angle_ctrl, &out_tris, depth};
+        } ws{&session, trf, asm_scale, chord_mm, angle_ctrl, &out_tris, depth};
 
         auto cb = [](ProFeature *f, ProError st, ProAppData d) -> ProError {
             if (st != PRO_TK_NO_ERROR || !f)
@@ -806,6 +809,10 @@ void append_tess_tris_recursive(DaemonSessionState &session, ProMdl mdl, const d
             set_identity_4x4(local_m);
             ProAsmcompPositionGet(&comp, local_m);
             auto *w = static_cast<WalkStl *>(d);
+            // Convert local translation from current assembly's native length unit to mm before composing
+            local_m[3][0] *= w->asm_scale;
+            local_m[3][1] *= w->asm_scale;
+            local_m[3][2] *= w->asm_scale;
             double combined[4][4];
             mul_row_4x4(local_m, w->parent_trf, combined);
             append_tess_tris_recursive(*w->session, child, combined, w->chord_mm, w->angle_ctrl,
@@ -1588,6 +1595,168 @@ J handle_v2_setup_callback(JobContext &ctx, const J &req) {
     });
 }
 
+J handle_v2_import(JobContext &ctx, const J &req) {
+    ctx.set_stage("import_geometry");
+    std::string src_str = req.value("source_path", req.value("file", req.value("path", "")));
+    std::string target = req.value("target", "");
+    std::string fmt = to_lower_ascii(req.value("format", ""));
+    const std::string model_type_str = to_lower_ascii(req.value("model_type", "part"));
+    const bool do_save = req.value("save", true);
+    const bool do_verify_reload = req.value("verify_reload", true);
+    const bool overwrite = req.value("overwrite", false);
+
+    if (src_str.empty())
+        return ctx.err("VALIDATION_ERROR", "source_path/file is required for v2_import");
+    std::error_code ec;
+    fs::path src_p(wide(src_str));
+    if (!fs::is_regular_file(src_p, ec))
+        return ctx.err("VALIDATION_ERROR", "Source file does not exist: " + src_str);
+    src_p = fs::absolute(src_p, ec);
+
+    if (fmt.empty()) {
+        std::string ext = to_lower_ascii(utf8(src_p.extension().wstring()));
+        if (ext == ".stp" || ext == ".step")
+            fmt = "step";
+        else if (ext == ".igs" || ext == ".iges")
+            fmt = "iges";
+        else if (ext == ".x_t" || ext == ".x_b" || ext == ".xmt_txt" || ext == ".xmt_bin")
+            fmt = "parasolid";
+        else if (ext == ".stl")
+            fmt = "stl";
+        else if (ext == ".3mf")
+            fmt = "3mf";
+    }
+    ProIntfImportType itype = PRO_INTF_IMPORT_NONE;
+    if (fmt == "step" || fmt == "stp")
+        itype = PRO_INTF_IMPORT_STEP;
+    else if (fmt == "iges" || fmt == "igs")
+        itype = PRO_INTF_IMPORT_IGES;
+    else if (fmt == "parasolid" || fmt == "x_t" || fmt == "x_b")
+        itype = PRO_INTF_IMPORT_PARASOLID;
+    else if (fmt == "stl")
+        itype = PRO_INTF_IMPORT_STL;
+    else if (fmt == "3mf")
+        itype = PRO_INTF_IMPORT_3MF;
+    if (itype == PRO_INTF_IMPORT_NONE)
+        return ctx.err("VALIDATION_ERROR", "Unsupported v2_import format: " + fmt);
+
+    if (target.empty())
+        target = utf8(src_p.stem().wstring()) + (model_type_str == "assembly" ? ".asm" : ".prt");
+
+    std::wstring raw_path, mname;
+    ProMdlType mdl_type = PRO_MDL_PART;
+    DaemonSessionState::parse_target_spec(target, raw_path, mname, mdl_type);
+    if (model_type_str == "assembly")
+        mdl_type = PRO_MDL_ASSEMBLY;
+    if (mname.empty() || mname.size() >= PRO_MDLNAME_SIZE)
+        return ctx.err("VALIDATION_ERROR", "Target model name exceeds Creo 31-char limit: " + utf8(mname));
+
+    fs::path target_p(raw_path);
+    fs::path out_dir;
+    if (req.contains("work_dir") && req["work_dir"].is_string() &&
+        !req["work_dir"].get<std::string>().empty()) {
+        fs::path wd(wide(req["work_dir"].get<std::string>()));
+        target_p = target_p.is_absolute() ? target_p : (wd / target_p);
+        out_dir = target_p.parent_path();
+    } else {
+        out_dir = target_p.has_parent_path() ? target_p.parent_path() : src_p.parent_path();
+    }
+    fs::create_directories(out_dir, ec);
+    out_dir = fs::absolute(out_dir, ec);
+
+    ProMdlName mn = {};
+    wcscpy_s(mn, PRO_MDLNAME_SIZE, mname.c_str());
+    ProMdlfileType ftype = (mdl_type == PRO_MDL_ASSEMBLY) ? PRO_MDLFILE_ASSEMBLY : PRO_MDLFILE_PART;
+
+    ProMdl existing = nullptr;
+    if (ProMdlnameInit(mn, ftype, &existing) == PRO_TK_NO_ERROR && existing) {
+        if (!overwrite) {
+            return ctx.err("VALIDATION_ERROR",
+                           "Model '" + utf8(mname) + "' already exists in session (pass overwrite=true).");
+        }
+        ctx.session.forget_loaded(existing);
+        int wid = -1;
+        if (ProMdlWindowGet(existing, &wid) == PRO_TK_NO_ERROR && wid >= 0)
+            ProWindowDelete(wid);
+        ProMdlErase(existing);
+    }
+
+    ProPath imp_path = {};
+    if (src_p.wstring().size() >= PRO_PATH_SIZE)
+        return ctx.err("VALIDATION_ERROR", "Source path exceeds PRO_PATH_SIZE.");
+    wcscpy_s(imp_path, PRO_PATH_SIZE, src_p.wstring().c_str());
+
+    ProMdl created = nullptr;
+    ProError ierr = ProIntfimportModelWithOptionsMdlnameCreate(
+        imp_path, nullptr, itype, mdl_type, PRO_IMPORTREP_MASTER, mn, nullptr, nullptr, &created);
+    if (ierr != PRO_TK_NO_ERROR || !created) {
+        return ctx.err("REGEN_FAILED",
+                       "ProIntfimportModelWithOptionsMdlnameCreate failed (code=" +
+                           std::to_string(static_cast<int>(ierr)) + ")",
+                       "import_geometry", static_cast<int>(ierr));
+    }
+
+    FastSummaryResult pre_s = compute_fast_summary(created, &ctx.session);
+    FastSummaryResult final_s = pre_s;
+    std::wstring saved_disk;
+    bool saved_reloaded = false;
+    bool fp_matched = true;
+
+    if (do_save) {
+        ctx.set_stage("import_save");
+        ScopedWorkDir wd_s(out_dir.wstring());
+        ProPath dest = {};
+        wcscpy_s(dest, PRO_PATH_SIZE, out_dir.wstring().c_str());
+        ProError serr = ProMdlnameBackup(created, dest);
+        if (serr != PRO_TK_NO_ERROR) {
+            ProMdlErase(created);
+            return ctx.err("REGEN_FAILED",
+                           "Failed to save imported model (code=" +
+                               std::to_string(static_cast<int>(serr)) + ")",
+                           "import_save", static_cast<int>(serr));
+        }
+        saved_disk = DaemonSessionState::resolve_disk_file(
+            (out_dir / (mname + (mdl_type == PRO_MDL_ASSEMBLY ? L".asm" : L".prt"))).wstring());
+        if (do_verify_reload && !saved_disk.empty()) {
+            ctx.set_stage("import_reload_verify");
+            ctx.session.forget_loaded(created);
+            ProMdlErase(created);
+            created = nullptr;
+            ProPath rp = {};
+            wcscpy_s(rp, PRO_PATH_SIZE, saved_disk.c_str());
+            ProError lerr = ProMdlFiletypeLoad(rp, PRO_MDLFILE_UNUSED, PRO_B_FALSE, &created);
+            if (lerr != PRO_TK_NO_ERROR || !created) {
+                return ctx.err("REGEN_FAILED", "Reload verification of imported model failed",
+                               "import_reload", static_cast<int>(lerr));
+            }
+            final_s = compute_fast_summary(created, &ctx.session);
+            fp_matched = pre_s.fingerprint_matches(final_s);
+            saved_reloaded = true;
+        }
+    }
+
+    if (created && !ctx.session.is_daemon_loaded(created)) {
+        ctx.session.loaded_lru.push_back(DaemonLoadedEntry{
+            created, DaemonSessionState::to_upper(mname), mdl_type,
+            saved_disk.empty() ? raw_path : saved_disk, ++ctx.session.access_seq});
+        ctx.session.enforce_lru_cap(created);
+    }
+
+    return ctx.ok({
+        {"model",
+         {{"name", final_s.model_name},
+          {"type", final_s.model_type},
+          {"path", saved_disk.empty() ? final_s.origin_path : utf8(saved_disk)},
+          {"state_hash", final_s.state_hash}}},
+        {"source_path", utf8(src_p.wstring())},
+        {"format", fmt},
+        {"state_hash", final_s.state_hash},
+        {"summary", final_s.to_summary_json()},
+        {"fingerprint", final_s.to_fingerprint_json()},
+        {"verified", {{"saved_reloaded", saved_reloaded}, {"fingerprint_matched", fp_matched}}},
+    });
+}
+
 J v2_dispatch_request(DaemonSessionState &session, const J &req) {
     JobContext ctx(session, req);
     try {
@@ -1618,6 +1787,8 @@ J v2_dispatch_request(DaemonSessionState &session, const J &req) {
             return handle_v2_dfm_audit(ctx, req);
         if (ctx.cmd == "v2_export")
             return handle_v2_export(ctx, req);
+        if (ctx.cmd == "v2_import")
+            return handle_v2_import(ctx, req);
         if (ctx.cmd == "v2_factory_archive")
             return handle_v2_factory_archive(ctx, req);
         if (ctx.cmd == "v2_probe_licenses")

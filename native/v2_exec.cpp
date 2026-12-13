@@ -7,7 +7,13 @@
 #include "generic_internal.h"
 #include "operation_guard.h"
 #include "preview.h"
+#include <ProDimension.h>
+#include <ProFlexMirror.h>
+#include <ProFlxmdlOpts.h>
+#include <ProIntfimport.h>
+#include <ProRemoveBody.h>
 #include <ProReplace.h>
+#include <ProSplitBody.h>
 
 #include <cmath>
 #include <filesystem>
@@ -15,6 +21,42 @@
 namespace creov2 {
 
 namespace {
+
+DaemonSessionState *g_active_v2_session = nullptr;
+
+// Helper to detect external import format from extension or explicit format string.
+ProIntfImportType parse_intf_import_type(const std::string &path_str, const std::string &fmt) {
+    std::string f = fmt;
+    std::transform(f.begin(), f.end(), f.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (f.empty()) {
+        std::filesystem::path p(wide(path_str));
+        std::string ext = utf8(p.extension().wstring());
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ext == ".stp" || ext == ".step")
+            f = "step";
+        else if (ext == ".igs" || ext == ".iges")
+            f = "iges";
+        else if (ext == ".x_t" || ext == ".x_b" || ext == ".xmt_txt" || ext == ".xmt_bin")
+            f = "parasolid";
+        else if (ext == ".stl")
+            f = "stl";
+        else if (ext == ".3mf")
+            f = "3mf";
+    }
+    if (f == "step" || f == "stp")
+        return PRO_INTF_IMPORT_STEP;
+    if (f == "iges" || f == "igs")
+        return PRO_INTF_IMPORT_IGES;
+    if (f == "parasolid" || f == "x_t" || f == "x_b")
+        return PRO_INTF_IMPORT_PARASOLID;
+    if (f == "stl")
+        return PRO_INTF_IMPORT_STL;
+    if (f == "3mf")
+        return PRO_INTF_IMPORT_3MF;
+    return PRO_INTF_IMPORT_NONE;
+}
 
 struct SelectorFailure : public std::runtime_error {
     std::string code; // SELECTOR_AMBIGUOUS | SELECTOR_NOT_FOUND
@@ -213,29 +255,21 @@ J resolve_selector_v2(DaemonSessionState &session, ProMdl mdl, const J &sel,
         }
     }
 
-    // Build / hit in-memory topology cache using lightweight key (skip heavy mass/deps/tess/edges unless needed!)
-    const bool need_tess = (role == "inner" || role == "outer" || !filter_feat_name.empty());
+    // Build / hit in-memory topology cache using 2-RPC model signature (prevents stale cache on dim/state edits!)
+    const bool need_tess =
+        (role == "inner" || role == "outer" || !filter_feat_name.empty() || has_point);
     const bool need_edges = (select_kind == "edge");
     const bool need_area = has_area;
     std::string light_key;
+    uint64_t sig = compute_fast_model_sig(mdl);
     if (need_tess) {
         light_key = compute_fast_summary(mdl, &session).state_hash;
     } else {
-        int *fids = nullptr;
-        ProFeatStatus *fsts = nullptr;
-        int nf = 0;
-        ProArrayAlloc(0, sizeof(int), 1, reinterpret_cast<ProArray *>(&fids));
-        ProArrayAlloc(0, sizeof(ProFeatStatus), 1, reinterpret_cast<ProArray *>(&fsts));
-        if (ProSolidFeatstatusGet(static_cast<ProSolid>(mdl), &fids, &fsts, &nf) == PRO_TK_NO_ERROR)
-            light_key = "light_" + std::to_string(nf) + "_" + (nf > 0 ? std::to_string(fids[nf - 1]) : "0");
-        else
-            light_key = "light_fallback";
-        if (fids) ProArrayFree(reinterpret_cast<ProArray *>(&fids));
-        if (fsts) ProArrayFree(reinterpret_cast<ProArray *>(&fsts));
+        light_key = "sig_" + std::to_string(sig);
     }
     bool cache_hit = false;
-    auto topo = get_or_build_topology(session, mdl, light_key, cache_hit, need_tess, need_edges, 0,
-                                      nullptr, need_area);
+    auto topo = get_or_build_topology(session, mdl, light_key, cache_hit, need_tess, need_edges,
+                                      sig, nullptr, need_area);
 
     // Detect extrusion/pull axis for role=top|bottom|side (works on both XY->Z and XZ->Y sketches!)
     // Default model convention: if global_bbox spans Z, Z is up; if sketch was on XZ, check which axis matches.
@@ -293,6 +327,10 @@ J resolve_selector_v2(DaemonSessionState &session, ProMdl mdl, const J &sel,
                     role_ok = !sf.is_inner && sf.role != "inner";
                 } else {
                     role_ok = (sf.role == role);
+                    if (!role_ok && role == "side" && sf.has_axis &&
+                        (sf.type == "cylinder" || sf.type == "cone")) {
+                        role_ok = true;
+                    }
                     if (!role_ok && sf.has_normal && topo->global_bbox.valid()) {
                         if (role == "top")
                             role_ok = sf.normal[up_axis] > 0.95 &&
@@ -321,7 +359,7 @@ J resolve_selector_v2(DaemonSessionState &session, ProMdl mdl, const J &sel,
                 }
             }
             if (has_point) {
-                double d = std::sqrt(sf.bbox.dist_sq_to_point(wp[0], wp[1], wp[2]));
+                double d = topo->point_to_surface_dist(sf.id, wp, &sf);
                 penalty += d;
                 if (d > std::max(tol_mm, 0.5))
                     ok = false;
@@ -400,8 +438,14 @@ J resolve_selector_v2(DaemonSessionState &session, ProMdl mdl, const J &sel,
             if (filter_feat_id >= 0 && te.feature_id != filter_feat_id &&
                 te.adj_feat_ids[0] != filter_feat_id && te.adj_feat_ids[1] != filter_feat_id)
                 ok = false;
-            if (!curve_type.empty() && te.curve_type != curve_type)
-                ok = false;
+            if (!curve_type.empty()) {
+                if (curve_type == "circle") {
+                    if (te.curve_type != "circle" && te.curve_type != "arc")
+                        ok = false;
+                } else if (te.curve_type != curve_type) {
+                    ok = false;
+                }
+            }
             if (!role.empty() && topo->global_bbox.valid()) {
                 if (role == "top") {
                     if (std::fabs(te.bbox.lo[2] - z_hi) > z_tol ||
@@ -521,6 +565,56 @@ J resolve_selector_v2(DaemonSessionState &session, ProMdl mdl, const J &sel,
     }
 
     if (select_kind == "datum") {
+        if (where.contains("name") && where["name"].is_string()) {
+            std::string dname = where["name"].get<std::string>();
+            std::string up = canonical_plane_str(dname);
+            if (up == "XY")
+                return J::array({J{{"kind", "datum_plane"}, {"axis", "z"}}});
+            if (up == "XZ")
+                return J::array({J{{"kind", "datum_plane"}, {"axis", "y"}}});
+            if (up == "YZ")
+                return J::array({J{{"kind", "datum_plane"}, {"axis", "x"}}});
+            // Look up custom datum plane feature by name on mdl
+            struct DatumFind {
+                std::string want;
+                int sid = -1;
+            } df;
+            df.want = dname;
+            if (!df.want.empty() && df.want[0] == '@')
+                df.want = df.want.substr(1);
+            std::transform(df.want.begin(), df.want.end(), df.want.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            auto dcb = [](ProFeature *f, ProError st, ProAppData d) -> ProError {
+                if (st != PRO_TK_NO_ERROR)
+                    return PRO_TK_NO_ERROR;
+                auto *p = static_cast<DatumFind *>(d);
+                ProName pn = {};
+                if (ProModelitemNameGet(f, pn) == PRO_TK_NO_ERROR) {
+                    std::string s = utf8(pn);
+                    std::transform(s.begin(), s.end(), s.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                    if (s == p->want) {
+                        auto gcb = [](ProGeomitem *gi, ProError gst, ProAppData gd) -> ProError {
+                            if (gst == PRO_TK_NO_ERROR && gi->type == PRO_SURFACE) {
+                                *static_cast<int *>(gd) = gi->id;
+                                return PRO_TK_USER_ABORT;
+                            }
+                            return PRO_TK_NO_ERROR;
+                        };
+                        ProFeatureGeomitemVisit(f, PRO_SURFACE, gcb, nullptr, &p->sid);
+                        if (p->sid >= 0)
+                            return PRO_TK_USER_ABORT;
+                    }
+                }
+                return PRO_TK_NO_ERROR;
+            };
+            ProSolidFeatVisit(static_cast<ProSolid>(mdl), dcb, nullptr, &df);
+            if (df.sid >= 0)
+                return J::array({J{{"kind", "surface"}, {"id", df.sid}}});
+            throw SelectorFailure("SELECTOR_NOT_FOUND",
+                                  "Datum plane not found: " + dname, J::array(),
+                                  "Use XY/XZ/YZ/TOP/FRONT/RIGHT or an existing datum_plane label.");
+        }
         std::string axis = where.value("axis", "z");
         return J::array({J{{"kind", "datum_plane"}, {"axis", axis}}});
     }
@@ -546,20 +640,37 @@ J flatten_op(const J &raw_op, int op_index) {
     return flat;
 }
 
+void extract_profile_center(const J &prof, double &cx, double &cy) {
+    cx = 0.0;
+    cy = 0.0;
+    if (prof.contains("center") && prof["center"].is_array() && prof["center"].size() == 2) {
+        cx = prof["center"][0].get<double>();
+        cy = prof["center"][1].get<double>();
+        return;
+    }
+    if (prof.contains("cx") && prof["cx"].is_number())
+        cx = prof["cx"].get<double>();
+    else if (prof.contains("x") && prof["x"].is_number())
+        cx = prof["x"].get<double>();
+    if (prof.contains("cy") && prof["cy"].is_number())
+        cy = prof["cy"].get<double>();
+    else if (prof.contains("y") && prof["y"].is_number())
+        cy = prof["y"].get<double>();
+}
+
 // Build a native sketch op from compact profile spec ({type: rect|circle|polygon, ...}).
 J build_sketch_from_profile(const std::string &sk_label, const std::string &plane_str,
-                            const J &profile, double offset_mm = 0.0) {
+                            const J &profile, double offset_mm = 0.0,
+                            double geom_tol_mm = 0.001) {
     J entities = J::array();
     std::string ptype = profile.value("type", "rect");
-    if (ptype == "rect" || ptype == "rectangle") {
+    if (profile.contains("entities") && profile["entities"].is_array()) {
+        entities = profile["entities"];
+    } else if (ptype == "rect" || ptype == "rectangle") {
         double w = profile.value("w", profile.value("width", 20.0));
         double h = profile.value("h", profile.value("height", 20.0));
         double cx = 0.0, cy = 0.0;
-        if (profile.contains("center") && profile["center"].is_array() &&
-            profile["center"].size() == 2) {
-            cx = profile["center"][0].get<double>();
-            cy = profile["center"][1].get<double>();
-        }
+        extract_profile_center(profile, cx, cy);
         entities.push_back({
             {"type", "rectangle"},
             {"name", "rect_1"},
@@ -570,31 +681,35 @@ J build_sketch_from_profile(const std::string &sk_label, const std::string &plan
         double r = profile.contains("diameter_mm")
                        ? profile["diameter_mm"].get<double>() / 2.0
                        : profile.value("r", profile.value("radius", 5.0));
-        J center = profile.contains("center") ? profile["center"] : J::array({0.0, 0.0});
-        entities.push_back({{"type", "circle"}, {"name", "circ_1"}, {"center", center}, {"radius", r}});
+        double cx = 0.0, cy = 0.0;
+        extract_profile_center(profile, cx, cy);
+        entities.push_back({{"type", "circle"}, {"name", "circ_1"}, {"center", {cx, cy}}, {"radius", r}});
     } else if (ptype == "ring") {
         double r_out = profile.value("outer_r", profile.value("outer_diameter_mm", 8.0) * 0.5);
         double r_in = profile.value("inner_r", profile.value("inner_diameter_mm", 4.0) * 0.5);
-        J center = profile.contains("center") ? profile["center"] : J::array({0.0, 0.0});
-        entities.push_back({{"type", "circle"}, {"name", "circ_outer"}, {"center", center}, {"radius", r_out}});
+        double cx = 0.0, cy = 0.0;
+        extract_profile_center(profile, cx, cy);
+        entities.push_back({{"type", "circle"}, {"name", "circ_outer"}, {"center", {cx, cy}}, {"radius", r_out}});
         if (r_in > 1e-4 && r_in < r_out)
-            entities.push_back({{"type", "circle"}, {"name", "circ_inner"}, {"center", center}, {"radius", r_in}});
+            entities.push_back({{"type", "circle"}, {"name", "circ_inner"}, {"center", {cx, cy}}, {"radius", r_in}});
     } else if ((ptype == "polygon" || ptype == "polyline") && profile.contains("points")) {
         entities.push_back({{"type", "polyline"},
                             {"name", "poly_1"},
                             {"points", profile["points"]},
                             {"closed", true}});
-    } else if (profile.contains("entities") && profile["entities"].is_array()) {
-        entities = profile["entities"];
     } else {
         throw std::runtime_error("Unsupported inline profile type: " + ptype);
     }
+    double tol = geom_tol_mm;
+    if (profile.contains("geometry_tolerance_mm") && profile["geometry_tolerance_mm"].is_number())
+        tol = profile["geometry_tolerance_mm"].get<double>();
     J sk = {
         {"op", "sketch"},
         {"label", sk_label},
         {"plane", plane_str},
         {"offset", offset_mm},
         {"dimensioning", "coordinates"},
+        {"geometry_tolerance_mm", tol},
         {"entities", std::move(entities)},
         {"constraints", J::array()},
         {"dimensions", J::array()},
@@ -694,6 +809,19 @@ bool try_fast_inline_extrude(DaemonSessionState &session, const J &op, bool is_c
     std::string depth_type = op.value("depth_type", "blind");
     std::string dir_str = op.value("direction", "positive");
 
+    // Never silently drop advanced extrude parameters: bail out to full extrude_or_revolve kernel!
+    if (depth_type != "blind" && depth_type != "symmetric" && depth_type != "through_all")
+        return false;
+    if (op.contains("to_surface_ref") || op.contains("depth2") || op.contains("depth2_mm") ||
+        op.contains("depth2_type") || op.contains("depth2_surface_ref") ||
+        op.contains("scope") || op.contains("mirror_plane"))
+        return false;
+    double draft_val = op.value("draft_angle", op.value("draft_deg", 0.0));
+    if (std::fabs(draft_val) > 1e-6)
+        return false;
+    if (op.value("thin", false) || op.contains("thin_thickness") || op.contains("thin_thickness_mm"))
+        return false;
+
     ProSelection sk_sel = selection(sk_sid, PRO_SURFACE);
     ProSelection up_sel = selection(up_sid, PRO_SURFACE);
     ProSelection h_sel = selection(h_sid, PRO_SURFACE);
@@ -791,10 +919,7 @@ bool try_fast_inline_extrude(DaemonSessionState &session, const J &op, bool is_c
         double w = prof.value("w", prof.value("width", 20.0));
         double h = prof.value("h", prof.value("height", 20.0));
         double cx = 0.0, cy = 0.0;
-        if (prof.contains("center") && prof["center"].is_array() && prof["center"].size() == 2) {
-            cx = prof["center"][0].get<double>();
-            cy = prof["center"][1].get<double>();
-        }
+        extract_profile_center(prof, cx, cy);
         eps = std::min(0.1, std::min(w, h) * 0.01);
         double corners[4][2] = {{cx - w * 0.5, cy - h * 0.5},
                                 {cx + w * 0.5, cy - h * 0.5},
@@ -815,10 +940,7 @@ bool try_fast_inline_extrude(DaemonSessionState &session, const J &op, bool is_c
         double r = prof.contains("diameter_mm") ? prof["diameter_mm"].get<double>() * 0.5
                                                 : prof.value("r", prof.value("radius", 5.0));
         double cx = 0.0, cy = 0.0;
-        if (prof.contains("center") && prof["center"].is_array() && prof["center"].size() == 2) {
-            cx = prof["center"][0].get<double>();
-            cy = prof["center"][1].get<double>();
-        }
+        extract_profile_center(prof, cx, cy);
         eps = std::min(0.1, r * 0.02);
         Pro2dCircledef c = {};
         c.type = PRO_2D_CIRCLE;
@@ -1170,6 +1292,562 @@ void execute_replace_surface(DaemonSessionState &session, const J &op, const std
     };
 }
 
+// Resolve a datum plane / quilt / surface reference used by split_body & mirror_feature.
+bool resolve_plane_or_quilt_ref(DaemonSessionState &session, const J &spec, int &out_id,
+                                ProType &out_type, bool prefer_quilt = true) {
+    auto extract_from_feat = [&](ProFeature &feat) -> bool {
+        auto gcb = [](ProGeomitem *gi, ProError gst, ProAppData d) -> ProError {
+            if (gst == PRO_TK_NO_ERROR) {
+                *static_cast<int *>(d) = gi->id;
+                return PRO_TK_USER_ABORT;
+            }
+            return PRO_TK_NO_ERROR;
+        };
+        if (prefer_quilt) {
+            int qid = -1;
+            ProFeatureGeomitemVisit(&feat, PRO_QUILT, gcb, nullptr, &qid);
+            if (qid > 0) {
+                out_id = qid;
+                out_type = PRO_QUILT;
+                return true;
+            }
+        }
+        int sid = -1;
+        ProFeatureGeomitemVisit(&feat, PRO_SURFACE, gcb, nullptr, &sid);
+        if (sid > 0) {
+            out_id = sid;
+            out_type = PRO_SURFACE;
+            return true;
+        }
+        if (!prefer_quilt) {
+            int qid = -1;
+            ProFeatureGeomitemVisit(&feat, PRO_QUILT, gcb, nullptr, &qid);
+            if (qid > 0) {
+                out_id = qid;
+                out_type = PRO_QUILT;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (spec.is_number_integer()) {
+        out_id = spec.get<int>();
+        out_type = PRO_SURFACE;
+        return out_id > 0;
+    }
+    if (spec.is_string()) {
+        std::string s = spec.get<std::string>();
+        std::string up = s;
+        std::transform(up.begin(), up.end(), up.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        // Check explicit principal shorthands first
+        if (up == "XY" || up == "XZ" || up == "YZ") {
+            std::array<int, 3> dtm = get_principal_datum_sids(session, board);
+            int idx = (up == "YZ") ? 0 : (up == "XZ") ? 1 : 2;
+            if (dtm[static_cast<size_t>(idx)] >= 0) {
+                out_id = dtm[static_cast<size_t>(idx)];
+                out_type = PRO_SURFACE;
+                return true;
+            }
+        }
+        // Try feature name lookup (matches FRONT/TOP/RIGHT or custom @datum_plane / @quilt)
+        ProFeature f = {};
+        if (find_feature_by_label(s, f) && extract_from_feat(f))
+            return true;
+        // Fallback standard datum plane aliases
+        if (up == "FRONT" || up == "TOP" || up == "RIGHT") {
+            std::string cp = (up == "TOP") ? "XY" : canonical_plane_str(up);
+            std::array<int, 3> dtm = get_principal_datum_sids(session, board);
+            int idx = (cp == "YZ") ? 0 : (cp == "XZ") ? 1 : 2;
+            if (dtm[static_cast<size_t>(idx)] >= 0) {
+                out_id = dtm[static_cast<size_t>(idx)];
+                out_type = PRO_SURFACE;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (spec.is_object()) {
+        std::string kind = spec.value("kind", "");
+        if (kind == "quilt" && spec.contains("id") && spec["id"].is_number_integer()) {
+            out_id = spec["id"].get<int>();
+            out_type = PRO_QUILT;
+            return out_id > 0;
+        }
+        if (kind == "surface" && spec.contains("id") && spec["id"].is_number_integer()) {
+            out_id = spec["id"].get<int>();
+            out_type = PRO_SURFACE;
+            return out_id > 0;
+        }
+        if (kind == "datum_plane" && spec.contains("axis") && spec["axis"].is_string()) {
+            std::string ax = spec["axis"].get<std::string>();
+            int idx = (ax == "x" || ax == "X") ? 0 : (ax == "y" || ax == "Y") ? 1 : 2;
+            std::array<int, 3> dtm = get_principal_datum_sids(session, board);
+            if (dtm[static_cast<size_t>(idx)] >= 0) {
+                out_id = dtm[static_cast<size_t>(idx)];
+                out_type = PRO_SURFACE;
+                return true;
+            }
+        }
+        if (spec.contains("feature") && spec["feature"].is_string() && !spec.contains("select")) {
+            ProFeature f = {};
+            if (find_feature_by_label(spec["feature"].get<std::string>(), f) &&
+                extract_from_feat(f))
+                return true;
+        }
+        if (spec.contains("select")) {
+            J resolved = resolve_selector_v2(session, board, spec, "face");
+            if (!resolved.empty()) {
+                return resolve_plane_or_quilt_ref(session, resolved[0], out_id, out_type,
+                                                  prefer_quilt);
+            }
+        }
+        // Generic native ref fallback
+        ProSelection sel = resolve(spec);
+        if (sel) {
+            ProModelitem mi = {};
+            bool ok = (ProSelectionModelitemGet(sel, &mi) == PRO_TK_NO_ERROR && mi.id > 0);
+            ProSelectionFree(&sel);
+            if (ok) {
+                out_id = mi.id;
+                out_type = mi.type;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Execute native PRO_FEAT_SPLIT_BODY (ProSplitBody.h) on active `board`.
+void execute_split_body(DaemonSessionState &session, const J &op, const std::string &label) {
+    const J *tool_spec = nullptr;
+    for (const char *k : {"splitting_object", "split_plane", "plane", "surface", "quilt",
+                          "target_plane", "tool"}) {
+        if (op.contains(k) && !op[k].is_null()) {
+            tool_spec = &op[k];
+            break;
+        }
+    }
+    if (!tool_spec)
+        throw std::runtime_error(
+            "split_body requires 'splitting_object' (or 'split_plane'/'plane'/'surface'/'quilt').");
+
+    int tool_id = -1;
+    ProType tool_type = PRO_SURFACE;
+    if (!resolve_plane_or_quilt_ref(session, *tool_spec, tool_id, tool_type, true) || tool_id <= 0)
+        throw std::runtime_error("split_body: failed to resolve splitting_object reference.");
+
+    int target_body_id = -1;
+    if (op.contains("body_id") && op["body_id"].is_number_integer()) {
+        target_body_id = op["body_id"].get<int>();
+    } else {
+        ProSolidBody def_b = {};
+        if (ProSolidDefaultBodyGet(static_cast<ProSolid>(board), &def_b) == PRO_TK_NO_ERROR &&
+            def_b.id > 0) {
+            target_body_id = def_b.id;
+        } else {
+            ProSolidBody *bodies = nullptr;
+            if (ProSolidBodiesCollect(static_cast<ProSolid>(board), &bodies) == PRO_TK_NO_ERROR &&
+                bodies) {
+                int nb = 0;
+                ProArraySizeGet(reinterpret_cast<ProArray>(bodies), &nb);
+                for (int i = 0; i < nb; ++i) {
+                    ProSolidBodyState st = PRO_BODY_STATE_NONE;
+                    if (ProSolidBodyStateGet(&bodies[i], &st) == PRO_TK_NO_ERROR &&
+                        st == PRO_BODY_STATE_ACTIVE) {
+                        target_body_id = bodies[i].id;
+                        break;
+                    }
+                }
+                ProArrayFree(reinterpret_cast<ProArray *>(&bodies));
+            }
+        }
+    }
+    if (target_body_id <= 0)
+        throw std::runtime_error("split_body: no active solid body found to split.");
+
+    ProSelection body_sel = selection(target_body_id, PRO_BODY);
+    ProSelection tool_sel = selection(tool_id, tool_type);
+
+    ProElement root = node(nullptr, PRO_E_FEATURE_TREE);
+    integer(root, PRO_E_FEATURE_TYPE, PRO_FEAT_SPLIT_BODY);
+    text(root, PRO_E_STD_FEATURE_NAME, wide(label).c_str());
+    integer(root, PRO_E_SPLIT_BY_OPTION, PRO_SPLIT_BY_SPLITTING_OBJ);
+    integer(root, PRO_E_SPLIT_BODY_TYPE, PRO_SPLIT_BODY);
+    ProElement sb = node(root, PRO_E_SPLIT_BODY);
+    ref(sb, PRO_E_SPLIT_TARGET_BODY, body_sel);
+    ref(sb, PRO_E_SPLIT_BODY_REF, tool_sel);
+    int slice_opt = PRO_E_SPLIT_BODY_SLICE_FIRST_OPT;
+    if (op.contains("slice_side") && op["slice_side"].is_number_integer() &&
+        op["slice_side"].get<int>() == 2) {
+        slice_opt = PRO_E_SPLIT_BODY_SLICE_SECOND_OPT;
+    } else if (op.contains("slice_side") && op["slice_side"].is_string() &&
+               (op["slice_side"].get<std::string>() == "second" ||
+                op["slice_side"].get<std::string>() == "side2")) {
+        slice_opt = PRO_E_SPLIT_BODY_SLICE_SECOND_OPT;
+    }
+    integer(sb, PRO_E_SPLIT_BODY_SLICE_OPT, slice_opt);
+    integer(sb, PRO_E_SPLIT_TOOL_EXTEND_OPT,
+            op.value("extend_tool", true) ? PRO_E_SPLIT_TOOL_EXTEND_OPT_YES
+                                          : PRO_E_SPLIT_TOOL_EXTEND_OPT_NO);
+
+    ProSelectionFree(&body_sel);
+    ProSelectionFree(&tool_sel);
+
+    ProFeature f = create(root);
+    ProElementFree(&root);
+
+    std::vector<int> active_ids;
+    ProSolidBody *bodies = nullptr;
+    if (ProSolidBodiesCollect(static_cast<ProSolid>(board), &bodies) == PRO_TK_NO_ERROR && bodies) {
+        int nb = 0;
+        ProArraySizeGet(reinterpret_cast<ProArray>(bodies), &nb);
+        for (int i = 0; i < nb; ++i) {
+            ProSolidBodyState st = PRO_BODY_STATE_NONE;
+            if (ProSolidBodyStateGet(&bodies[i], &st) == PRO_TK_NO_ERROR &&
+                st == PRO_BODY_STATE_ACTIVE)
+                active_ids.push_back(bodies[i].id);
+        }
+        ProArrayFree(reinterpret_cast<ProArray *>(&bodies));
+    }
+
+    aliases[label] = {
+        {"feature_id", f.id},
+        {"type", "split_body"},
+        {"target_body_id", target_body_id},
+        {"active_body_ids", active_ids},
+    };
+}
+
+// Execute native PRO_FEAT_REMOVEBODY (ProRemoveBody.h) on active `board`.
+void execute_remove_body(DaemonSessionState &, const J &op, const std::string &label) {
+    std::vector<int> all_active;
+    ProSolidBody *bodies = nullptr;
+    if (ProSolidBodiesCollect(static_cast<ProSolid>(board), &bodies) == PRO_TK_NO_ERROR && bodies) {
+        int nb = 0;
+        ProArraySizeGet(reinterpret_cast<ProArray>(bodies), &nb);
+        for (int i = 0; i < nb; ++i) {
+            ProSolidBodyState st = PRO_BODY_STATE_NONE;
+            if (ProSolidBodyStateGet(&bodies[i], &st) == PRO_TK_NO_ERROR &&
+                st == PRO_BODY_STATE_ACTIVE)
+                all_active.push_back(bodies[i].id);
+        }
+        ProArrayFree(reinterpret_cast<ProArray *>(&bodies));
+    }
+    if (all_active.empty())
+        throw std::runtime_error("remove_body: model has no active bodies.");
+
+    std::vector<int> to_remove;
+    if (op.contains("body_id") && op["body_id"].is_number_integer()) {
+        to_remove.push_back(op["body_id"].get<int>());
+    } else if (op.contains("body_ids") && op["body_ids"].is_array()) {
+        for (const auto &v : op["body_ids"]) {
+            if (v.is_number_integer())
+                to_remove.push_back(v.get<int>());
+        }
+    } else if (op.contains("body_index") && op["body_index"].is_number_integer()) {
+        int idx = op["body_index"].get<int>();
+        if (idx < 0 || static_cast<size_t>(idx) >= all_active.size())
+            throw std::runtime_error("remove_body: body_index out of range.");
+        to_remove.push_back(all_active[static_cast<size_t>(idx)]);
+    } else if (op.contains("keep_body_id") && op["keep_body_id"].is_number_integer()) {
+        int keep = op["keep_body_id"].get<int>();
+        for (int bid : all_active) {
+            if (bid != keep)
+                to_remove.push_back(bid);
+        }
+    } else {
+        throw std::runtime_error(
+            "remove_body requires 'body_id', 'body_ids', 'body_index', or 'keep_body_id'.");
+    }
+
+    if (to_remove.empty())
+        throw std::runtime_error("remove_body: no target body resolved for removal.");
+
+    ProElement root = node(nullptr, PRO_E_FEATURE_TREE);
+    integer(root, PRO_E_FEATURE_TYPE, PRO_FEAT_REMOVEBODY);
+    text(root, PRO_E_STD_FEATURE_NAME, wide(label).c_str());
+
+    ProElement bsel_elem = node(root, PRO_E_BODY_SELECT);
+    ProReference *refs = nullptr;
+    CK(ProArrayAlloc(0, sizeof(ProReference), 1, reinterpret_cast<ProArray *>(&refs)));
+    for (int bid : to_remove) {
+        ProSelection sel = selection(bid, PRO_BODY);
+        ProReference r = nullptr;
+        ProError rerr = ProSelectionToReference(sel, &r);
+        ProSelectionFree(&sel);
+        if (rerr != PRO_TK_NO_ERROR || !r) {
+            ProArrayFree(reinterpret_cast<ProArray *>(&refs));
+            ProElementFree(&root);
+            throw std::runtime_error("remove_body: failed to build body reference for id=" +
+                                     std::to_string(bid));
+        }
+        ProArrayObjectAdd(reinterpret_cast<ProArray *>(&refs), PRO_VALUE_UNUSED, 1, &r);
+    }
+    ProError set_err = ProElementReferencesSet(bsel_elem, refs);
+    ProArrayFree(reinterpret_cast<ProArray *>(&refs));
+    if (set_err != PRO_TK_NO_ERROR) {
+        ProElementFree(&root);
+        check(set_err, "remove_body_refs");
+    }
+
+    ProFeature f = create(root);
+    ProElementFree(&root);
+    aliases[label] = {
+        {"feature_id", f.id},
+        {"type", "remove_body"},
+        {"removed_body_ids", to_remove},
+    };
+}
+
+// Execute FMX ProFlexMirror for solid feature surfaces (when mirror target is a solid feature).
+void execute_flex_mirror_feature(DaemonSessionState &session, const J &op,
+                                 const std::string &label, const std::vector<int> &surf_ids,
+                                 int plane_sid) {
+    if (surf_ids.empty())
+        throw std::runtime_error("mirror_feature: target feature owns no surfaces to mirror.");
+
+    J surf_refs = J::array();
+    for (int sid : surf_ids)
+        surf_refs.push_back({{"kind", "surface"}, {"id", sid}});
+
+    ProElement root = node(nullptr, PRO_E_FEATURE_TREE);
+    integer(root, PRO_E_FEATURE_TYPE, PRO_FEAT_GROUP_HEAD);
+    text(root, PRO_E_STD_FEATURE_NAME, wide(label).c_str());
+
+    ProElement refs_node = node(root, PRO_E_MGF_REFS);
+    surface_collection(node(refs_node, PRO_E_STD_SURF_COLLECTION_APPL), surf_refs);
+    ProSelection pl_sel = selection(plane_sid, PRO_SURFACE);
+    ref(refs_node, PRO_E_MGF_MIRROR_PLANE, pl_sel);
+    ProSelectionFree(&pl_sel);
+
+    ProElement opts = node(root, PRO_E_FLEX_OPTS_CMPND);
+    integer(opts, PRO_E_FLEX_ATTACH_GEOM,
+            op.value("attach", true) ? PRO_FLEXMODEL_OPT_YES : PRO_FLEXMODEL_OPT_NO);
+    integer(opts, PRO_E_FLEX_CR_RND_GEOM, PRO_FLEXMODEL_OPT_YES);
+    integer(opts, PRO_E_FLEX_KEEP_ORIG_GEOM,
+            op.value("keep_original", true) ? PRO_FLEXMODEL_OPT_YES : PRO_FLEXMODEL_OPT_NO);
+    integer(opts, PRO_E_FLEX_PROPAGATE_TANGENCY, PRO_FLEXMODEL_OPT_YES);
+
+    ProModelitem mdl_item = {};
+    CK(ProMdlToModelitem(board, &mdl_item));
+    ProSelection mdl_sel = nullptr;
+    CK(ProSelectionAlloc(nullptr, &mdl_item, &mdl_sel));
+    ProFeatureCreateOptions *copts = nullptr;
+    CK(ProArrayAlloc(1, sizeof(ProFeatureCreateOptions), 1, reinterpret_cast<ProArray *>(&copts)));
+    copts[0] = PRO_FEAT_CR_NO_OPTS;
+    ProFeature f = {};
+    ProErrorlist es = {};
+    ProError err = ProFeatureWithoptionsCreate(mdl_sel, root, copts, PRO_REGEN_NO_FLAGS, &f, &es);
+    ProArrayFree(reinterpret_cast<ProArray *>(&copts));
+    ProSelectionFree(&mdl_sel);
+    ProElementFree(&root);
+    if (err == PRO_TK_NO_LICENSE) {
+        throw std::runtime_error(
+            "CAPABILITY_UNAVAILABLE: Flexible Modeling (FMX) license is required for solid "
+            "feature mirror_feature (PRO_TK_NO_LICENSE=-40). Use whole-part mirror or symmetric "
+            "modeling instead.");
+    }
+    errors(es);
+    check(err, "flex_mirror_feature");
+    aliases[label] = {
+        {"feature_id", f.id},
+        {"type", "mirror_feature"},
+        {"implementation", "flex_mirror"},
+        {"mirrored_surfaces", static_cast<int>(surf_ids.size())},
+    };
+    (void)session;
+}
+
+// Execute modify_dim: in-place parametric dimension modification + regeneration verification.
+void execute_modify_dim(DaemonSessionState &, const J &op, const std::string &label) {
+    J items = J::array();
+    if (op.contains("values") && op["values"].is_array() && !op["values"].empty()) {
+        items = op["values"];
+    } else {
+        items.push_back(op);
+    }
+
+    struct DimRec {
+        ProDimension dim = {};
+        std::string sym_up;
+        double old_val = 0.0;
+    };
+
+    auto collect_dims_for_feature = [](ProFeature &feat) {
+        std::vector<DimRec> out;
+        auto cb = [](ProDimension *d, ProError st, ProAppData data) -> ProError {
+            if (st != PRO_TK_NO_ERROR)
+                return PRO_TK_NO_ERROR;
+            auto *vec = static_cast<std::vector<DimRec> *>(data);
+            DimRec r;
+            r.dim = *d;
+            ProName sn = {};
+            if (ProDimensionSymbolGet(d, sn) == PRO_TK_NO_ERROR) {
+                r.sym_up = utf8(sn);
+                std::transform(r.sym_up.begin(), r.sym_up.end(), r.sym_up.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            }
+            ProDimensionValueGet(d, &r.old_val);
+            vec->push_back(std::move(r));
+            return PRO_TK_NO_ERROR;
+        };
+        ProFeatureDimensionVisit(&feat, cb, nullptr, &out);
+        return out;
+    };
+
+    auto collect_all_model_dims = []() {
+        std::vector<DimRec> out;
+        auto cb = [](ProDimension *d, ProError st, ProAppData data) -> ProError {
+            if (st != PRO_TK_NO_ERROR)
+                return PRO_TK_NO_ERROR;
+            auto *vec = static_cast<std::vector<DimRec> *>(data);
+            DimRec r;
+            r.dim = *d;
+            ProName sn = {};
+            if (ProDimensionSymbolGet(d, sn) == PRO_TK_NO_ERROR) {
+                r.sym_up = utf8(sn);
+                std::transform(r.sym_up.begin(), r.sym_up.end(), r.sym_up.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            }
+            ProDimensionValueGet(d, &r.old_val);
+            vec->push_back(std::move(r));
+            return PRO_TK_NO_ERROR;
+        };
+        ProSolidDimensionVisit(static_cast<ProSolid>(board), PRO_B_FALSE, cb, nullptr, &out);
+        return out;
+    };
+
+    std::vector<DimRec> cached_all_dims;
+    bool loaded_all_dims = false;
+    J modified_list = J::array();
+
+    for (const auto &it : items) {
+        if (!it.is_object())
+            throw std::runtime_error("modify_dim item must be an object.");
+
+        ProDimension target_dim = {};
+        bool found = false;
+        double old_val = 0.0;
+        std::string matched_sym;
+
+        int explicit_id = -1;
+        if (it.contains("id") && it["id"].is_number_integer())
+            explicit_id = it["id"].get<int>();
+        else if (it.contains("dim_id") && it["dim_id"].is_number_integer())
+            explicit_id = it["dim_id"].get<int>();
+
+        std::string want_sym;
+        if (it.contains("symbol") && it["symbol"].is_string()) {
+            want_sym = it["symbol"].get<std::string>();
+            std::transform(want_sym.begin(), want_sym.end(), want_sym.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        }
+
+        if (explicit_id > 0) {
+            if (ProModelitemInit(board, explicit_id, PRO_DIMENSION, &target_dim) != PRO_TK_NO_ERROR)
+                throw std::runtime_error("modify_dim: dimension id not found: " +
+                                         std::to_string(explicit_id));
+            CK(ProDimensionValueGet(&target_dim, &old_val));
+            ProName sn = {};
+            if (ProDimensionSymbolGet(&target_dim, sn) == PRO_TK_NO_ERROR)
+                matched_sym = utf8(sn);
+            found = true;
+        } else if (it.contains("feature") && it["feature"].is_string() &&
+                   !it["feature"].get<std::string>().empty()) {
+            ProFeature feat = {};
+            std::string fname = it["feature"].get<std::string>();
+            if (!find_feature_by_label(fname, feat))
+                throw std::runtime_error("modify_dim: feature not found: " + fname);
+            auto fdims = collect_dims_for_feature(feat);
+            if (fdims.empty())
+                throw std::runtime_error("modify_dim: feature has no editable dimensions: " +
+                                         fname);
+            if (!want_sym.empty()) {
+                for (const auto &dr : fdims) {
+                    if (dr.sym_up == want_sym) {
+                        target_dim = dr.dim;
+                        old_val = dr.old_val;
+                        matched_sym = dr.sym_up;
+                        found = true;
+                        break;
+                    }
+                }
+            } else {
+                int idx = it.value("dim_index", 0);
+                if (idx < 0 || static_cast<size_t>(idx) >= fdims.size())
+                    throw std::runtime_error("modify_dim: dim_index out of range for feature " +
+                                             fname);
+                target_dim = fdims[static_cast<size_t>(idx)].dim;
+                old_val = fdims[static_cast<size_t>(idx)].old_val;
+                matched_sym = fdims[static_cast<size_t>(idx)].sym_up;
+                found = true;
+            }
+        } else if (!want_sym.empty()) {
+            if (!loaded_all_dims) {
+                cached_all_dims = collect_all_model_dims();
+                loaded_all_dims = true;
+            }
+            for (const auto &dr : cached_all_dims) {
+                if (dr.sym_up == want_sym) {
+                    target_dim = dr.dim;
+                    old_val = dr.old_val;
+                    matched_sym = dr.sym_up;
+                    found = true;
+                    break;
+                }
+            }
+        } else {
+            throw std::runtime_error(
+                "modify_dim requires 'id'/'dim_id', 'symbol', or 'feature' to identify target dimension.");
+        }
+
+        if (!found)
+            throw std::runtime_error("modify_dim: target dimension not found (symbol=" + want_sym +
+                                     ").");
+
+        double new_val = old_val;
+        bool has_abs = false;
+        for (const char *vk : {"value", "value_mm", "new_value"}) {
+            if (it.contains(vk) && it[vk].is_number()) {
+                new_val = it[vk].get<double>();
+                has_abs = true;
+                break;
+            }
+        }
+        if (!has_abs) {
+            bool has_delta = false;
+            for (const char *dk : {"delta_mm", "delta"}) {
+                if (it.contains(dk) && it[dk].is_number()) {
+                    new_val = old_val + it[dk].get<double>();
+                    has_delta = true;
+                    break;
+                }
+            }
+            if (!has_delta)
+                throw std::runtime_error(
+                    "modify_dim requires 'value'/'value_mm'/'new_value' or 'delta'/'delta_mm'.");
+        }
+        if (!std::isfinite(new_val))
+            throw std::runtime_error("modify_dim: computed dimension value is non-finite.");
+
+        CK(ProDimensionValueSet(&target_dim, new_val));
+        modified_list.push_back({{"id", target_dim.id},
+                                 {"symbol", matched_sym},
+                                 {"old_value", old_val},
+                                 {"new_value", new_val}});
+    }
+
+    ProError rerr = ProSolidRegenerate(static_cast<ProSolid>(board), PRO_REGEN_NO_FLAGS);
+    if (rerr != PRO_TK_NO_ERROR)
+        check(rerr, "modify_dim_regenerate");
+    aliases[label] = {
+        {"type", "modify_dim"},
+        {"modified_dims", std::move(modified_list)},
+    };
+}
+
 // Execute one v2 op against active `board`, adapting compact v2 DSL & Selector v2 to native ops.
 void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
                    std::vector<std::string> &created_labels) {
@@ -1186,6 +1864,373 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
     }
     if (kind == "replace_surface") {
         execute_replace_surface(session, op, label);
+        created_labels.push_back(label);
+        session.invalidate_topo_cache(board);
+        return;
+    }
+    if (kind == "split_body") {
+        execute_split_body(session, op, label);
+        created_labels.push_back(label);
+        session.invalidate_topo_cache(board);
+        return;
+    }
+    if (kind == "remove_body") {
+        execute_remove_body(session, op, label);
+        created_labels.push_back(label);
+        session.invalidate_topo_cache(board);
+        return;
+    }
+    if (kind == "modify_dim") {
+        execute_modify_dim(session, op, label);
+        created_labels.push_back(label);
+        session.invalidate_topo_cache(board);
+        return;
+    }
+    if (kind == "import_geometry") {
+        throw std::runtime_error(
+            "import_geometry must be the first operation of a create=true plan (or invoke v2_import directly).");
+    }
+
+    // Normalize revolve / revolve_cut
+    if (kind == "revolve" || kind == "revolve_cut") {
+        bool is_cut = (kind == "revolve_cut") || (op.value("mode", "add") == "cut");
+        if (!op.contains("sketch") && op.contains("profile") && op["profile"].is_object()) {
+            double off = op.value("offset_mm", op.value("offset", 0.0));
+            std::string sk_label = label + "_sk";
+            std::string plane_s = "XY";
+            bool use_plane_ref = false;
+            J plane_ref_val;
+            if (op.contains("plane") && op["plane"].is_string()) {
+                std::string raw_plane = op["plane"].get<std::string>();
+                std::string up = raw_plane;
+                std::transform(up.begin(), up.end(), up.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                if (up == "XY" || up == "XZ" || up == "YZ" || up == "TOP" || up == "FRONT" ||
+                    up == "RIGHT") {
+                    plane_s = (up == "TOP") ? "XY" : canonical_plane_str(raw_plane);
+                } else {
+                    int psid = -1;
+                    ProType pt = PRO_SURFACE;
+                    if (resolve_plane_or_quilt_ref(session, op["plane"], psid, pt, false) &&
+                        psid > 0) {
+                        use_plane_ref = true;
+                        plane_ref_val = J{{"kind", "surface"}, {"id", psid}};
+                    } else {
+                        plane_s = canonical_plane_str(raw_plane);
+                    }
+                }
+            }
+            double sk_tol = op.value("geometry_tolerance_mm", 0.001);
+            J sk_op = build_sketch_from_profile(sk_label, plane_s, op["profile"], off, sk_tol);
+            if (use_plane_ref) {
+                sk_op.erase("plane");
+                sk_op["plane_ref"] = plane_ref_val;
+            } else if (op.contains("plane") && op["plane"].is_object()) {
+                J pref = resolve_selector_v2(session, board, op["plane"], "face");
+                if (!pref.empty()) {
+                    sk_op.erase("plane");
+                    sk_op["plane_ref"] = pref[0];
+                }
+            }
+            operation_position = op_index;
+            execute_operation(sk_op);
+            op["sketch"] = sk_label;
+        }
+        if (op.contains("angle_deg") && !op.contains("angle"))
+            op["angle"] = op["angle_deg"];
+        if (op.contains("axis")) {
+            if (op["axis"].is_object() && !op["axis"].contains("kind") &&
+                op["axis"].contains("start") && op["axis"].contains("end")) {
+                op["axis"] = J{{"kind", "sketch_points"},
+                               {"start_mm", op["axis"]["start"]},
+                               {"end_mm", op["axis"]["end"]}};
+            } else if (op["axis"].is_string()) {
+                std::string ax = op["axis"].get<std::string>();
+                std::string ax_l = ax;
+                std::transform(ax_l.begin(), ax_l.end(), ax_l.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (ax_l == "x" || ax_l == "u") {
+                    op["axis"] = J{{"kind", "sketch_points"},
+                                   {"start_mm", {0.0, 0.0}},
+                                   {"end_mm", {10.0, 0.0}}};
+                } else if (ax_l == "y" || ax_l == "z" || ax_l == "v") {
+                    op["axis"] = J{{"kind", "sketch_points"},
+                                   {"start_mm", {0.0, 0.0}},
+                                   {"end_mm", {0.0, 10.0}}};
+                } else {
+                    op["axis"] = J{{"kind", "datum_axis_feature"}, {"label", ax}};
+                }
+            }
+        }
+        op["op"] = "revolve";
+        op["mode"] = is_cut ? "cut" : op.value("mode", "add");
+        operation_position = op_index;
+        execute_operation(op);
+        created_labels.push_back(label);
+        session.invalidate_topo_cache(board);
+        return;
+    }
+
+    // Normalize blend -> native loft
+    if (kind == "blend") {
+        op["op"] = "loft";
+        if (!op.contains("sections") && op.contains("profiles"))
+            op["sections"] = op["profiles"];
+        operation_position = op_index;
+        execute_operation(op);
+        created_labels.push_back(label);
+        session.invalidate_topo_cache(board);
+        return;
+    }
+
+    // Normalize pattern -> axis_pattern | curve_pattern | dimension_pattern | linear_pattern
+    if (kind == "pattern") {
+        std::string ptype = op.value("pattern_type", op.value("type", ""));
+        std::transform(ptype.begin(), ptype.end(), ptype.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ptype.empty()) {
+            if (op.contains("axis") || op.contains("increment_deg") || op.contains("angle_deg"))
+                ptype = "axis";
+            else if (op.contains("curve"))
+                ptype = "curve";
+            else if (op.contains("dimension_id"))
+                ptype = "dimension";
+            else
+                ptype = "linear";
+        }
+        auto ensure_leader = [&]() {
+            if (!op.contains("leader")) {
+                if (op.contains("feature"))
+                    op["leader"] = op["feature"];
+                else if (op.contains("target"))
+                    op["leader"] = op["target"];
+            }
+        };
+        if (ptype == "axis" || ptype == "circular") {
+            ensure_leader();
+            if (!op.contains("increment_deg")) {
+                if (op.contains("angle_deg"))
+                    op["increment_deg"] = op["angle_deg"];
+                else if (op.contains("spacing_deg"))
+                    op["increment_deg"] = op["spacing_deg"];
+                else if (op.contains("angle"))
+                    op["increment_deg"] = op["angle"];
+                else if (op.contains("count") && op["count"].is_number_integer() &&
+                         op["count"].get<int>() > 0)
+                    op["increment_deg"] = 360.0 / op["count"].get<int>();
+            }
+            if (op.contains("axis") && op["axis"].is_string()) {
+                std::string ax = op["axis"].get<std::string>();
+                if (!ax.empty() && ax[0] == '@')
+                    ax = ax.substr(1);
+                op["axis"] = J{{"kind", "datum_axis_feature"}, {"label", ax}};
+            }
+            op["op"] = "axis_pattern";
+        } else if (ptype == "curve") {
+            ensure_leader();
+            if (!op.contains("spacing") && op.contains("spacing_mm"))
+                op["spacing"] = op["spacing_mm"];
+            op["op"] = "curve_pattern";
+        } else if (ptype == "dimension") {
+            if (!op.contains("feature")) {
+                if (op.contains("leader"))
+                    op["feature"] = op["leader"];
+                else if (op.contains("target"))
+                    op["feature"] = op["target"];
+            }
+            if (!op.contains("increment")) {
+                if (op.contains("spacing_mm"))
+                    op["increment"] = op["spacing_mm"];
+                else if (op.contains("spacing"))
+                    op["increment"] = op["spacing"];
+            }
+            op["op"] = "dimension_pattern";
+        } else {
+            ensure_leader();
+            if (!op.contains("spacing") && op.contains("spacing_mm"))
+                op["spacing"] = op["spacing_mm"];
+            if (!op.contains("direction") && op.contains("dir"))
+                op["direction"] = op["dir"];
+            op["op"] = "linear_pattern";
+        }
+        operation_position = op_index;
+        execute_operation(op);
+        created_labels.push_back(label);
+        session.invalidate_topo_cache(board);
+        return;
+    }
+
+    // Normalize mirror_feature -> mirror (whole part / quilts / curves) or FMX flex_mirror (solid feature)
+    if (kind == "mirror_feature") {
+        const J *plane_spec = nullptr;
+        if (op.contains("plane") && !op["plane"].is_null())
+            plane_spec = &op["plane"];
+        else if (op.contains("mirror_plane") && !op["mirror_plane"].is_null())
+            plane_spec = &op["mirror_plane"];
+        if (!plane_spec)
+            throw std::runtime_error("mirror_feature requires 'plane' (or 'mirror_plane').");
+        int plane_sid = -1;
+        ProType plane_type = PRO_SURFACE;
+        if (!resolve_plane_or_quilt_ref(session, *plane_spec, plane_sid, plane_type, false) ||
+            plane_sid <= 0)
+            throw std::runtime_error("mirror_feature: failed to resolve mirror plane.");
+
+        bool whole_part = op.value("whole_part", false);
+        std::vector<std::string> feat_labels;
+        if (op.contains("feature") && op["feature"].is_string())
+            feat_labels.push_back(op["feature"].get<std::string>());
+        else if (op.contains("target") && op["target"].is_string())
+            feat_labels.push_back(op["target"].get<std::string>());
+        else if (op.contains("features") && op["features"].is_array()) {
+            for (const auto &fl : op["features"])
+                if (fl.is_string())
+                    feat_labels.push_back(fl.get<std::string>());
+        }
+
+        if (whole_part || (feat_labels.empty() && !op.contains("references"))) {
+            op["op"] = "mirror";
+            op["plane"] = J{{"kind", "surface"}, {"id", plane_sid}};
+            op["references"] = J::array({J{{"kind", "part"}}});
+            operation_position = op_index;
+            execute_operation(op);
+            created_labels.push_back(label);
+            session.invalidate_topo_cache(board);
+            return;
+        }
+
+        if (!feat_labels.empty()) {
+            // Inspect whether target features own quilts/curves (standard mirror) or solid surfaces (FMX flex mirror)
+            J quilt_or_curve_refs = J::array();
+            std::vector<int> solid_surf_ids;
+            for (const auto &fl : feat_labels) {
+                ProFeature tf = {};
+                if (!find_feature_by_label(fl, tf))
+                    throw std::runtime_error("mirror_feature: feature not found: " + fl);
+                J owned_q = J::array();
+                ProFeatureGeomitemVisit(&tf, PRO_QUILT, collect_geom_ids, nullptr, &owned_q);
+                if (!owned_q.empty()) {
+                    for (const auto &q : owned_q)
+                        quilt_or_curve_refs.push_back({{"kind", "quilt"}, {"id", q.at("id")}});
+                    continue;
+                }
+                J owned_c = J::array();
+                ProFeatureGeomitemVisit(&tf, PRO_CURVE, collect_geom_ids, nullptr, &owned_c);
+                if (!owned_c.empty()) {
+                    for (const auto &c : owned_c)
+                        quilt_or_curve_refs.push_back({{"kind", "curve"}, {"id", c.at("id")}});
+                    continue;
+                }
+                J owned_s = J::array();
+                ProFeatureGeomitemVisit(&tf, PRO_SURFACE, collect_geom_ids, nullptr, &owned_s);
+                for (const auto &s : owned_s) {
+                    if (s.contains("id") && s["id"].is_number_integer())
+                        solid_surf_ids.push_back(s["id"].get<int>());
+                }
+            }
+            if (!quilt_or_curve_refs.empty() && solid_surf_ids.empty()) {
+                op["op"] = "mirror";
+                op["plane"] = J{{"kind", "surface"}, {"id", plane_sid}};
+                op["references"] = std::move(quilt_or_curve_refs);
+                operation_position = op_index;
+                execute_operation(op);
+                created_labels.push_back(label);
+                session.invalidate_topo_cache(board);
+                return;
+            }
+            execute_flex_mirror_feature(session, op, label, solid_surf_ids, plane_sid);
+            created_labels.push_back(label);
+            session.invalidate_topo_cache(board);
+            return;
+        }
+
+        // Explicit references array passed
+        op["op"] = "mirror";
+        op["plane"] = J{{"kind", "surface"}, {"id", plane_sid}};
+        operation_position = op_index;
+        execute_operation(op);
+        created_labels.push_back(label);
+        session.invalidate_topo_cache(board);
+        return;
+    }
+
+    // Normalize datum_point -> datum_points
+    if (kind == "datum_point") {
+        op["op"] = "datum_points";
+        if (!op.contains("points") || !op["points"].is_array()) {
+            J pos;
+            if (op.contains("position"))
+                pos = op["position"];
+            else if (op.contains("point"))
+                pos = op["point"];
+            else if (op.contains("coords_mm"))
+                pos = op["coords_mm"];
+            else
+                throw std::runtime_error(
+                    "datum_point requires 'point'/'position'/'coords_mm' or 'points' array.");
+            std::string pname = op.value("name", label);
+            op["points"] = J::array({J{{"name", pname}, {"position", pos}}});
+        } else {
+            int idx = 0;
+            for (auto &pt : op["points"]) {
+                if (pt.is_array() && pt.size() == 3) {
+                    pt = J{{"name", label + "_" + std::to_string(idx + 1)}, {"position", pt}};
+                } else if (pt.is_object()) {
+                    if (!pt.contains("name") || !pt["name"].is_string() ||
+                        pt["name"].get<std::string>().empty())
+                        pt["name"] = label + "_" + std::to_string(idx + 1);
+                    if (!pt.contains("position")) {
+                        if (pt.contains("point"))
+                            pt["position"] = pt["point"];
+                        else if (pt.contains("coords_mm"))
+                            pt["position"] = pt["coords_mm"];
+                    }
+                }
+                ++idx;
+            }
+        }
+        operation_position = op_index;
+        execute_operation(op);
+        created_labels.push_back(label);
+        session.invalidate_topo_cache(board);
+        return;
+    }
+
+    // Normalize set_parameter -> set_parameters
+    if (kind == "set_parameter") {
+        op["op"] = "set_parameters";
+        if (!op.contains("values") || !op["values"].is_object()) {
+            if (!op.contains("name") || !op["name"].is_string() || !op.contains("value"))
+                throw std::runtime_error(
+                    "set_parameter requires 'name' and 'value' (or 'values' object).");
+            J vals = J::object();
+            vals[op["name"].get<std::string>()] = op["value"];
+            op["values"] = std::move(vals);
+        }
+        operation_position = op_index;
+        execute_operation(op);
+        created_labels.push_back(label);
+        session.invalidate_topo_cache(board);
+        return;
+    }
+
+    // Normalize suppress / resume / delete_feature -> feature_state
+    if (kind == "suppress" || kind == "resume" || kind == "delete_feature") {
+        op["op"] = "feature_state";
+        op["action"] = (kind == "delete_feature") ? "delete" : kind;
+        if (!op.contains("targets") || !op["targets"].is_array()) {
+            J tgts = J::array();
+            if (op.contains("target") && !op["target"].is_null())
+                tgts.push_back(op["target"]);
+            else if (op.contains("feature") && !op["feature"].is_null())
+                tgts.push_back(op["feature"]);
+            else
+                throw std::runtime_error(kind + " requires 'target', 'feature', or 'targets'.");
+            op["targets"] = std::move(tgts);
+        }
+        if (!op.contains("include_dependencies"))
+            op["include_dependencies"] = true;
+        operation_position = op_index;
+        execute_operation(op);
         created_labels.push_back(label);
         session.invalidate_topo_cache(board);
         return;
@@ -1209,14 +2254,34 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
             double off = op.value("offset_mm", op.value("offset", 0.0));
             std::string sk_label = label + "_sk";
             std::string plane_s = "XY";
+            bool use_plane_ref = false;
+            J plane_ref_val;
             if (op.contains("plane") && op["plane"].is_string()) {
                 std::string raw_plane = op["plane"].get<std::string>();
-                plane_s = (raw_plane == "TOP" || raw_plane == "top")
-                              ? "XY"
-                              : canonical_plane_str(raw_plane);
+                std::string up = raw_plane;
+                std::transform(up.begin(), up.end(), up.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                if (up == "XY" || up == "XZ" || up == "YZ" || up == "TOP" || up == "FRONT" ||
+                    up == "RIGHT") {
+                    plane_s = (up == "TOP") ? "XY" : canonical_plane_str(raw_plane);
+                } else {
+                    int psid = -1;
+                    ProType pt = PRO_SURFACE;
+                    if (resolve_plane_or_quilt_ref(session, op["plane"], psid, pt, false) &&
+                        psid > 0) {
+                        use_plane_ref = true;
+                        plane_ref_val = J{{"kind", "surface"}, {"id", psid}};
+                    } else {
+                        plane_s = canonical_plane_str(raw_plane);
+                    }
+                }
             }
-            J sk_op = build_sketch_from_profile(sk_label, plane_s, op["profile"], off);
-            if (op.contains("plane") && op["plane"].is_object()) {
+            double sk_tol = op.value("geometry_tolerance_mm", 0.001);
+            J sk_op = build_sketch_from_profile(sk_label, plane_s, op["profile"], off, sk_tol);
+            if (use_plane_ref) {
+                sk_op.erase("plane");
+                sk_op["plane_ref"] = plane_ref_val;
+            } else if (op.contains("plane") && op["plane"].is_object()) {
                 J pref = resolve_selector_v2(session, board, op["plane"], "face");
                 if (!pref.empty()) {
                     sk_op.erase("plane");
@@ -1231,6 +2296,24 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
         op["mode"] = is_cut ? "cut" : op.value("mode", "add");
         if (op.contains("depth_mm") && !op.contains("depth"))
             op["depth"] = op["depth_mm"];
+        if (op.contains("depth2_mm") && !op.contains("depth2"))
+            op["depth2"] = op["depth2_mm"];
+        if (op.contains("draft_deg") && !op.contains("draft_angle"))
+            op["draft_angle"] = op["draft_deg"];
+        if (op.contains("thin_thickness_mm") && !op.contains("thin_thickness"))
+            op["thin_thickness"] = op["thin_thickness_mm"];
+        if (op.contains("to_surface_ref") && op["to_surface_ref"].is_object() &&
+            op["to_surface_ref"].contains("select")) {
+            J resolved = resolve_selector_v2(session, board, op["to_surface_ref"], "face");
+            if (!resolved.empty())
+                op["to_surface_ref"] = resolved[0];
+        }
+        if (op.contains("depth2_surface_ref") && op["depth2_surface_ref"].is_object() &&
+            op["depth2_surface_ref"].contains("select")) {
+            J resolved = resolve_selector_v2(session, board, op["depth2_surface_ref"], "face");
+            if (!resolved.empty())
+                op["depth2_surface_ref"] = resolved[0];
+        }
         operation_position = op_index;
         execute_operation(op);
         created_labels.push_back(label);
@@ -1304,6 +2387,77 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
             } else if (sel.is_object()) {
                 edge_refs = resolve_selector_v2(session, board, sel, "edge");
             }
+            // Deduplicate edges lying on the same circle (Creo splits full circles into 2x 180-deg arcs;
+            // keep the smallest edge_id per unique circle so round/chamfer never fails duplicate-circle check).
+            bool deduped_circle = false;
+            if (edge_refs.size() > 1) {
+                struct CircleKey {
+                    int kept_idx = -1;
+                    int kept_id = 0;
+                    double cx = 0.0, cy = 0.0, cz = 0.0, r = 0.0;
+                };
+                std::vector<CircleKey> seen_circles;
+                std::vector<uint8_t> keep(edge_refs.size(), 1);
+                std::unordered_set<int> seen_ids;
+                const double tol = 1e-3;
+                for (size_t ei = 0; ei < edge_refs.size(); ++ei) {
+                    const J &er = edge_refs[ei];
+                    if (!er.is_object() || er.value("kind", "") != "edge" || !er.contains("id") ||
+                        !er["id"].is_number_integer())
+                        continue;
+                    int eid = er["id"].get<int>();
+                    if (!seen_ids.insert(eid).second) {
+                        keep[ei] = 0;
+                        continue;
+                    }
+                    ProEdge pe = nullptr;
+                    ProGeomitemdata *gd = nullptr;
+                    if (ProEdgeInit(static_cast<ProSolid>(board), eid, &pe) != PRO_TK_NO_ERROR ||
+                        !pe || ProEdgeDataGet(pe, &gd) != PRO_TK_NO_ERROR || !gd)
+                        continue;
+                    ProCurvedata *cd = gd->data.p_curve_data;
+                    ProEnttype ct = PRO_ENT_NONE;
+                    ProVector v1 = {}, v2 = {}, orig = {};
+                    double st = 0.0, en = 0.0, rad = 0.0;
+                    bool is_arc =
+                        (cd && ProCurvedataTypeGet(cd, &ct) == PRO_TK_NO_ERROR &&
+                         ct == PRO_ENT_ARC &&
+                         ProArcdataGet(cd, v1, v2, orig, &st, &en, &rad) == PRO_TK_NO_ERROR);
+                    ProGeomitemdataFree(&gd);
+                    if (!is_arc)
+                        continue;
+                    bool matched = false;
+                    for (auto &ck : seen_circles) {
+                        if (std::fabs(ck.r - rad) <= tol && std::fabs(ck.cx - orig[0]) <= tol &&
+                            std::fabs(ck.cy - orig[1]) <= tol &&
+                            std::fabs(ck.cz - orig[2]) <= tol) {
+                            matched = true;
+                            deduped_circle = true;
+                            if (eid < ck.kept_id) {
+                                keep[static_cast<size_t>(ck.kept_idx)] = 0;
+                                ck.kept_idx = static_cast<int>(ei);
+                                ck.kept_id = eid;
+                            } else {
+                                keep[ei] = 0;
+                            }
+                            break;
+                        }
+                    }
+                    if (!matched) {
+                        seen_circles.push_back(
+                            {static_cast<int>(ei), eid, orig[0], orig[1], orig[2], rad});
+                    }
+                }
+                J filtered = J::array();
+                for (size_t ei = 0; ei < edge_refs.size(); ++ei) {
+                    if (keep[ei])
+                        filtered.push_back(std::move(edge_refs[ei]));
+                }
+                edge_refs = std::move(filtered);
+            }
+            if (is_chamfer && deduped_circle && !op.contains("propagate")) {
+                op["propagate"] = "chain";
+            }
             if (!is_chamfer && size_val > 0.0 && !op.value("curvature_continuous", false) &&
                 op.value("round_kind", "constant") == "constant" && !edge_refs.empty()) {
                 if (try_fast_round(op, label, edge_refs, size_val)) {
@@ -1371,16 +2525,30 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
         return;
     }
 
-    // Normalize sketch plane shorthand
-    if (kind == "sketch" && op.contains("plane") && op["plane"].is_string()) {
-        std::string rp = op["plane"].get<std::string>();
-        op["plane"] = (rp == "TOP" || rp == "top") ? "XY" : canonical_plane_str(rp);
+    // Normalize sketch plane shorthand & sensible arc/spline tolerance default
+    if (kind == "sketch") {
+        if (op.contains("plane") && op["plane"].is_string()) {
+            std::string rp = op["plane"].get<std::string>();
+            op["plane"] = (rp == "TOP" || rp == "top") ? "XY" : canonical_plane_str(rp);
+        }
         if (!op.contains("dimensioning"))
             op["dimensioning"] = "coordinates";
         if (!op.contains("constraints"))
             op["constraints"] = J::array();
         if (!op.contains("dimensions"))
             op["dimensions"] = J::array();
+        if (!op.contains("geometry_tolerance_mm") && op.contains("entities") &&
+            op["entities"].is_array()) {
+            for (const auto &ent : op["entities"]) {
+                if (ent.is_object()) {
+                    std::string et = ent.value("type", "");
+                    if (et == "arc" || et == "spline" || et == "bspline") {
+                        op["geometry_tolerance_mm"] = 0.001;
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     // Pass through to verified native operation dispatcher
@@ -1390,24 +2558,44 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
     session.invalidate_topo_cache(board);
 }
 
-std::wstring default_part_template(const J &req) {
-    namespace fs = std::filesystem;
-    if (req.contains("template_path") && req["template_path"].is_string()) {
-        std::wstring tp = wide(req["template_path"].get<std::string>());
-        if (fs::is_regular_file(tp))
-            return tp;
+std::wstring default_model_template(const J &req, ProMdlType mdl_type) {
+    std::string explicit_p;
+    if (req.contains("template_path") && req["template_path"].is_string())
+        explicit_p = req["template_path"].get<std::string>();
+    if (mdl_type == PRO_MDL_ASSEMBLY) {
+        return resolve_creo_template_path(
+            {L"mmns_asm_design_abs.asm", L"mmns_asm_design.asm"}, explicit_p);
     }
-    const wchar_t *fallback =
-        L"F:\\creo12\\Creo 12.4.0.0\\Common Files\\templates\\mmns_part_solid_abs.prt";
-    if (fs::is_regular_file(fallback))
-        return fallback;
-    return L"";
+    return resolve_creo_template_path(
+        {L"mmns_part_solid_abs.prt", L"mmns_part_solid.prt"}, explicit_p);
+}
+
+std::unordered_set<int> snapshot_feature_ids(ProMdl mdl) {
+    std::unordered_set<int> ids;
+    if (!mdl)
+        return ids;
+    int *fids = nullptr;
+    ProFeatStatus *fsts = nullptr;
+    int nf = 0;
+    ProArrayAlloc(0, sizeof(int), 1, reinterpret_cast<ProArray *>(&fids));
+    ProArrayAlloc(0, sizeof(ProFeatStatus), 1, reinterpret_cast<ProArray *>(&fsts));
+    if (ProSolidFeatstatusGet(static_cast<ProSolid>(mdl), &fids, &fsts, &nf) == PRO_TK_NO_ERROR &&
+        fids) {
+        for (int i = 0; i < nf; ++i)
+            ids.insert(fids[i]);
+    }
+    if (fids)
+        ProArrayFree(reinterpret_cast<ProArray *>(&fids));
+    if (fsts)
+        ProArrayFree(reinterpret_cast<ProArray *>(&fsts));
+    return ids;
 }
 
 } // namespace
 
 J handle_v2_exec_plan(JobContext &ctx, const J &req) {
     namespace fs = std::filesystem;
+    ScopedActiveV2Session active_sess_guard(&ctx.session);
     const std::string target = req.value("target", "");
     const bool create_mode = req.value("create", false);
     const std::string model_type_str = req.value("model_type", "part");
@@ -1464,6 +2652,8 @@ J handle_v2_exec_plan(JobContext &ctx, const J &req) {
         (ProMdlnameInit(mn, ftype, &existing_in_session) == PRO_TK_NO_ERROR && existing_in_session);
 
     bool created_fresh_model = false;
+    size_t start_op_index = 0;
+    std::vector<std::string> created_labels;
     if (create_mode) {
         // Anti-overwrite guard: refuse if model already exists in Creo session OR on disk
         if (in_session) {
@@ -1483,36 +2673,81 @@ J handle_v2_exec_plan(JobContext &ctx, const J &req) {
                            "Choose a different filename or set create=false with expected_revision.");
         }
 
-        std::wstring tmpl = default_part_template(req);
-        if (tmpl.empty()) {
-            return ctx.err("VALIDATION_ERROR",
-                           "Creo mmns_part_solid_abs.prt template not found.",
-                           "preflight_create");
-        }
-        template_file = tmpl;
+        // Special fast path: if first op is import_geometry, create the new model directly via ProIntfimport
+        J first_flat = flatten_op(ops[0], 0);
+        if (first_flat.value("op", "") == "import_geometry") {
+            std::string src_path = first_flat.value("file", first_flat.value("path",
+                                                    first_flat.value("source_path", "")));
+            std::string fmt = first_flat.value("format", "");
+            if (src_path.empty())
+                return ctx.err("VALIDATION_ERROR",
+                               "import_geometry requires 'file'/'path'/'source_path'.",
+                               "import_geometry", nullptr, 0, first_flat.value("label", "import_geometry"));
+            std::wstring src_w = wide(src_path);
+            if (!fs::is_regular_file(src_w, ec))
+                return ctx.err("VALIDATION_ERROR",
+                               "import_geometry source file does not exist: " + src_path,
+                               "import_geometry", nullptr, 0, first_flat.value("label", "import_geometry"));
+            ProIntfImportType itype = parse_intf_import_type(src_path, fmt);
+            if (itype == PRO_INTF_IMPORT_NONE)
+                return ctx.err("VALIDATION_ERROR",
+                               "Unsupported import_geometry format for file: " + src_path,
+                               "import_geometry", nullptr, 0, first_flat.value("label", "import_geometry"));
+            ProPath imp_p = {};
+            if (src_w.size() >= PRO_PATH_SIZE)
+                return ctx.err("VALIDATION_ERROR", "import_geometry path exceeds PRO_PATH_SIZE.",
+                               "import_geometry", nullptr, 0);
+            wcscpy_s(imp_p, PRO_PATH_SIZE, src_w.c_str());
+            ProMdlType imp_create_type = (mdl_type == PRO_MDL_ASSEMBLY) ? PRO_MDL_ASSEMBLY : PRO_MDL_PART;
+            ProError ierr = ProIntfimportModelWithOptionsMdlnameCreate(
+                imp_p, nullptr, itype, imp_create_type, PRO_IMPORTREP_MASTER, mn, nullptr, nullptr,
+                &board);
+            if (ierr != PRO_TK_NO_ERROR || !board) {
+                return ctx.err("REGEN_FAILED",
+                               "ProIntfimportModelWithOptionsMdlnameCreate failed (code=" +
+                                   std::to_string(static_cast<int>(ierr)) + ")",
+                               "import_geometry", static_cast<int>(ierr), 0,
+                               first_flat.value("label", "import_geometry"));
+            }
+            created_fresh_model = true;
+            start_op_index = 1;
+            created_labels.push_back(first_flat.value("label", "import_geometry"));
+        } else {
+            std::wstring tmpl = default_model_template(req, mdl_type);
+            if (tmpl.empty()) {
+                return ctx.err("VALIDATION_ERROR",
+                               mdl_type == PRO_MDL_ASSEMBLY
+                                   ? "Creo mmns_asm_design template not found (set CREO_ROOT or template_path)."
+                                   : "Creo mmns_part_solid template not found (set CREO_ROOT or template_path).",
+                               "preflight_create");
+            }
+            template_file = tmpl;
 
-        // Check if template was already in session so we only erase it if we loaded it
-        ProMdlName tmpl_mn = L"mmns_part_solid_abs";
-        ProMdl tmpl_mdl = nullptr;
-        bool tmpl_already =
-            (ProMdlnameInit(tmpl_mn, PRO_MDLFILE_PART, &tmpl_mdl) == PRO_TK_NO_ERROR && tmpl_mdl);
+            // Dynamically extract template model name from path stem
+            std::wstring tmpl_stem = fs::path(tmpl).stem().wstring();
+            ProMdlName tmpl_mn = {};
+            wcscpy_s(tmpl_mn, PRO_MDLNAME_SIZE, tmpl_stem.c_str());
+            ProMdl tmpl_mdl = nullptr;
+            bool tmpl_already =
+                (ProMdlnameInit(tmpl_mn, ftype, &tmpl_mdl) == PRO_TK_NO_ERROR && tmpl_mdl);
 
-        if (!tmpl_already) {
-            ProPath tp = {};
-            wcscpy_s(tp, PRO_PATH_SIZE, tmpl.c_str());
-            ProError lerr = ProMdlFiletypeLoad(tp, PRO_MDLFILE_UNUSED, PRO_B_FALSE, &tmpl_mdl);
-            if (lerr != PRO_TK_NO_ERROR || !tmpl_mdl)
-                return ctx.err("REGEN_FAILED", "Failed to load part template", "preflight_create",
-                               static_cast<int>(lerr));
+            if (!tmpl_already) {
+                ProPath tp = {};
+                wcscpy_s(tp, PRO_PATH_SIZE, tmpl.c_str());
+                ProError lerr = ProMdlFiletypeLoad(tp, PRO_MDLFILE_UNUSED, PRO_B_FALSE, &tmpl_mdl);
+                if (lerr != PRO_TK_NO_ERROR || !tmpl_mdl)
+                    return ctx.err("REGEN_FAILED", "Failed to load model template: " + utf8(tmpl),
+                                   "preflight_create", static_cast<int>(lerr));
+            }
+            ProError cerr = ProMdlnameCopy(tmpl_mdl, mn, &board);
+            // Immediately erase template if loaded by this tx (fixes legacy template memory leak!)
+            if (!tmpl_already && tmpl_mdl)
+                ProMdlErase(tmpl_mdl);
+            if (cerr != PRO_TK_NO_ERROR || !board)
+                return ctx.err("REGEN_FAILED", "ProMdlnameCopy from template failed", "preflight_create",
+                               static_cast<int>(cerr));
+            created_fresh_model = true;
         }
-        ProError cerr = ProMdlnameCopy(tmpl_mdl, mn, &board);
-        // Immediately erase template if loaded by this tx (fixes legacy template memory leak!)
-        if (!tmpl_already && tmpl_mdl)
-            ProMdlErase(tmpl_mdl);
-        if (cerr != PRO_TK_NO_ERROR || !board)
-            return ctx.err("REGEN_FAILED", "ProMdlnameCopy from template failed", "preflight_create",
-                           static_cast<int>(cerr));
-        created_fresh_model = true;
     } else {
         if (in_session) {
             board = existing_in_session;
@@ -1527,13 +2762,105 @@ J handle_v2_exec_plan(JobContext &ctx, const J &req) {
         }
     }
 
+    // Snapshot pre-transaction feature IDs & origin path for atomic rollback on create=false failure
+    std::unordered_set<int> pre_feat_ids;
+    std::wstring pre_origin_path;
+    bool mutated_existing_state = false;
+    if (!created_fresh_model && board) {
+        pre_feat_ids = snapshot_feature_ids(board);
+        ProPath orig_p = {};
+        if (ProMdlOriginGet(board, orig_p) == PRO_TK_NO_ERROR && orig_p[0])
+            pre_origin_path = orig_p;
+        else
+            pre_origin_path = DaemonSessionState::resolve_disk_file(target_p.wstring());
+    }
+
+    auto rollback_on_failure = [&]() {
+        if (!board)
+            return;
+        ctx.session.invalidate_topo_cache(board);
+        if (created_fresh_model) {
+            ctx.session.forget_loaded(board);
+            int wid = -1;
+            if (ProMdlWindowGet(board, &wid) == PRO_TK_NO_ERROR && wid >= 0)
+                ProWindowDelete(wid);
+            ProMdlErase(board);
+            board = nullptr;
+            return;
+        }
+        // Edit-existing rollback: delete features added during this transaction
+        bool need_reload = mutated_existing_state;
+        int *fids = nullptr;
+        ProFeatStatus *fsts = nullptr;
+        int nf = 0;
+        ProArrayAlloc(0, sizeof(int), 1, reinterpret_cast<ProArray *>(&fids));
+        ProArrayAlloc(0, sizeof(ProFeatStatus), 1, reinterpret_cast<ProArray *>(&fsts));
+        std::vector<int> added_fids;
+        if (ProSolidFeatstatusGet(static_cast<ProSolid>(board), &fids, &fsts, &nf) ==
+                PRO_TK_NO_ERROR &&
+            fids) {
+            for (int i = 0; i < nf; ++i) {
+                if (pre_feat_ids.find(fids[i]) == pre_feat_ids.end())
+                    added_fids.push_back(fids[i]);
+            }
+        }
+        if (fids)
+            ProArrayFree(reinterpret_cast<ProArray *>(&fids));
+        if (fsts)
+            ProArrayFree(reinterpret_cast<ProArray *>(&fsts));
+
+        if (!added_fids.empty() && !need_reload) {
+            int *del_arr = nullptr;
+            ProFeatureDeleteOptions *dopts = nullptr;
+            if (ProArrayAlloc(static_cast<int>(added_fids.size()), sizeof(int), 1,
+                              reinterpret_cast<ProArray *>(&del_arr)) == PRO_TK_NO_ERROR &&
+                ProArrayAlloc(1, sizeof(ProFeatureDeleteOptions), 1,
+                              reinterpret_cast<ProArray *>(&dopts)) == PRO_TK_NO_ERROR) {
+                for (size_t k = 0; k < added_fids.size(); ++k)
+                    del_arr[k] = added_fids[k];
+                dopts[0] = PRO_FEAT_DELETE_CLIP;
+                ProError derr = ProFeatureWithoptionsDelete(
+                    static_cast<ProSolid>(board), del_arr, dopts, PRO_REGEN_NO_FLAGS);
+                if (derr != PRO_TK_NO_ERROR)
+                    need_reload = true;
+            } else {
+                need_reload = true;
+            }
+            if (del_arr)
+                ProArrayFree(reinterpret_cast<ProArray *>(&del_arr));
+            if (dopts)
+                ProArrayFree(reinterpret_cast<ProArray *>(&dopts));
+        }
+
+        // If in-place edits happened or feature delete failed, reload clean on-disk file if present
+        std::error_code rec;
+        if (need_reload && !pre_origin_path.empty() && fs::is_regular_file(pre_origin_path, rec)) {
+            ProMdl dirty = board;
+            ctx.session.forget_loaded(dirty);
+            int wid = -1;
+            if (ProMdlWindowGet(dirty, &wid) == PRO_TK_NO_ERROR && wid >= 0)
+                ProWindowDelete(wid);
+            if (ProMdlErase(dirty) == PRO_TK_NO_ERROR) {
+                ProPath rp = {};
+                if (pre_origin_path.size() < PRO_PATH_SIZE) {
+                    wcscpy_s(rp, PRO_PATH_SIZE, pre_origin_path.c_str());
+                    ProMdl reloaded = nullptr;
+                    if (ProMdlFiletypeLoad(rp, PRO_MDLFILE_UNUSED, PRO_B_FALSE, &reloaded) ==
+                            PRO_TK_NO_ERROR &&
+                        reloaded) {
+                        board = reloaded;
+                    }
+                }
+            }
+        }
+    };
+
     const long long baseline_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                       std::chrono::steady_clock::now() - t_base0)
                                       .count();
 
     // Execute ops sequentially using verified native feature kernels
     const auto t_exec0 = std::chrono::steady_clock::now();
-    std::vector<std::string> created_labels;
     J produced_models = J::array();
     J deferred_derived_ops = J::array();
     J per_op_ms = J::array();
@@ -1541,9 +2868,10 @@ J handle_v2_exec_plan(JobContext &ctx, const J &req) {
     std::string current_op_label;
     try {
         if (req.contains("accuracy_mm") && req["accuracy_mm"].is_number()) {
+            mutated_existing_state = true;
             CK(apply_absolute_accuracy_mm(ctx.session, board, req["accuracy_mm"].get<double>()));
         }
-        for (size_t i = 0; i < ops.size(); ++i) {
+        for (size_t i = start_op_index; i < ops.size(); ++i) {
             const auto top0 = std::chrono::steady_clock::now();
             current_op_index = static_cast<int>(i);
             std::string op_kind = ops[i].value("op", "");
@@ -1551,6 +2879,13 @@ J handle_v2_exec_plan(JobContext &ctx, const J &req) {
             if (op_kind == "mirror_part" || op_kind == "split_bodies") {
                 deferred_derived_ops.push_back(flatten_op(ops[i], current_op_index));
                 continue;
+            }
+            if (op_kind == "modify_dim" || op_kind == "set_dimensions" ||
+                op_kind == "set_sketch_dimensions" || op_kind == "set_parameter" ||
+                op_kind == "set_parameters" || op_kind == "suppress" || op_kind == "resume" ||
+                op_kind == "delete_feature" || op_kind == "feature_state" ||
+                op_kind == "set_accuracy" || op_kind == "update_sketch_geometry") {
+                mutated_existing_state = true;
             }
             ctx.set_stage("exec_" + (op_kind.empty() ? "op" : op_kind), current_op_index);
             execute_v2_op(ctx.session, ops[i], current_op_index, created_labels);
@@ -1562,27 +2897,21 @@ J handle_v2_exec_plan(JobContext &ctx, const J &req) {
                             .count()}});
         }
     } catch (const SelectorFailure &sf) {
-        if (created_fresh_model && board) {
-            ctx.session.forget_loaded(board);
-            ProMdlErase(board);
-        }
+        rollback_on_failure();
         return ctx.err(sf.code, sf.what(), "native_exec", nullptr, current_op_index,
                        current_op_label, sf.candidates, sf.fix_hint);
     } catch (const std::exception &ex) {
         std::string msg = ex.what();
         if (!last_feature_errors.empty())
             msg += " [" + last_feature_errors + "]";
-        if (created_fresh_model && board) {
-            ctx.session.forget_loaded(board);
-            ProMdlErase(board);
-        }
-        return ctx.err("REGEN_FAILED", msg, "native_exec", nullptr, current_op_index,
+        rollback_on_failure();
+        std::string code = (msg.rfind("CAPABILITY_UNAVAILABLE", 0) == 0)
+                               ? "CAPABILITY_UNAVAILABLE"
+                               : "REGEN_FAILED";
+        return ctx.err(code, msg, "native_exec", nullptr, current_op_index,
                        current_op_label);
     } catch (ProError perr) {
-        if (created_fresh_model && board) {
-            ctx.session.forget_loaded(board);
-            ProMdlErase(board);
-        }
+        rollback_on_failure();
         return ctx.err("REGEN_FAILED",
                        "Creo Toolkit error during feature execution (" +
                            std::to_string(static_cast<int>(perr)) + ")",
@@ -1599,10 +2928,7 @@ J handle_v2_exec_plan(JobContext &ctx, const J &req) {
     FastSummaryResult pre_save =
         compute_fast_summary(board, &ctx.session, !will_reload, !will_reload);
     if (pre_save.features_failed > 0 || pre_save.features_incomplete > 0) {
-        if (created_fresh_model && board) {
-            ctx.session.forget_loaded(board);
-            ProMdlErase(board);
-        }
+        rollback_on_failure();
         return ctx.err("REGEN_FAILED",
                        "Model contains " + std::to_string(pre_save.features_failed) +
                            " failed and " + std::to_string(pre_save.features_incomplete) +
@@ -1623,10 +2949,7 @@ J handle_v2_exec_plan(JobContext &ctx, const J &req) {
             pre_save.volume_mm3 > asrt["max_volume_mm3"].get<double>())
             assertions_passed = false;
         if (!assertions_passed) {
-            if (created_fresh_model && board) {
-                ctx.session.forget_loaded(board);
-                ProMdlErase(board);
-            }
+            rollback_on_failure();
             return ctx.err("ASSERTION_FAILED", "Post-execution geometry assertions failed.",
                            "verify_assertions");
         }
@@ -1824,6 +3147,37 @@ ProError apply_absolute_accuracy_mm(DaemonSessionState &session, ProMdl mdl, dou
 J resolve_selector_v2_public(DaemonSessionState &session, ProMdl mdl, const J &sel,
                              const std::string &default_select) {
     return resolve_selector_v2(session, mdl, sel, default_select);
+}
+
+void set_active_v2_session(DaemonSessionState *session) {
+    g_active_v2_session = session;
+}
+
+DaemonSessionState *get_active_v2_session() {
+    return g_active_v2_session;
+}
+
+ProSelection resolve_selector_v2_to_selection(const J &sel, const std::string &default_select) {
+    if (!g_active_v2_session || !board)
+        throw std::runtime_error(
+            "Selector v2 cannot be resolved outside an active v2 execution session.");
+    J resolved = resolve_selector_v2(*g_active_v2_session, board, sel, default_select);
+    if (resolved.empty() || !resolved[0].is_object())
+        throw std::runtime_error("Selector v2 matched no geometry reference.");
+    const J &first = resolved[0];
+    std::string k = first.value("kind", "");
+    if (k == "surface" && first.contains("id") && first["id"].is_number_integer())
+        return selection(first["id"].get<int>(), PRO_SURFACE);
+    if (k == "edge" && first.contains("id") && first["id"].is_number_integer())
+        return selection(first["id"].get<int>(), PRO_EDGE);
+    if (k == "datum_plane" && first.contains("axis") && first["axis"].is_string()) {
+        std::string ax = first["axis"].get<std::string>();
+        int idx = (ax == "x" || ax == "X") ? 0 : (ax == "y" || ax == "Y") ? 1 : 2;
+        std::array<int, 3> dtm = get_principal_datum_sids(*g_active_v2_session, board);
+        if (dtm[static_cast<size_t>(idx)] >= 0)
+            return selection(dtm[static_cast<size_t>(idx)], PRO_SURFACE);
+    }
+    return resolve(first);
 }
 
 } // namespace creov2

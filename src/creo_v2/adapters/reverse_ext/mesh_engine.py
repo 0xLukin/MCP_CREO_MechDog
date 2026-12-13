@@ -49,6 +49,7 @@ class MeshSliceResult:
     max_fit_error_mm: float
     entity_counts: dict[str, int]
     small_precision_diameters_mm: list[float] = field(default_factory=list)
+    creo_ops: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
 
@@ -358,9 +359,11 @@ def _fit_bspline_segment(deps: MeshDeps, pts: list[tuple[float, float]], *, clos
     smooth = len(arr) * (fit_tol_mm * 0.35) ** 2
     best_tck: Any = None
     best_err = float("inf")
+    # Use clamped non-periodic knots (per=0) so len(knots) == len(control_points) + degree + 1
+    # matches Creo Pro2dBSplinedef (native/generic_internal.h:258) cleanly for both open and closed loops.
     for scale in (1.0, 0.2, 0.02, 0.0):
         try:
-            tck, u_param = interp.splprep([arr[:, 0], arr[:, 1]], s=smooth * scale, k=k, per=1 if closed else 0)
+            tck, u_param = interp.splprep([arr[:, 0], arr[:, 1]], s=smooth * scale, k=k, per=0)
             ev_x, ev_y = interp.splev(u_param, tck)
             err = float(np.max(np.hypot(ev_x - arr[:, 0], ev_y - arr[:, 1])))
             best_tck, best_err = tck, err
@@ -370,15 +373,18 @@ def _fit_bspline_segment(deps: MeshDeps, pts: list[tuple[float, float]], *, clos
             continue
 
     if best_tck is None:
-        return ({"type": "polyline", "points": [[round(float(p[0]), 4), round(float(p[1]), 4)] for p in arr]}, 0.0)
+        return ({"type": "polyline", "points": [[round(float(p[0]), 4), round(float(p[1]), 4)] for p in arr], "closed": closed}, 0.0)
 
     knots, coeffs, deg = best_tck
     ctrl = [[round(float(x), 4), round(float(y), 4)] for x, y in zip(coeffs[0], coeffs[1], strict=True)]
+    knot_list = [round(float(t), 5) for t in knots]
+    if len(knot_list) != len(ctrl) + int(deg) + 1:
+        return ({"type": "polyline", "points": [[round(float(p[0]), 4), round(float(p[1]), 4)] for p in arr], "closed": closed}, 0.0)
     ent: dict[str, Any] = {
         "type": "b_spline",
         "degree": int(deg),
         "closed": closed,
-        "knots": [round(float(t), 5) for t in knots],
+        "knots": knot_list,
         "control_points": ctrl,
     }
     return ent, round(best_err, 5)
@@ -412,9 +418,13 @@ def _fit_loop_entities(
                     "type": "arc",
                     "full_circle": True,
                     "center": [round(cx, 4), round(cy, 4)],
+                    "radius": round(r, 4),
                     "radius_mm": round(r, 4),
                     "start": [round(cx + r, 4), round(cy, 4)],
                     "end": [round(cx + r, 4), round(cy, 4)],
+                    "start_angle": 0.0,
+                    "end_angle": 360.0,
+                    "dir": 1,
                     "ccw": True,
                 }
                 return ([ent], round(err, 5), small_dias)
@@ -480,14 +490,21 @@ def _fit_loop_entities(
             if 10.0 <= sweep <= 185.0:
                 if 2.0 * r < 5.0:
                     small_dias.append(round(2.0 * r, 3))
+                ccw = sum(deltas) > 0.0
+                a_s = round(math.degrees(math.atan2(chain[0][1] - cy, chain[0][0] - cx)), 4)
+                a_e = round(math.degrees(math.atan2(chain[-1][1] - cy, chain[-1][0] - cx)), 4)
                 entities.append(
                     {
                         "type": "arc",
                         "start": [round(chain[0][0], 4), round(chain[0][1], 4)],
                         "end": [round(chain[-1][0], 4), round(chain[-1][1], 4)],
                         "center": [round(cx, 4), round(cy, 4)],
+                        "radius": round(r, 4),
                         "radius_mm": round(r, 4),
-                        "ccw": sum(deltas) > 0.0,
+                        "start_angle": a_s,
+                        "end_angle": a_e,
+                        "dir": 1 if ccw else -1,
+                        "ccw": ccw,
                     }
                 )
                 max_err = max(max_err, err)
@@ -539,12 +556,15 @@ def slice_mesh_profiles(
     origin_idx = {"x": 0, "y": 1, "z": 2}[axis_l]
 
     slices_out: list[dict[str, Any]] = []
+    creo_ops: list[dict[str, Any]] = []
     entity_counts: dict[str, int] = {"polyline": 0, "arc": 0, "b_spline": 0}
     total_loops = 0
     worst_err = 0.0
     small_dias: list[float] = []
+    plane_name = {"z": "XY", "x": "YZ", "y": "XZ"}[axis_l]
+    pid_prefix = part_id or Path(mesh_path).stem
 
-    for h in offsets:
+    for s_idx, h in enumerate(offsets, start=1):
         origin = [0.0, 0.0, 0.0]
         origin[origin_idx] = float(h)
         segs_3d = deps.trimesh.intersections.mesh_plane(mesh, plane_normal=normal, plane_origin=origin)
@@ -560,15 +580,21 @@ def slice_mesh_profiles(
         chained.sort(key=lambda item: _loop_area_2d(item[0]), reverse=True)
 
         loops_yaml: list[dict[str, Any]] = []
+        creo_ents: list[dict[str, Any]] = []
         slice_err = 0.0
         for idx, (pts, closed) in enumerate(chained):
             ents, l_err, l_small = _fit_loop_entities(deps, pts, closed=closed, fit_tol_mm=fit_tol_mm)
             slice_err = max(slice_err, l_err)
             worst_err = max(worst_err, l_err)
             small_dias.extend(l_small)
-            for e in ents:
+            for e_idx, e in enumerate(ents, start=1):
                 et = str(e["type"])
+                e["name"] = f"s{s_idx}l{idx + 1}_{et}_{e_idx}"
                 entity_counts[et] = entity_counts.get(et, 0) + 1
+                if et == "arc" and e.get("full_circle") is True:
+                    creo_ents.append({"type": "circle", "name": e["name"], "center": e["center"], "radius": e["radius"]})
+                else:
+                    creo_ents.append(dict(e))
             us, vs = [p[0] for p in pts], [p[1] for p in pts]
             loops_yaml.append(
                 {
@@ -588,11 +614,21 @@ def slice_mesh_profiles(
                 "loops": loops_yaml,
             }
         )
+        creo_ops.append(
+            {
+                "op": "sketch",
+                "label": f"{pid_prefix}_slice_{s_idx}",
+                "plane": plane_name,
+                "offset": round(-float(h) if plane_name == "XZ" else float(h), 3),
+                "dimensioning": "coordinates",
+                "entities": creo_ents,
+            }
+        )
 
     if not slices_out:
         raise _err(f"在 {axis_l}={offsets} mm 处未切到有效网格截面。", "请确认切片高度位于网格包围盒范围内。")
 
-    doc: dict[str, Any] = {"units": "mm", "axis": axis_l, "slices": slices_out}
+    doc: dict[str, Any] = {"units": "mm", "axis": axis_l, "slices": slices_out, "creo_ops": creo_ops}
     if part_id:
         doc["part_id"] = part_id
     sketch_yaml = yaml.safe_dump({"sketch_slices": doc}, sort_keys=False, allow_unicode=True)
@@ -610,5 +646,6 @@ def slice_mesh_profiles(
         max_fit_error_mm=round(worst_err, 5),
         entity_counts=entity_counts,
         small_precision_diameters_mm=unique_small,
+        creo_ops=creo_ops,
         warnings=warnings,
     )

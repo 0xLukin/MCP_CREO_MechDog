@@ -299,13 +299,15 @@ def test_fit_feedback_spoken_chinese_updates_skeleton_and_emits_batch_creo_model
     assert "parts/c_1_1.prt" in targets
     for target_ops in targets.values():
         compiled = compile_model_plan(target_ops, part_profile="raw", create=False, skeleton=skel)
-        assert compiled.macros_lowered == len(target_ops)
-        assert len(compiled.ops) >= len(target_ops)
+        assert compiled.macros_lowered == 0
+        assert len(compiled.ops) == len(target_ops)
+        assert all(op.op == "modify_dim" for op in compiled.ops)
     c1_ops = {op["label"]: op for op in targets["parts/c_1.prt"]}
-    assert c1_ops["fit_pin_fl_male"]["op"] == "macro:mating_half"
-    assert c1_ops["fit_pin_fl_male"]["radial_clearance_mm"] == pytest.approx(0.11)
-    assert c1_ops["fit_lip_main_male"]["op"] == "macro:lip_groove"
-    assert c1_ops["fit_lip_main_male"]["clearance_mm"] == pytest.approx(0.05)
+    c11_ops = {op["label"]: op for op in targets["parts/c_1_1.prt"]}
+    assert c1_ops["fit_lip_main_male_radial"]["op"] == "modify_dim"
+    assert c1_ops["fit_lip_main_male_radial"]["clearance_mm"] == pytest.approx(0.05)
+    assert c11_ops["fit_pin_fl_female_dia"]["op"] == "modify_dim"
+    assert c11_ops["fit_pin_fl_female_dia"]["radial_clearance_mm"] == pytest.approx(0.11)
     assert "pin_fl" in plan["post_verify"][0]["verify_mating_pairs"]
 
     # Also test structured adjustment embedding feedback_text & category propagation

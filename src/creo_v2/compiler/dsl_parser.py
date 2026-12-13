@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 import textwrap
 from typing import Any
 
@@ -19,8 +20,8 @@ KNOWN_OPS: frozenset[str] = frozenset(
         "extrude", "extrude_cut", "revolve", "revolve_cut", "sweep", "blend",
         "hole", "draft", "round", "fillet", "chamfer", "shell", "rib", "pattern",
         "mirror_feature", "split_body", "split_bodies", "remove_body", "mirror_part",
-        "replace_surface", "set_accuracy", "set_parameter", "suppress", "resume",
-        "delete_feature", "modify_dim",
+        "replace_surface", "import_geometry", "set_accuracy", "set_parameter",
+        "suppress", "resume", "delete_feature", "modify_dim",
         "macro:boss", "macro:snap_fit", "macro:lip_groove", "macro:rib_network",
         "macro:pin_hole_pair", "macro:mating_half", "macro:hinge_joint",
     }
@@ -29,11 +30,14 @@ OP_ALIASES: dict[str, str] = {"fillet": "round", "cut": "extrude_cut"}
 SELECTOR_PARAM_KEYS: frozenset[str] = frozenset(
     {
         "selector", "target_selector", "faces", "edges", "open_faces", "hinge_face",
-        "pull_ref", "split_plane", "replace_face", "target_face", "replaced_face", "face",
+        "pull_ref", "split_plane", "splitting_object", "surface", "plane", "plane_ref",
+        "mirror_plane", "neutral_plane", "to_surface_ref", "depth2_surface_ref",
+        "replace_face", "target_face", "replaced_face", "face",
         "with_quilt", "replacement", "replacement_surface", "replacement_quilt", "quilt",
         "references",
     }
 )
+_AXIS_TO_PLANE: dict[str, str] = {"z": "XY", "x": "YZ", "y": "XZ"}
 
 
 class CompiledOp(BaseModel):
@@ -47,8 +51,93 @@ class CompiledOp(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+def normalize_sketch_entities(entities: list[Any], *, prefix: str = "e") -> list[dict[str, Any]]:
+    """Normalize sketch entities into C++ generic_sketch.cpp-compatible fields (name, arc angles/dir)."""
+    out: list[dict[str, Any]] = []
+    for idx, raw in enumerate(entities):
+        if not isinstance(raw, dict):
+            continue
+        ent = dict(raw)
+        etype = str(ent.get("type", "")).strip().lower()
+        name = str(ent.get("name") or f"{prefix}_{etype or 'ent'}_{idx + 1}")
+        ent["name"] = name
+        if etype == "arc":
+            center = ent.get("center")
+            radius = ent.get("radius", ent.get("radius_mm"))
+            if ent.get("full_circle") is True and center is not None and isinstance(radius, (int, float)):
+                out.append({"type": "circle", "name": name, "center": [float(center[0]), float(center[1])], "radius": round(float(radius), 4)})
+                continue
+            if isinstance(radius, (int, float)):
+                ent["radius"] = round(float(radius), 4)
+            if "dir" not in ent:
+                ccw = ent.get("ccw", True)
+                ent["dir"] = 1 if ccw else -1
+            if ("start_angle" not in ent or "end_angle" not in ent) and isinstance(center, (list, tuple)) and len(center) == 2:
+                st, ed = ent.get("start"), ent.get("end")
+                if isinstance(st, (list, tuple)) and isinstance(ed, (list, tuple)) and len(st) == 2 and len(ed) == 2:
+                    cx, cy = float(center[0]), float(center[1])
+                    ent.setdefault("start_angle", round(math.degrees(math.atan2(float(st[1]) - cy, float(st[0]) - cx)), 4))
+                    ent.setdefault("end_angle", round(math.degrees(math.atan2(float(ed[1]) - cy, float(ed[0]) - cx)), 4))
+        elif etype == "circle":
+            if "radius" not in ent:
+                if isinstance(ent.get("radius_mm"), (int, float)):
+                    ent["radius"] = round(float(ent["radius_mm"]), 4)
+                elif isinstance(ent.get("diameter_mm"), (int, float)):
+                    ent["radius"] = round(float(ent["diameter_mm"]) * 0.5, 4)
+        out.append(ent)
+    return out
+
+
+def _ops_from_sketch_profile(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    if isinstance(doc.get("creo_ops"), list) and doc["creo_ops"]:
+        return [dict(item) for item in doc["creo_ops"] if isinstance(item, dict)]
+    pid = str(doc.get("part_id") or "traced")
+    raw_ents: list[Any] = list(doc.get("entities") or [])
+    for h_idx, hole in enumerate(doc.get("holes") or []):
+        if isinstance(hole, dict) and isinstance(hole.get("entities"), list):
+            raw_ents.extend(normalize_sketch_entities(hole["entities"], prefix=f"h{h_idx + 1}"))
+    ents = normalize_sketch_entities(raw_ents, prefix="outer")
+    return [
+        {
+            "op": "sketch",
+            "label": f"{pid}_profile",
+            "plane": str(doc.get("plane", "XY")),
+            "offset": float(doc.get("offset_mm", doc.get("offset", 0.0))),
+            "dimensioning": "coordinates",
+            "entities": ents,
+        }
+    ]
+
+
+def _ops_from_sketch_slices(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    if isinstance(doc.get("creo_ops"), list) and doc["creo_ops"]:
+        return [dict(item) for item in doc["creo_ops"] if isinstance(item, dict)]
+    pid = str(doc.get("part_id") or "mesh")
+    plane = _AXIS_TO_PLANE.get(str(doc.get("axis", "z")).lower(), "XY")
+    ops_out: list[dict[str, Any]] = []
+    for s_idx, sl in enumerate(doc.get("slices") or []):
+        if not isinstance(sl, dict):
+            continue
+        ents: list[dict[str, Any]] = []
+        for l_idx, loop in enumerate(sl.get("loops") or []):
+            if isinstance(loop, dict) and isinstance(loop.get("entities"), list):
+                ents.extend(normalize_sketch_entities(loop["entities"], prefix=f"s{s_idx + 1}l{l_idx + 1}"))
+        if ents:
+            ops_out.append(
+                {
+                    "op": "sketch",
+                    "label": f"{pid}_slice_{s_idx + 1}",
+                    "plane": plane,
+                    "offset": float(sl.get("offset_mm", 0.0)),
+                    "dimensioning": "coordinates",
+                    "entities": ents,
+                }
+            )
+    return ops_out
+
+
 def parse_raw_ops(ops_input: list[dict[str, Any]] | str) -> list[dict[str, Any]]:
-    """Parse ops supplied as either a Python list of dicts or a YAML/JSON DSL string."""
+    """Parse ops supplied as a list of dicts, YAML/JSON DSL, or reverse sketch_profile/sketch_slices YAML."""
     if isinstance(ops_input, str):
         text = textwrap.dedent(ops_input).strip()
         if not text:
@@ -61,8 +150,15 @@ def parse_raw_ops(ops_input: list[dict[str, Any]] | str) -> list[dict[str, Any]]
                 stage="offline_compile", guide_topic="dsl_ops",
                 fix_hint="Check indentation, colons, and brackets in your YAML/JSON ops block.",
             ) from exc
-        if isinstance(parsed, dict) and "ops" in parsed:
-            parsed = parsed["ops"]
+        if isinstance(parsed, dict):
+            if "ops" in parsed:
+                parsed = parsed["ops"]
+            elif "creo_ops" in parsed:
+                parsed = parsed["creo_ops"]
+            elif isinstance(parsed.get("sketch_profile"), dict):
+                parsed = _ops_from_sketch_profile(parsed["sketch_profile"])
+            elif isinstance(parsed.get("sketch_slices"), dict):
+                parsed = _ops_from_sketch_slices(parsed["sketch_slices"])
         if not isinstance(parsed, list):
             raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Parsed DSL must be a list of operations, got {type(parsed).__name__}.", stage="offline_compile", guide_topic="dsl_ops")
         raw_list = parsed
@@ -151,6 +247,80 @@ def _check_string_label_refs(
                 )
 
 
+def _validate_op_specifics(canonical_op: str, params: dict[str, Any], idx: int, op_label: str | None) -> None:
+    if canonical_op == "sketch":
+        if "offset_mm" in params and "offset" not in params:
+            params["offset"] = params["offset_mm"]
+        if isinstance(params.get("entities"), list):
+            params["entities"] = normalize_sketch_entities(params["entities"], prefix=op_label or f"sk{idx + 1}")
+    if canonical_op in ("extrude", "extrude_cut", "revolve", "revolve_cut"):
+        prof = params.get("profile")
+        if isinstance(prof, dict) and isinstance(prof.get("entities"), list):
+            prof = dict(prof)
+            prof["entities"] = normalize_sketch_entities(prof["entities"], prefix=op_label or f"p{idx + 1}")
+            params["profile"] = prof
+    if canonical_op == "macro:snap_fit" and params.get("molding_strategy") not in ("pass_through_hole", "lifter"):
+        raise CreoV2Error(
+            ErrorCode.VALIDATION_ERROR, "macro:snap_fit requires molding_strategy='pass_through_hole' or 'lifter'.",
+            stage="offline_compile", op_index=idx, op_label=op_label, guide_topic="toy_macros",
+        )
+    if canonical_op == "shell":
+        thickness = params.get("thickness_mm")
+        if thickness is None or isinstance(thickness, bool) or not isinstance(thickness, (int, float)) or thickness <= 0:
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Op 'shell' requires positive 'thickness_mm'.", stage="offline_compile", op_index=idx, op_label=op_label, guide_topic="plastic_process")
+    if canonical_op == "set_accuracy":
+        acc = params.get("accuracy_mm", 0.001)
+        if isinstance(acc, bool) or not isinstance(acc, (int, float)) or not (1e-5 <= float(acc) <= 0.1):
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Op 'set_accuracy' requires accuracy_mm in [0.00001, 0.1].", stage="offline_compile", op_index=idx, op_label=op_label)
+    if canonical_op == "mirror_part":
+        if not isinstance(params.get("output_path"), str) or not str(params["output_path"]).strip():
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Op 'mirror_part' requires non-empty string 'output_path'.", stage="offline_compile", op_index=idx, op_label=op_label, guide_topic="dsl_ops")
+        m_mode = params.get("mode", "shell_pair_mirror")
+        if m_mode not in ("shell_pair_mirror", "pure_mirror"):
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Invalid mirror_part mode '{m_mode}'. Allowed: shell_pair_mirror, pure_mirror.", stage="offline_compile", op_index=idx, op_label=op_label)
+    if canonical_op == "split_bodies":
+        if not isinstance(params.get("output_dir"), str) or not str(params["output_dir"]).strip():
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Op 'split_bodies' requires non-empty string 'output_dir'.", stage="offline_compile", op_index=idx, op_label=op_label, guide_topic="dsl_ops")
+        s_mode = params.get("mode", "independent")
+        if s_mode not in ("independent", "associative"):
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Invalid split_bodies mode '{s_mode}'. Allowed: independent, associative.", stage="offline_compile", op_index=idx, op_label=op_label)
+    if canonical_op == "split_body":
+        if not any(params.get(k) is not None for k in ("split_plane", "plane", "surface", "splitting_object")):
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Op 'split_body' requires 'split_plane'/'plane'/'surface'/'splitting_object'.", stage="offline_compile", op_index=idx, op_label=op_label, guide_topic="dsl_ops")
+    if canonical_op == "import_geometry":
+        if not isinstance(params.get("file_path"), str) or not str(params["file_path"]).strip():
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Op 'import_geometry' requires non-empty string 'file_path'.", stage="offline_compile", op_index=idx, op_label=op_label, guide_topic="dsl_ops")
+    if canonical_op == "modify_dim":
+        vals = params.get("values")
+        if isinstance(vals, list):
+            if not vals:
+                raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Op 'modify_dim' field 'values' must be non-empty.", stage="offline_compile", op_index=idx, op_label=op_label, guide_topic="dsl_ops")
+        else:
+            has_tgt = any(params.get(k) is not None for k in ("feature", "symbol", "id", "dim_id"))
+            has_val = any(params.get(k) is not None for k in ("value", "value_mm", "new_value", "delta", "delta_mm"))
+            if not (has_tgt and has_val):
+                raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Op 'modify_dim' requires target ('feature'/'symbol'/'id') and ('value_mm'/'value'/'delta_mm'), or non-empty 'values' list.", stage="offline_compile", op_index=idx, op_label=op_label, guide_topic="dsl_ops")
+    if canonical_op == "replace_surface":
+        has_tgt = any(params.get(k) is not None for k in ("replace_face", "target_face", "replaced_face", "face", "selector"))
+        has_rep = any(params.get(k) is not None for k in ("with_quilt", "replacement", "replacement_surface", "replacement_quilt", "quilt"))
+        if not (has_tgt and has_rep):
+            raise CreoV2Error(
+                ErrorCode.VALIDATION_ERROR,
+                "Op 'replace_surface' requires both target face ('target_face'/'replace_face') and replacement surface ('replacement'/'with_quilt').",
+                stage="offline_compile", op_index=idx, op_label=op_label, guide_topic="dsl_ops",
+            )
+        if "target_face" not in params:
+            for alias in ("replace_face", "replaced_face", "face", "selector"):
+                if params.get(alias) is not None:
+                    params["target_face"] = params[alias]
+                    break
+        if "replacement" not in params:
+            for alias in ("with_quilt", "replacement_surface", "replacement_quilt", "quilt"):
+                if params.get(alias) is not None:
+                    params["replacement"] = params[alias]
+                    break
+
+
 def validate_and_normalize_ops(
     ops_input: list[dict[str, Any]] | str, *, current_revision: int | None = None, existing_features: set[str] | None = None
 ) -> list[CompiledOp]:
@@ -197,51 +367,7 @@ def validate_and_normalize_ops(
             params, op_index=idx, op_label=op_label, defined_labels=defined_labels,
             all_batch_labels=all_batch_labels, existing_features=existing,
         )
-        if canonical_op == "macro:snap_fit" and params.get("molding_strategy") not in ("pass_through_hole", "lifter"):
-            raise CreoV2Error(
-                ErrorCode.VALIDATION_ERROR, "macro:snap_fit requires molding_strategy='pass_through_hole' or 'lifter'.",
-                stage="offline_compile", op_index=idx, op_label=op_label, guide_topic="toy_macros",
-            )
-        if canonical_op == "shell":
-            thickness = params.get("thickness_mm")
-            if thickness is None or not isinstance(thickness, (int, float)) or thickness <= 0:
-                raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Op 'shell' requires positive 'thickness_mm'.", stage="offline_compile", op_index=idx, op_label=op_label, guide_topic="plastic_process")
-        if canonical_op == "set_accuracy":
-            acc = params.get("accuracy_mm", 0.001)
-            if isinstance(acc, bool) or not isinstance(acc, (int, float)) or not (1e-5 <= float(acc) <= 0.1):
-                raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Op 'set_accuracy' requires accuracy_mm in [0.00001, 0.1].", stage="offline_compile", op_index=idx, op_label=op_label)
-        if canonical_op == "mirror_part":
-            if not isinstance(params.get("output_path"), str) or not str(params["output_path"]).strip():
-                raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Op 'mirror_part' requires non-empty string 'output_path'.", stage="offline_compile", op_index=idx, op_label=op_label, guide_topic="dsl_ops")
-            m_mode = params.get("mode", "shell_pair_mirror")
-            if m_mode not in ("shell_pair_mirror", "pure_mirror"):
-                raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Invalid mirror_part mode '{m_mode}'. Allowed: shell_pair_mirror, pure_mirror.", stage="offline_compile", op_index=idx, op_label=op_label)
-        if canonical_op == "split_bodies":
-            if not isinstance(params.get("output_dir"), str) or not str(params["output_dir"]).strip():
-                raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Op 'split_bodies' requires non-empty string 'output_dir'.", stage="offline_compile", op_index=idx, op_label=op_label, guide_topic="dsl_ops")
-            s_mode = params.get("mode", "independent")
-            if s_mode not in ("independent", "associative"):
-                raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Invalid split_bodies mode '{s_mode}'. Allowed: independent, associative.", stage="offline_compile", op_index=idx, op_label=op_label)
-        if canonical_op == "replace_surface":
-            has_tgt = any(params.get(k) is not None for k in ("replace_face", "target_face", "replaced_face", "face", "selector"))
-            has_rep = any(params.get(k) is not None for k in ("with_quilt", "replacement", "replacement_surface", "replacement_quilt", "quilt"))
-            if not (has_tgt and has_rep):
-                raise CreoV2Error(
-                    ErrorCode.VALIDATION_ERROR,
-                    "Op 'replace_surface' requires both target face ('target_face'/'replace_face') and replacement surface ('replacement'/'with_quilt').",
-                    stage="offline_compile", op_index=idx, op_label=op_label, guide_topic="dsl_ops",
-                )
-            # Normalize aliases to C++ v2_exec_plan canonical names while preserving original keys
-            if "target_face" not in params:
-                for alias in ("replace_face", "replaced_face", "face", "selector"):
-                    if params.get(alias) is not None:
-                        params["target_face"] = params[alias]
-                        break
-            if "replacement" not in params:
-                for alias in ("with_quilt", "replacement_surface", "replacement_quilt", "quilt"):
-                    if params.get(alias) is not None:
-                        params["replacement"] = params[alias]
-                        break
+        _validate_op_specifics(canonical_op, params, idx, op_label)
 
         compiled.append(CompiledOp(index=idx, op=canonical_op, label=op_label, params=params))
         if op_label:

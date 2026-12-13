@@ -88,6 +88,10 @@ class LocalWorkspaceStore(WorkspaceStorePort):
     def _ingest_dir(self) -> Path:
         return self._meta_dir / "ingest"
 
+    @property
+    def _reports_dir(self) -> Path:
+        return self._meta_dir / "reports"
+
     def root_dir(self) -> Path:
         return self._root
 
@@ -214,6 +218,12 @@ class LocalWorkspaceStore(WorkspaceStorePort):
     def save_ingest_artifact(self, ingest_id: str, payload: dict[str, Any]) -> Path:
         safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", ingest_id)[:64] or uuid.uuid4().hex[:12]
         out_path = self._ingest_dir / f"{safe_id}.json"
+        _atomic_write_text(out_path, json.dumps(payload, ensure_ascii=False, indent=2))
+        return out_path
+
+    def save_report(self, report_id: str, payload: dict[str, Any]) -> Path:
+        safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", report_id)[:64] or uuid.uuid4().hex[:12]
+        out_path = self._reports_dir / f"{safe_id}.json"
         _atomic_write_text(out_path, json.dumps(payload, ensure_ascii=False, indent=2))
         return out_path
 

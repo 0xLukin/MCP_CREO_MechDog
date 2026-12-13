@@ -49,6 +49,8 @@ static int feature_state_target_id(const J &target) {
         throw std::runtime_error(
             "feature_state targets must be feature labels or nonnegative feature IDs");
     std::string label = target.get<std::string>();
+    if (!label.empty() && label[0] == '@')
+        label = label.substr(1);
     if (!label.empty() && label.find_first_not_of("0123456789") == std::string::npos) {
         errno = 0;
         char *end = nullptr;
@@ -64,9 +66,38 @@ static int feature_state_target_id(const J &target) {
                                  "be reused or referenced");
     if (const J *entry = alias_entry(label))
         return entry->at("feature_id").get<int>();
+    // Cross-transaction resolution by live Creo feature name (case-insensitive)
+    if (board) {
+        struct LiveFeatScan {
+            std::string want_up;
+            int found_id = -1;
+        } scan;
+        scan.want_up = label;
+        std::transform(scan.want_up.begin(), scan.want_up.end(), scan.want_up.begin(),
+                       [](unsigned char c) { return (char)std::toupper(c); });
+        auto cb = [](ProFeature *f, ProError st, ProAppData d) -> ProError {
+            if (st != PRO_TK_NO_ERROR)
+                return PRO_TK_NO_ERROR;
+            auto *p = static_cast<LiveFeatScan *>(d);
+            ProName pn = {};
+            if (ProModelitemNameGet(f, pn) == PRO_TK_NO_ERROR && pn[0]) {
+                std::string s = utf8(pn);
+                std::transform(s.begin(), s.end(), s.begin(),
+                               [](unsigned char c) { return (char)std::toupper(c); });
+                if (s == p->want_up) {
+                    p->found_id = f->id;
+                    return PRO_TK_USER_ABORT;
+                }
+            }
+            return PRO_TK_NO_ERROR;
+        };
+        ProSolidFeatVisit((ProSolid)board, cb, nullptr, &scan);
+        if (scan.found_id >= 0)
+            return scan.found_id;
+    }
     throw std::runtime_error("Unknown feature label: " + label +
-                             "; inspect the model and use a registered label or a native "
-                             "feature ID");
+                             "; inspect the model and use a registered label, Creo feature name, "
+                             "or native feature ID");
 }
 
 static void feature_state_remove_suppression(int id) {
@@ -141,6 +172,26 @@ static void feature_state_collect_children(int id, const std::map<int, J> &by_id
         if (!seen.insert(child_id).second)
             continue;
         feature_state_collect_children(child_id, by_id, seen);
+    }
+}
+
+static void feature_state_collect_suppressed_parents(int id, const std::map<int, J> &by_id,
+                                                     std::set<int> &seen) {
+    auto found = by_id.find(id);
+    if (found == by_id.end() || !found->second.contains("parent_ids"))
+        return;
+    for (const auto &parent : found->second["parent_ids"]) {
+        if (!parent.is_number_integer())
+            continue;
+        int parent_id = parent.get<int>();
+        auto pfound = by_id.find(parent_id);
+        if (pfound == by_id.end())
+            continue;
+        if (pfound->second.value("status", PRO_FEAT_INVALID) != PRO_FEAT_SUPPRESSED)
+            continue;
+        if (!seen.insert(parent_id).second)
+            continue;
+        feature_state_collect_suppressed_parents(parent_id, by_id, seen);
     }
 }
 
@@ -224,17 +275,11 @@ J generic_feature_state(const J &op) {
         }
     } else {
         for (int id : ids) {
-            const J &feature = by_id.at(id);
-            if (!feature.contains("parent_ids"))
-                continue;
-            for (const auto &parent : feature["parent_ids"]) {
-                if (!parent.is_number_integer())
-                    continue;
-                int parent_id = parent.get<int>();
+            std::set<int> ancestors;
+            feature_state_collect_suppressed_parents(id, by_id, ancestors);
+            for (int parent_id : ancestors) {
                 auto found = by_id.find(parent_id);
-                if (found == by_id.end())
-                    continue;
-                if (found->second.value("status", PRO_FEAT_INVALID) != PRO_FEAT_SUPPRESSED)
+                if (found == by_id.end() || feature_state_member(found->second))
                     continue;
                 if (!target_set.count(parent_id))
                     missing.insert(parent_id);
@@ -307,7 +352,8 @@ J generic_feature_state(const J &op) {
     } else {
         ProFeatureResumeOptions *options = nullptr;
         CK(ProArrayAlloc(1, sizeof(ProFeatureResumeOptions), 1, (ProArray *)&options));
-        options[0] = PRO_FEAT_RESUME_NO_OPTS;
+        options[0] = include_dependencies ? PRO_FEAT_RESUME_INCLUDE_PARENTS
+                                          : PRO_FEAT_RESUME_NO_OPTS;
         code = ProFeatureWithoptionsResume((ProSolid)board, list, options, PRO_REGEN_NO_FLAGS);
         ProArrayFree((ProArray *)&options);
     }
@@ -382,6 +428,16 @@ J generic_feature_state(const J &op) {
                     ". Append the feature_id values above to targets (or pass "
                     "include_dependencies=true) and resubmit the same action; suggested_targets=" +
                     suggested.dump());
+            }
+        }
+    }
+
+    if (action == "resume") {
+        // Clean up suppression tracking for any companion/parent features resumed along with targets
+        for (const auto &entry : after_by_id) {
+            if (entry.second.value("status", PRO_FEAT_INVALID) == PRO_FEAT_ACTIVE &&
+                recorded_suppressed.count(entry.first)) {
+                feature_state_remove_suppression(entry.first);
             }
         }
     }

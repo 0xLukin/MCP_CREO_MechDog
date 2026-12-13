@@ -171,6 +171,7 @@ class MatingPairSpec(BaseModel):
     radial_clearance_mm: float | None = Field(default=None, ge=-0.5, le=2.0)
     axial_clearance_mm: float | None = Field(default=None, ge=0.0, le=5.0)
     verified: bool = False
+    feature_dim_map: dict[str, str] = Field(default_factory=dict)
 
     @field_validator("pair_id", "male_part", "female_part")
     @classmethod
@@ -195,6 +196,8 @@ class PartInventoryEntry(BaseModel):
     asymmetry_notes: str | None = Field(default=None, max_length=200)
     bbox_mm: tuple[float, float, float] | None = None
     nominal_wall_mm: float | None = Field(default=None, ge=0.4, le=10.0)
+    main_pull_dir: tuple[float, float, float] | None = None
+    file_ref: str | None = Field(default=None, max_length=160)
 
     @field_validator("part_id", "symmetry_pair_of")
     @classmethod
@@ -202,6 +205,16 @@ class PartInventoryEntry(BaseModel):
         if value is not None and not PART_ID_RE.match(value):
             raise ValueError(f"Invalid part_id {value!r}: must match ^[a-zA-Z0-9_-]{{1,31}}$")
         return value
+
+    @field_validator("file_ref")
+    @classmethod
+    def _validate_file_ref(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().replace("\\", "/")
+        if not cleaned or cleaned.startswith("//") or ".." in cleaned.split("/"):
+            raise ValueError(f"Invalid or unsafe file_ref {value!r}")
+        return cleaned
 
 
 class AnomalyAlert(BaseModel):

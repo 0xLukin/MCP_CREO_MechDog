@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import inspect
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
-from creo_v2.application.job_manager import DEFAULT_SYNC_BUDGET_SECONDS, JobManager
+from creo_v2.application.job_manager import (
+    DEFAULT_BACKGROUND_TIMEOUT_SECONDS,
+    DEFAULT_SYNC_BUDGET_SECONDS,
+    JobManager,
+)
 from creo_v2.application.tx_common import (
     acquire_write_lock_and_checkpoint,
     check_create_or_revision,
@@ -35,6 +41,7 @@ from creo_v2.domain.models import (
     strip_creo_version_suffix,
 )
 from creo_v2.ports.creo_engine import CreoEnginePort, EngineExecResult
+from creo_v2.ports.media import ProgressCallback
 from creo_v2.ports.workspace_store import ModelIndexEntry, WorkspaceStorePort
 
 
@@ -42,6 +49,17 @@ def _to_float3(val: Any) -> tuple[float, float, float]:
     if isinstance(val, (list, tuple)) and len(val) == 3:
         return (float(val[0]), float(val[1]), float(val[2]))
     return (0.0, 0.0, 0.0)
+
+
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.name == kwarg or param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
 
 
 def _canonical_child_ref(raw_ref: str, store: WorkspaceStorePort) -> ModelRef:
@@ -89,16 +107,40 @@ def _normalize_produced_receipt(raw: dict[str, Any], store: WorkspaceStorePort) 
 
 
 class ModelTxService:
-    """Orchestrates atomic Creo part creation, macro execution, mirror/split, and edits."""
+    """Orchestrates atomic Creo part creation, macro execution, mirror/split/import, and edits."""
 
     def __init__(
-        self, engine: CreoEnginePort, store: WorkspaceStorePort, jobs: JobManager,
-        *, sync_budget_s: float = DEFAULT_SYNC_BUDGET_SECONDS,
+        self,
+        engine: CreoEnginePort,
+        store: WorkspaceStorePort,
+        jobs: JobManager,
+        *,
+        sync_budget_s: float = DEFAULT_SYNC_BUDGET_SECONDS,
+        native_timeout_s: float = DEFAULT_BACKGROUND_TIMEOUT_SECONDS,
     ) -> None:
         self._engine = engine
         self._store = store
         self._jobs = jobs
         self._sync_budget_s = sync_budget_s
+        self._native_timeout_s = max(native_timeout_s, sync_budget_s + 30.0)
+
+    def _fetch_existing_feature_history(
+        self, ref: ModelRef, *, create: bool, part_profile: PartProfile
+    ) -> tuple[set[str], list[dict[str, Any]]]:
+        """Lightweight tree query on edits so cross-tx thin_shell pre-checks see prior draft/round/split."""
+        if create or part_profile == "raw":
+            return set(), []
+        try:
+            tree = self._engine.inspect(ref, level="tree", page=1, limit=200)
+        except Exception:
+            return set(), []
+        items = [item for item in tree.items if isinstance(item, dict)]
+        names = {
+            str(n).strip()
+            for item in items
+            if isinstance((n := item.get("name") or item.get("label")), str) and n.strip()
+        }
+        return names, items
 
     def execute_model_tx(
         self, *, target: str | dict[str, Any] | ModelRef, ops: list[dict[str, Any]] | str,
@@ -106,18 +148,39 @@ class ModelTxService:
         material_profile: MaterialProfile = "ABS", surface_finish: SurfaceFinish = "spark_erode",
         expected_revision: int | None = None, idempotency_key: str | None = None,
         dry_run: bool = False, verify: dict[str, Any] | None = None,
+        progress_cb: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         started = time.monotonic()
+
+        def _notify(stage: str, prog: float) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(stage, prog)
+                except Exception:
+                    pass
+
+        _notify("compiling", 0.1)
         ref = ModelRef.parse(target, default_type=model_type or "part")
         effective_type: ModelType = model_type or ref.model_type
         verify_opts = dict(verify) if verify else {}
         skeleton = self._store.load_skeleton()
         entry = self._store.get_model_entry(ref)
-        compiled = compile_model_plan(
-            ops, part_profile=part_profile, material_profile=material_profile,
-            surface_finish=surface_finish, create=create,
-            current_revision=0 if create else expected_revision, skeleton=skeleton,
+
+        existing_names, existing_history = self._fetch_existing_feature_history(
+            ref, create=create, part_profile=part_profile
         )
+        compile_kwargs: dict[str, Any] = {
+            "part_profile": part_profile,
+            "material_profile": material_profile,
+            "surface_finish": surface_finish,
+            "create": create,
+            "current_revision": 0 if create else expected_revision,
+            "existing_features": existing_names or None,
+            "skeleton": skeleton,
+        }
+        if existing_history and _supports_kwarg(compile_model_plan, "existing_feature_history"):
+            compile_kwargs["existing_feature_history"] = existing_history
+        compiled = compile_model_plan(ops, **compile_kwargs)
         native_ops = compiled.to_native_ops()
 
         req_sha = request_digest({
@@ -126,12 +189,15 @@ class ModelTxService:
             "expected_revision": expected_revision, "ops": native_ops, "verify": verify_opts,
         })
         if not dry_run and (cached := check_idempotency_only(entry=entry, idempotency_key=idempotency_key, req_sha=req_sha)) is not None:
+            _notify("done", 1.0)
             return cached
 
+        _notify("guard_check", 0.25)
         check_create_or_revision(ref=ref, create=create, expected_revision=expected_revision, engine=self._engine, store=self._store)
         unverified_count = self._check_draft_dim_gate(ref=ref, skeleton_dims=skeleton.dimensions, allow_draft_dims=bool(verify_opts.get("allow_draft_dims", False)))
 
         if dry_run:
+            _notify("done", 1.0)
             return {
                 "ok": True, "dry_run": True,
                 "model": {"ref": ref.ref, "revision": entry.revision, "state_hash": entry.state_hash},
@@ -146,14 +212,16 @@ class ModelTxService:
             idempotency_key=idempotency_key, req_sha=req_sha, engine=self._engine,
         )
 
-        return self._jobs.run_sync_or_async(
+        return self._jobs.run_with_progress(
             "creo_model",
-            lambda: self._execute_locked_tx(
+            lambda report, cancel_ev: self._execute_locked_tx(
                 ref=ref, entry=entry, create=create, model_type=effective_type, native_ops=native_ops,
                 verify_opts=verify_opts, idempotency_key=idempotency_key, request_sha256=req_sha,
                 warnings=compiled.warnings, unverified_critical_count=unverified_count, started=started,
+                report=report, cancel_event=cancel_ev,
             ),
             sync_budget_s=self._sync_budget_s,
+            progress_cb=progress_cb,
         )
 
     @staticmethod
@@ -193,6 +261,15 @@ class ModelTxService:
                 assemble_into=p.get("assemble_into"), overwrite=bool(p.get("overwrite", False)),
                 timeout_s=timeout_s,
             )
+        if len(native_ops) == 1 and native_ops[0].get("op") == "import_geometry":
+            p = native_ops[0]
+            file_path = str(p.get("file_path") or p.get("path") or "")
+            if hasattr(self._engine, "import_geometry") and file_path:
+                return self._engine.import_geometry(
+                    ref, file_path=file_path,
+                    fmt=str(p["format"]) if isinstance(p.get("format"), str) else None,
+                    work_dir=str(self._store.root_dir()), timeout_s=timeout_s,
+                )
         return self._engine.execute_plan(
             ref, create=create, model_type=model_type, ops=native_ops,
             verify=verify_opts or None, work_dir=str(self._store.root_dir()),
@@ -203,7 +280,11 @@ class ModelTxService:
         self, *, ref: ModelRef, entry: ModelIndexEntry, create: bool, model_type: ModelType,
         native_ops: list[dict[str, Any]], verify_opts: dict[str, Any], idempotency_key: str | None,
         request_sha256: str, warnings: list[str], unverified_critical_count: int, started: float,
+        report: ProgressCallback, cancel_event: threading.Event,
     ) -> dict[str, Any]:
+        if cancel_event.is_set():
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Model transaction cancelled before start.", stage="cancelled")
+        report("checkpoint", 0.35)
         cp, locked = acquire_write_lock_and_checkpoint(ref=ref, entry=entry, owner="creo_model", store=self._store)
         preview_req_path: str | None = None
         if verify_opts.get("render_preview") is True:
@@ -212,10 +293,11 @@ class ModelTxService:
             preview_req_path = str(prev_dir / f"{ref.model_name}_{uuid.uuid4().hex[:8]}.jpg")
 
         try:
+            report("native_exec", 0.50)
             exec_res = self._dispatch_native_ops(
                 ref=ref, create=create, model_type=model_type, native_ops=native_ops,
                 verify_opts=verify_opts, preview_req_path=preview_req_path,
-                timeout_s=max(self._sync_budget_s + 5.0, 30.0),
+                timeout_s=self._native_timeout_s,
             )
             if not (exec_res.ok and exec_res.saved_reloaded and exec_res.assertions_passed):
                 raise CreoV2Error(ErrorCode.ASSERTION_FAILED, "Post-write reload or assertion verification failed.", stage="save_and_verify")
@@ -243,6 +325,7 @@ class ModelTxService:
                 guide_topic="error_recovery",
             ) from exc
 
+        report("committing", 0.90)
         new_rev = entry.revision + 1
         produced = [r for pm in exec_res.produced_models if isinstance(pm, dict) and (r := _normalize_produced_receipt(pm, self._store)) is not None]
         final_hash = exec_res.model.state_hash or exec_res.fingerprint.feature_digest or entry.state_hash

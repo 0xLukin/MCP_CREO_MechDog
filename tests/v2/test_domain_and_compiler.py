@@ -203,7 +203,7 @@ def test_compiler_dual_route_plastic_process_and_guardrails() -> None:
     compiled_a = compile_model_plan(route_a_yaml, part_profile="thin_shell", create=True)
     assert compiled_a.process_report.detected_route == "route_a_split_then_open_shell"
     assert compiled_a.macros_lowered == 1
-    assert len(compiled_a.ops) == 7  # macro:boss lowers to boss_fl_cyl + boss_fl_hole
+    assert len(compiled_a.ops) == 9  # macro:boss lowers with default add_details=True (cyl+hole+root_r+lead_c)
 
     # Route B: bidirectional draft -> outer round -> closed shell -> split_body
     route_b_ops = [

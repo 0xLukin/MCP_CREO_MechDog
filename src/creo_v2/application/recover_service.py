@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import subprocess
+import time
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from creo_v2.domain.errors import CreoV2Error, ErrorCode
@@ -12,14 +16,55 @@ from creo_v2.ports.workspace_store import WorkspaceStorePort
 VALID_RECOVER_ACTIONS = frozenset(
     {"inspect_lock", "reconcile_accept", "reconcile_rollback", "rebuild_worker", "setup_callback"}
 )
+BuildRunner = Callable[[list[str], Path, float], subprocess.CompletedProcess[str]]
+
+
+def _default_build_runner(cmd: list[str], cwd: Path, timeout_s: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_s,
+        check=False,
+    )
+
+
+def _locate_build_script(workspace_root: Path) -> tuple[Path | None, Path]:
+    """Find tools/build_worker.ps1 in workspace root or repo root fallback."""
+    for base in (workspace_root, Path(__file__).resolve().parents[3]):
+        cand = base / "tools" / "build_worker.ps1"
+        if cand.is_file():
+            return cand, base
+    return None, workspace_root
+
+
+def _read_sha256_file(base: Path) -> str | None:
+    sha_file = base / "build" / "source.sha256"
+    if sha_file.is_file():
+        try:
+            text = sha_file.read_text(encoding="utf-8", errors="ignore").strip()
+            return text[:64] if text else None
+        except OSError:
+            return None
+    return None
 
 
 class RecoverService:
-    """Isolates infrequent recovery, lock reconciliation, and callback setup operations."""
+    """Isolates infrequent recovery, lock reconciliation, worker rebuild, and callback setup."""
 
-    def __init__(self, engine: CreoEnginePort, store: WorkspaceStorePort) -> None:
+    def __init__(
+        self,
+        engine: CreoEnginePort,
+        store: WorkspaceStorePort,
+        *,
+        build_runner: BuildRunner | None = None,
+    ) -> None:
         self._engine = engine
         self._store = store
+        self._build_runner: BuildRunner = build_runner or _default_build_runner
 
     def recover(
         self, *, action: str, target: str | dict[str, Any] | ModelRef | None = None, apply: bool = False
@@ -111,7 +156,65 @@ class RecoverService:
                     out[key] = val[:240]
             return out
 
+        return self._rebuild_worker(apply=apply)
+
+    def _rebuild_worker(self, *, apply: bool) -> dict[str, Any]:
+        script_path, repo_base = _locate_build_script(self._store.root_dir())
+        worker_exe = repo_base / "build" / "creo_worker.exe"
+        if script_path is None:
+            raise CreoV2Error(
+                ErrorCode.CAPABILITY_UNAVAILABLE,
+                "Build script tools/build_worker.ps1 not found.",
+                stage="rebuild_worker",
+                fix_hint="Ensure tools/build_worker.ps1 exists in the repository root.",
+            )
+        if not apply:
+            return {
+                "ok": True,
+                "action": "rebuild_worker",
+                "applied": False,
+                "script_path": str(script_path),
+                "worker_exe_exists": worker_exe.is_file(),
+                "source_sha256": _read_sha256_file(repo_base),
+                "next_step": "Pass apply=True to run tools/build_worker.ps1 and rebuild build/creo_worker.exe.",
+            }
+
+        started = time.monotonic()
+        cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)]
+        try:
+            proc = self._build_runner(cmd, repo_base, 300.0)
+        except subprocess.TimeoutExpired as exc:
+            raise CreoV2Error(
+                ErrorCode.REGEN_FAILED,
+                "tools/build_worker.ps1 timed out after 300s.",
+                stage="rebuild_worker",
+            ) from exc
+        except OSError as exc:
+            raise CreoV2Error(
+                ErrorCode.CAPABILITY_UNAVAILABLE,
+                f"Failed to launch PowerShell build script: {exc}",
+                stage="rebuild_worker",
+            ) from exc
+
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
+        tail = combined[-320:] if combined else ""
+        if proc.returncode != 0:
+            raise CreoV2Error(
+                ErrorCode.REGEN_FAILED,
+                f"rebuild_worker failed (exit={proc.returncode}): {tail[:240]}",
+                stage="rebuild_worker",
+                fix_hint="Inspect MSVC / Creo Toolkit SDK environment and retry tools/build_worker.ps1.",
+            )
         return {
-            "ok": True, "action": "rebuild_worker",
-            "guidance": "Run tools/build_worker.ps1 (or VS2022 vcvars64) to rebuild build/creo_worker.exe, then call creo_session(action='restart_daemon').",
+            "ok": True,
+            "action": "rebuild_worker",
+            "applied": True,
+            "exit_code": proc.returncode,
+            "worker_exe": str(worker_exe),
+            "worker_exe_exists": worker_exe.is_file(),
+            "source_sha256": _read_sha256_file(repo_base),
+            "elapsed_ms": elapsed_ms,
+            "output_tail": tail[-180:] if tail else "build succeeded",
+            "next_step": "Call creo_session(action='restart_daemon') to load the rebuilt worker.",
         }

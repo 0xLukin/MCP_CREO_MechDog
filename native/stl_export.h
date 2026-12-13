@@ -1936,15 +1936,25 @@ inline StlPerSurfaceReport write_stl_per_surface(ProMdl model,
     context.chord_height_native = report.passed_chord_height_native;
     context.angle_control = report.passed_angle_control;
     context.budget.max_facets = limits.max_facets;
-    const char *deviation_probe = std::getenv("MECHDOG_STL_DEVIATION");
-    context.deviation_enabled = deviation_probe && *deviation_probe == '1';
+    auto read_env_flag = [](const char *name) -> std::string {
+        char *buf = nullptr;
+        size_t len = 0;
+        std::string out;
+        if (_dupenv_s(&buf, &len, name) == 0 && buf) {
+            out.assign(buf);
+            free(buf);
+        }
+        return out;
+    };
+    const std::string deviation_probe = read_env_flag("MECHDOG_STL_DEVIATION");
+    context.deviation_enabled = !deviation_probe.empty() && deviation_probe[0] == '1';
     report.deviation_requested = context.deviation_enabled;
     // Refinement is on by default: the SDK tessellation is left coarse on the
     // largest faces, so the requested chord height is checked and restored
     // here. MECHDOG_STL_REFINE=0 keeps the unrefined mesh for comparison.
-    const char *refine_probe = std::getenv("MECHDOG_STL_REFINE");
+    const std::string refine_probe = read_env_flag("MECHDOG_STL_REFINE");
     context.refine_enabled =
-        options.refine_capped_surfaces && !(refine_probe && *refine_probe == '0');
+        options.refine_capped_surfaces && !(!refine_probe.empty() && refine_probe[0] == '0');
     context.refine_target = context.chord_height_native;
     context.refine_min_facets = options.refine_min_facets;
     context.refine_max_output_facets = options.refine_max_output_facets;

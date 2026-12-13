@@ -218,7 +218,9 @@ class ClearanceItem(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     part_1: str
+    comp_path_1: list[int] = Field(default_factory=list)
     part_2: str
+    comp_path_2: list[int] = Field(default_factory=list)
     clearance_mm: float
     point_1: list[float] | None = None
     point_2: list[float] | None = None
@@ -289,6 +291,7 @@ class EngineDfmResult(BaseModel):
     complexity: MoldComplexityEstimate = Field(default_factory=MoldComplexityEstimate)
     findings: list[DfmFinding] = Field(default_factory=list)
     mesh_scalars: DfmMeshScalars | None = None
+    allowed_interference_count: int = 0
     elapsed_ms: int = 0
 
 
@@ -316,19 +319,24 @@ class CreoEnginePort(Protocol):
     def execute_plan(
         self, target: ModelRef, *, create: bool, model_type: ModelType, ops: list[dict[str, Any]],
         verify: dict[str, Any] | None = None, work_dir: str | None = None,
-        render_preview_path: str | None = None, timeout_s: float = 25.0,
+        render_preview_path: str | None = None, timeout_s: float = 300.0,
     ) -> EngineExecResult: ...
 
     def mirror_part(
         self, target: ModelRef, *, output_path: str, mirror_plane: str | dict[str, Any] = "RIGHT",
         mode: str = "shell_pair_mirror", strategy: str = "auto", break_dependency: bool = False,
-        overwrite: bool = False, timeout_s: float = 25.0,
+        overwrite: bool = False, timeout_s: float = 300.0,
     ) -> EngineExecResult: ...
 
     def split_bodies(
         self, target: ModelRef, *, output_dir: str, mode: str = "independent",
         break_dependency: bool = False, bodies: list[dict[str, Any]] | None = None,
-        assemble_into: str | None = None, overwrite: bool = False, timeout_s: float = 25.0,
+        assemble_into: str | None = None, overwrite: bool = False, timeout_s: float = 300.0,
+    ) -> EngineExecResult: ...
+
+    def import_geometry(
+        self, target: ModelRef, *, file_path: str, fmt: str | None = None,
+        work_dir: str | None = None, timeout_s: float = 120.0,
     ) -> EngineExecResult: ...
 
     def assemble(
@@ -336,7 +344,7 @@ class CreoEnginePort(Protocol):
         check_interference: bool = True, compute_clearance: bool = True,
         interference_allowlist: list[dict[str, Any]] | None = None,
         kinematic_sweep: dict[str, Any] | None = None,
-        work_dir: str | None = None, timeout_s: float = 25.0,
+        work_dir: str | None = None, timeout_s: float = 300.0,
     ) -> EngineAssembleResult: ...
 
     def dfm_audit(
@@ -345,8 +353,9 @@ class CreoEnginePort(Protocol):
         material: str = "ABS", nominal_wall_mm: float | None = None,
         surface_finish: str = "spark_erode", shutoff_check: bool = True,
         shutoff_selectors: list[dict[str, Any]] | None = None,
+        interference_allowlist: list[dict[str, Any]] | None = None,
         include_mesh_scalars: bool = False, work_dir: str | None = None,
-        timeout_s: float = 20.0,
+        timeout_s: float = 60.0,
     ) -> EngineDfmResult: ...
 
     def restore_from_checkpoint(self, target: ModelRef, checkpoint_file: str) -> EngineInspectResult: ...
@@ -371,3 +380,4 @@ class CreoEnginePort(Protocol):
     def setup_callback(self, *, apply: bool = False) -> dict[str, Any]: ...
     def restart_daemon(self) -> dict[str, Any]: ...
     def model_exists_in_session(self, target: ModelRef) -> bool: ...
+    def raw_command(self, cmd: str, params: dict[str, Any] | None = None, *, timeout_s: float = 30.0) -> dict[str, Any]: ...

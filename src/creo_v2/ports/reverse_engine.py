@@ -7,6 +7,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 from pydantic import BaseModel, ConfigDict, Field
 
 from creo_v2.domain.reverse import AnomalyAlert
+from creo_v2.ports.media import ProgressCallback
 
 ReverseMode = Literal[
     "video_ingest",
@@ -80,7 +81,9 @@ class ReverseResult(BaseModel):
 class ReverseEnginePort(Protocol):
     """Port abstracting all zero-Creo reverse-engineering modes."""
 
-    def video_ingest(self, inputs: dict[str, Any]) -> ReverseResult: ...
+    def video_ingest(
+        self, inputs: dict[str, Any], *, progress_cb: ProgressCallback | None = None
+    ) -> ReverseResult: ...
 
     def image_trace(self, inputs: dict[str, Any]) -> ReverseResult: ...
 

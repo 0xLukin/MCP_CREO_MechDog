@@ -7,10 +7,20 @@
 #include "semantic_geom_resolver.h"
 #include <ProCurve.h>
 
+namespace creov2 {
+ProSelection resolve_selector_v2_to_selection(const J &sel, const std::string &default_select);
+}
+
 ProSelection resolve(const J &r) {
+    // Unified Selector v2 bridge: every native op calling resolve() seamlessly supports
+    // Selector v2 ({select: "face"|"edge"|"datum", where: {...}}) and bare {id, at_revision}!
+    if (r.is_object() && !r.contains("kind") &&
+        (r.contains("select") || (r.contains("id") && r["id"].is_number_integer()))) {
+        return creov2::resolve_selector_v2_to_selection(r, "face");
+    }
     // BUG-094 backstop: fail with a clear message instead of a JSON missing-key error.
     if (!r.is_object() || !r.contains("kind") || !r["kind"].is_string())
-        throw std::runtime_error("Reference requires a {kind:...} selection object");
+        throw std::runtime_error("Reference requires a {kind:...} or Selector v2 {select:...} object");
     if (r.at("kind") == "default_csys") {
         return selection(find_default_csys_id(), PRO_CSYS);
     }

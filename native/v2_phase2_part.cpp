@@ -91,26 +91,22 @@ double get_model_mm_scale(DaemonSessionState &session, ProMdl mdl) {
 }
 
 std::wstring part_template_path(const J &req) {
-    namespace fs = std::filesystem;
-    if (req.contains("template_path") && req["template_path"].is_string()) {
-        std::wstring tp = wide(req["template_path"].get<std::string>());
-        if (fs::is_regular_file(tp))
-            return tp;
-    }
-    const wchar_t *fallback =
-        L"F:\\creo12\\Creo 12.4.0.0\\Common Files\\templates\\mmns_part_solid_abs.prt";
-    if (fs::is_regular_file(fallback))
-        return fallback;
-    return L"";
+    std::string explicit_p;
+    if (req.contains("template_path") && req["template_path"].is_string())
+        explicit_p = req["template_path"].get<std::string>();
+    return resolve_creo_template_path(
+        {L"mmns_part_solid_abs.prt", L"mmns_part_solid.prt"}, explicit_p);
 }
 
-// Create an empty part from mmns_part_solid_abs.prt (erases template if loaded here).
+// Create an empty part from mmns_part_solid template (erases template if loaded here).
 ProError create_empty_part_from_template(const std::wstring &tmpl_path, const std::wstring &dst_name,
                                          ProMdl &out_mdl) {
     out_mdl = nullptr;
     if (tmpl_path.empty() || dst_name.empty() || dst_name.size() >= PRO_MDLNAME_SIZE)
         return PRO_TK_BAD_INPUTS;
-    ProMdlName tmpl_mn = L"mmns_part_solid_abs";
+    std::wstring tmpl_stem = std::filesystem::path(tmpl_path).stem().wstring();
+    ProMdlName tmpl_mn = {};
+    wcscpy_s(tmpl_mn, PRO_MDLNAME_SIZE, tmpl_stem.c_str());
     ProMdl tmpl_mdl = nullptr;
     bool tmpl_already =
         (ProMdlnameInit(tmpl_mn, PRO_MDLFILE_PART, &tmpl_mdl) == PRO_TK_NO_ERROR && tmpl_mdl);
@@ -850,10 +846,18 @@ ProError run_offset_mirror_fallback(DaemonSessionState &session, ProMdl src_mdl,
             sopts[0] = PRO_FEAT_CR_NO_OPTS;
             ProFeature sfeat = {};
             ProErrorlist serrs = {};
-            ProFeatureWithoptionsCreate(ms2, sp_root, sopts, PRO_REGEN_NO_FLAGS, &sfeat, &serrs);
+            ProError sperr = ProFeatureWithoptionsCreate(ms2, sp_root, sopts, PRO_REGEN_NO_FLAGS,
+                                                         &sfeat, &serrs);
             ProArrayFree(reinterpret_cast<ProArray *>(&sopts));
             ProSelectionFree(&ms2);
             ProElementFree(&sp_root);
+            if (sperr != PRO_TK_NO_ERROR) {
+                ProMdlErase(out_dst);
+                out_dst = nullptr;
+                out_err = "offset_fallback PRO_FEAT_SPLIT_BODY failed (code=" +
+                          std::to_string(static_cast<int>(sperr)) + ")";
+                return sperr;
+            }
         }
     }
 

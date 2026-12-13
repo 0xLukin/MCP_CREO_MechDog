@@ -2,7 +2,8 @@
 
 ## 项目结构与模块职责
 
-新业务放在 `src/creo_mechdog/`，根级 Python 入口只转发或启动 CLI。服务 stdout 仅承载 MCP 协议。原生执行器采用 C++17；模块分工与进程链见[架构](docs/development/ARCHITECTURE.md)。
+- **主线架构（Creo-MCP v2，推荐默认入口 `python -m creo_v2`）**：全部新业务放在 `src/creo_v2/`，严格遵守单向 5 层 Clean Architecture DIP（`domain ← compiler ← ports ← application ← adapters & mcp`，仅 `mcp/bootstrap.py` 注入 adapters）；暴露 11 个正交生产工具 + 2 个 MCP Resources（常驻 Schema ≤ 12,800 chars，单工具 ≤ 1,800 chars，常规信封 ≤ 1,536 bytes；`CREO_MCP_DEV=1` 按需注册 `creo_toolkit_raw`）。详见 [docs/CREO_V2_QUICKSTART.md](docs/CREO_V2_QUICKSTART.md)。
+- **历史兼容层（v1）**：`src/creo_mechdog/` 仅做历史兼容维护，不新增业务耦合。根级 Python 入口只转发或启动 CLI。服务 stdout 仅承载 MCP 协议。原生执行器采用 C++17 双协议常驻 Daemon（`native/worker_daemon.cpp` + `native/v2_*.cpp`）；模块分工与进程链见[架构](docs/development/ARCHITECTURE.md)。
 
 `.venv/`、`build/`、`jobs/`、`models/`、根 `seed_registry.json`、`toolkit.lock` 及下文列出的本机配置与生成物不得进入源码包或发布附件。
 
@@ -14,7 +15,13 @@
 
 ## 构建、测试与开发命令
 
-按改动类型选择[开发命令与检查](docs/DEVELOPMENT.md#命令与检查)。
+- **Creo-MCP v2 离线门禁（< 5s，零 Creo 依赖）**：
+  - `.\.venv\Scripts\ruff.exe check src\creo_v2 tests\v2`
+  - `.\.venv\Scripts\mypy.exe --strict src\creo_v2`
+  - `.\.venv\Scripts\pytest.exe tests\v2 --cov=creo_v2 --cov-fail-under=90`
+- **原生 C++ Worker 编译**：`powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_worker.ps1`（自动同步 `build/source.sha256` 并链接 `build/creo_worker.exe`）。
+- **Creo 12.4 实机回归**：`.\.venv\Scripts\pytest.exe tests\v2_live -v`。
+- 历史 v1 开发命令按改动类型选择[开发命令与检查](docs/DEVELOPMENT.md#命令与检查)。
 
 服务标识统一为 `MCP_CREO_MechDog`；当前本机 Git 主检出目录为 `D:\my\MCP_CREO_MechDog`（原 `E:\Projects\MCP_CREO_MechDog` 路径已不存在）。本机开发联调若使用独立调试项 `MCP_CREO_MechDog_dev`（或直接配置 `MCP_CREO_MechDog`），应指向 `D:\my\MCP_CREO_MechDog` 并禁用旧 C 盘副本和 test 项；不得擅自改动其他 agent 正在使用的客户端配置或会话。核查当前服务实际加载目录与入口的只读方法：1) 查看客户端 MCP 配置的 `command`/`args`/`cwd`（如 `C:\Users\Administrator\.workbuddy\mcp.json`、`C:\Users\Administrator\.codex\config.toml`）；2) 用 `Get-CimInstance Win32_Process` 查看运行中 Python MCP 进程命令行；3) 调用 MCP 工具 `creo_capabilities(detail="full", section="runtime")` 或 `creo_server_info` 核对 `code_root`、`server_entry`、`python_executable` 与 `source_changed_since_startup`。
 

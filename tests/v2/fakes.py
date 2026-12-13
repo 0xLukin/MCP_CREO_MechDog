@@ -74,6 +74,7 @@ class FakeCreoEngine(CreoEnginePort):
         self.force_roundtrip_fail = False
         self.force_accuracy_issue = False
         self.force_naming_issue = False
+        self.force_dfm_fail = False
         self.bom_items_by_source: dict[str, list[BomPartInfo]] = {}
         self.last_factory_archive_kwargs: dict[str, Any] = {}
 
@@ -366,15 +367,50 @@ class FakeCreoEngine(CreoEnginePort):
             kinematic_sweep=ks_res, snapshots=snaps, saved_reloaded=True, elapsed_ms=410,
         )
 
+    def import_geometry(
+        self, target: ModelRef, *, file_path: str, fmt: str | None = None,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> EngineExecResult:
+        self.exec_calls += 1
+        h = f"h_{target.model_name}_imp_{self.exec_calls}"
+        self.model_hashes[target.normalized_key] = h
+        self.session_models.add(target.model_name.lower())
+        summary = ModelSummary(solid=True, volume_mm3=2400.0, area_mm2=1600.0, bbox_mm=(25.0, 25.0, 12.0), features=1, accuracy_mm=0.001)
+        return EngineExecResult(
+            ok=True, model=ModelIdentity(ref=target.ref, revision=0, state_hash=h),
+            summary=summary, fingerprint=GeometryFingerprint(volume_mm3=2400.0, area_mm2=1600.0, bbox_mm=(25.0, 25.0, 12.0), feature_digest=h),
+            changes=ModelChanges(created=["import_geometry"]), saved_reloaded=True, assertions_passed=True, elapsed_ms=180,
+        )
+
     def dfm_audit(
         self, target: ModelRef, *, main_pull_dir: tuple[float, float, float],
         slider_dirs: list[tuple[float, float, float]] | None = None,
         material: str = "ABS", nominal_wall_mm: float | None = None,
         surface_finish: str = "spark_erode", shutoff_check: bool = True,
         shutoff_selectors: list[dict[str, Any]] | None = None,
+        interference_allowlist: list[dict[str, Any]] | None = None,
         include_mesh_scalars: bool = False, work_dir: str | None = None,
-        timeout_s: float = 20.0,
+        timeout_s: float = 60.0,
     ) -> EngineDfmResult:
+        if not self.force_dfm_fail:
+            mesh = (
+                DfmMeshScalars(
+                    vertices=[[0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 10]],
+                    triangles=[[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]],
+                    tri_draft_deg=[2.0, 2.0, 2.0, 2.0],
+                    tri_thickness_mm=[1.4, 1.4, 1.4, 1.4],
+                    tri_steel_gap_mm=[99.0, 99.0, 99.0, 99.0],
+                    tri_flags=[0, 0, 0, 0],
+                )
+                if include_mesh_scalars
+                else None
+            )
+            return EngineDfmResult(
+                model=ModelIdentity(ref=target.ref, state_hash="dfm_hash_pass"),
+                verdict="PASS", stats={"surfaces_checked": 24, "triangles_checked": 4},
+                complexity=MoldComplexityEstimate(), findings=[], mesh_scalars=mesh,
+                allowed_interference_count=len(interference_allowlist or []), elapsed_ms=35,
+            )
         findings = [
             DfmFinding(category="low_draft", severity=DfmSeverity.FAIL, message="Zero draft side wall", measured_value=0.0, limit_value=1.0, anchor_point=(10.0, 0.0, 5.0), selector_hint={"select": "face", "where": {"normal": [1, 0, 0]}}),
             DfmFinding(category="thin_wall", severity=DfmSeverity.FAIL, message="Wall 0.5mm < 0.8mm", measured_value=0.5, limit_value=0.8, anchor_point=(5.0, 5.0, 2.0)),
@@ -399,7 +435,8 @@ class FakeCreoEngine(CreoEnginePort):
         return EngineDfmResult(
             model=ModelIdentity(ref=target.ref, state_hash="dfm_hash_1"),
             verdict="FAIL", stats={"surfaces_checked": 24, "triangles_checked": 4},
-            complexity=complexity, findings=findings, mesh_scalars=mesh, elapsed_ms=65,
+            complexity=complexity, findings=findings, mesh_scalars=mesh,
+            allowed_interference_count=len(interference_allowlist or []), elapsed_ms=65,
         )
 
     def restore_from_checkpoint(
@@ -600,6 +637,11 @@ class FakeCreoEngine(CreoEnginePort):
     def model_exists_in_session(self, target: ModelRef) -> bool:
         return target.model_name.lower() in self.session_models
 
+    def raw_command(
+        self, cmd: str, params: dict[str, Any] | None = None, *, timeout_s: float = 30.0
+    ) -> dict[str, Any]:
+        return {"ok": True, "cmd": cmd, "params": params or {}, "timeout_s": timeout_s}
+
 
 class FakeReverseEngine(ReverseEnginePort):
     """Lightweight reverse-engine double for service/MCP integration tests."""
@@ -608,7 +650,13 @@ class FakeReverseEngine(ReverseEnginePort):
         self.delay_s = delay_s
         self.fallback = fallback
 
-    def video_ingest(self, inputs: dict[str, Any]) -> ReverseResult:
+    def video_ingest(
+        self, inputs: dict[str, Any], *, progress_cb: Any = None
+    ) -> ReverseResult:
+        if callable(progress_cb):
+            progress_cb("probing", 0.2)
+            progress_cb("analyzing", 0.7)
+            progress_cb("done", 1.0)
         if self.delay_s > 0:
             time.sleep(self.delay_s)
         if self.fallback:

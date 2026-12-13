@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import math
+import threading
 import time
+from collections import defaultdict
 from typing import Any
 
-from creo_v2.application.job_manager import DEFAULT_SYNC_BUDGET_SECONDS, JobManager
+from creo_v2.application.job_manager import (
+    DEFAULT_BACKGROUND_TIMEOUT_SECONDS,
+    DEFAULT_SYNC_BUDGET_SECONDS,
+    JobManager,
+)
 from creo_v2.application.tx_common import (
     acquire_write_lock_and_checkpoint,
     check_create_or_revision,
@@ -29,6 +36,7 @@ from creo_v2.ports.creo_engine import (
     InterferenceItem,
     InterferenceSummary,
 )
+from creo_v2.ports.media import ProgressCallback
 from creo_v2.ports.workspace_store import ModelIndexEntry, WorkspaceStorePort
 
 VALID_ACTIONS = frozenset({"place", "remove", "snapshot"})
@@ -36,6 +44,7 @@ VALID_CONSTRAINT_TYPES = frozenset({"default", "csys", "mate", "align", "pin", "
 VALID_SNAPSHOT_OPS = frozenset({"create", "apply", "update", "delete", "list"})
 COAXIAL_TOL_MM = 0.01
 AXIS_COS_TOL = math.cos(math.radians(0.5))
+MAX_ASM_ENVELOPE_BYTES = 1_536
 
 
 def _norm_part(name: str) -> str:
@@ -49,6 +58,20 @@ def _norm_part(name: str) -> str:
 def _pair_key(a: str, b: str) -> tuple[str, str]:
     na, nb = _norm_part(a), _norm_part(b)
     return (na, nb) if na <= nb else (nb, na)
+
+
+def _inst_key(name: str, path: list[int]) -> str:
+    base = _norm_part(name)
+    return f"{base}@{'/'.join(str(x) for x in path)}" if path else base
+
+
+def _inst_pair_key(a: str, pa: list[int], b: str, pb: list[int]) -> tuple[str, str]:
+    ka, kb = _inst_key(a, pa), _inst_key(b, pb)
+    return (ka, kb) if ka <= kb else (kb, ka)
+
+
+def _json_bytes(obj: dict[str, Any]) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
 def _transform_point(m: list[list[float]], pt: tuple[float, float, float]) -> tuple[float, float, float]:
@@ -117,8 +140,12 @@ def _validate_actions(actions: list[dict[str, Any]], *, has_sweep: bool = False)
 def _validate_kinematic_sweep(sweep: dict[str, Any]) -> None:
     if not isinstance(sweep, dict):
         raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "'kinematic_sweep' must be an object.", stage="offline_compile")
-    if not isinstance(sweep.get("instance_name"), str) or not str(sweep["instance_name"]).strip():
-        raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "kinematic_sweep requires non-empty 'instance_name'.", stage="offline_compile")
+    has_target = (
+        (isinstance(sweep.get("instance_name"), str) and bool(str(sweep["instance_name"]).strip()))
+        or (isinstance(sweep.get("comp_path"), list) and len(sweep["comp_path"]) > 0)
+    )
+    if not has_target:
+        raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "kinematic_sweep requires non-empty 'instance_name' or 'comp_path'.", stage="offline_compile")
     step = sweep.get("step", 15.0)
     if isinstance(step, bool) or not isinstance(step, (int, float)) or float(step) <= 0:
         raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "kinematic_sweep 'step' must be > 0.", stage="offline_compile")
@@ -130,7 +157,7 @@ def _validate_kinematic_sweep(sweep: dict[str, Any]) -> None:
 def _evaluate_interference_matrix(
     raw: InterferenceSummary, allowlist: list[dict[str, Any]] | None
 ) -> tuple[str, int, int, list[dict[str, Any]]]:
-    """Enforce blueprint 5.4 three-tier interference rules (FAIL / PASS_WITH_INTENT / PASS)."""
+    """Enforce blueprint 5.4 three-tier interference rules (FAIL / PASS_WITH_INTENT / PASS) without dropping rows."""
     allow_map: dict[tuple[str, str], tuple[float, str]] = {}
     for entry in allowlist or []:
         pair = entry.get("pair")
@@ -139,7 +166,7 @@ def _evaluate_interference_matrix(
             allow_map[_pair_key(str(pair[0]), str(pair[1]))] = (cap, str(entry.get("reason") or "allowed_intent"))
 
     failed_cnt, intent_cnt = 0, 0
-    compact_items: list[dict[str, Any]] = []
+    all_rows: list[dict[str, Any]] = []
     for item in raw.items:
         pk = _pair_key(item.part_1, item.part_2)
         allowed = allow_map.get(pk)
@@ -152,14 +179,52 @@ def _evaluate_interference_matrix(
         else:
             verdict = "FAIL"
             failed_cnt += 1
-        if len(compact_items) < 6:
-            row: dict[str, Any] = {"pair": [item.part_1, item.part_2], "vol_mm3": round(item.volume_mm3, 4), "status": verdict}
-            if verdict == "PASS_WITH_INTENT" and allowed is not None:
-                row["reason"] = allowed[1][:40]
-            compact_items.append(row)
+        row: dict[str, Any] = {
+            "pair": [item.part_1, item.part_2],
+            "vol_mm3": round(item.volume_mm3, 4),
+            "status": verdict,
+        }
+        if item.comp_path_1 or item.comp_path_2:
+            row["paths"] = [item.comp_path_1, item.comp_path_2]
+        if verdict == "PASS_WITH_INTENT" and allowed is not None:
+            row["reason"] = allowed[1][:40]
+        all_rows.append(row)
 
+    # Sort FAIL items first so compact previews always surface critical collisions first.
+    all_rows.sort(key=lambda r: (0 if r["status"] == "FAIL" else 1, -float(r["vol_mm3"])))
     overall = "FAIL" if failed_cnt > 0 else ("PASS_WITH_INTENT" if intent_cnt > 0 else "PASS")
-    return overall, failed_cnt, intent_cnt, compact_items
+    return overall, failed_cnt, intent_cnt, all_rows
+
+
+def _resolve_candidates(
+    token: str,
+    by_instance: dict[str, list[AssembledComponent]],
+    by_model: dict[str, list[AssembledComponent]],
+) -> list[AssembledComponent]:
+    key = token.strip().lower()
+    if key in by_instance:
+        return by_instance[key]
+    norm = _norm_part(token)
+    if norm in by_instance:
+        return by_instance[norm]
+    return by_model.get(norm, [])
+
+
+def _coax_metrics(
+    male_c: AssembledComponent, fem_c: AssembledComponent, spec: MatingPairSpec
+) -> tuple[bool, float]:
+    if not (
+        male_c.transform_4x4 and fem_c.transform_4x4
+        and len(male_c.transform_4x4) == 4 and len(fem_c.transform_4x4) == 4
+    ):
+        return True, 0.0
+    mp = _transform_point(male_c.transform_4x4, spec.center_xyz_mm)
+    fp = _transform_point(fem_c.transform_4x4, spec.center_xyz_mm)
+    ma = _transform_vec(male_c.transform_4x4, spec.axis)
+    fa = _transform_vec(fem_c.transform_4x4, spec.axis)
+    dot = abs(ma[0] * fa[0] + ma[1] * fa[1] + ma[2] * fa[2])
+    coax_err = _coaxial_distance_mm(mp, ma, fp)
+    return (dot >= AXIS_COS_TOL and coax_err < COAXIAL_TOL_MM), coax_err
 
 
 def _verify_mating_pairs(
@@ -170,12 +235,39 @@ def _verify_mating_pairs(
     clearances: list[ClearanceItem],
     allowlist: list[dict[str, Any]] | None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Verify coaxiality (<0.01mm), male/female presence & orientation, and tolerance compliance."""
+    """Verify coaxiality (<0.01mm), multi-instance resolution, and tolerance compliance without overwriting duplicates."""
     target_ids = sorted(mating_pairs) if requested_ids == ["*"] else requested_ids
-    comp_map: dict[str, AssembledComponent] = {_norm_part(c.model_name): c for c in components}
-    intf_by_pair: dict[tuple[str, str], float] = {_pair_key(i.part_1, i.part_2): i.volume_mm3 for i in intf_items}
-    clr_by_pair: dict[tuple[str, str], float] = {_pair_key(c.part_1, c.part_2): c.clearance_mm for c in clearances}
-    allow_pairs = {_pair_key(str(e["pair"][0]), str(e["pair"][1])) for e in (allowlist or []) if isinstance(e.get("pair"), (list, tuple)) and len(e["pair"]) == 2}
+
+    by_instance: dict[str, list[AssembledComponent]] = defaultdict(list)
+    by_model: dict[str, list[AssembledComponent]] = defaultdict(list)
+    for c in components:
+        if c.instance_name:
+            by_instance[c.instance_name.strip().lower()].append(c)
+        by_model[_norm_part(c.model_name)].append(c)
+
+    intf_by_inst: dict[tuple[str, str], float] = {}
+    intf_by_pair: dict[tuple[str, str], float] = {}
+    for i in intf_items:
+        if i.comp_path_1 or i.comp_path_2:
+            ik = _inst_pair_key(i.part_1, i.comp_path_1, i.part_2, i.comp_path_2)
+            intf_by_inst[ik] = max(intf_by_inst.get(ik, 0.0), i.volume_mm3)
+        pk = _pair_key(i.part_1, i.part_2)
+        intf_by_pair[pk] = max(intf_by_pair.get(pk, 0.0), i.volume_mm3)
+
+    clr_by_inst: dict[tuple[str, str], float] = {}
+    clr_by_pair: dict[tuple[str, str], float] = {}
+    for clr in clearances:
+        if clr.comp_path_1 or clr.comp_path_2:
+            ik = _inst_pair_key(clr.part_1, clr.comp_path_1, clr.part_2, clr.comp_path_2)
+            clr_by_inst[ik] = min(clr_by_inst.get(ik, clr.clearance_mm), clr.clearance_mm)
+        pk = _pair_key(clr.part_1, clr.part_2)
+        clr_by_pair[pk] = min(clr_by_pair.get(pk, clr.clearance_mm), clr.clearance_mm)
+
+    allow_pairs = {
+        _pair_key(str(e["pair"][0]), str(e["pair"][1]))
+        for e in (allowlist or [])
+        if isinstance(e.get("pair"), (list, tuple)) and len(e["pair"]) == 2
+    }
 
     checks: list[dict[str, Any]] = []
     any_fail = False
@@ -185,57 +277,135 @@ def _verify_mating_pairs(
             any_fail = True
             checks.append({"pair_id": pid, "status": "FAIL", "issue": "pair_not_in_skeleton"})
             continue
-        male_c, fem_c = comp_map.get(_norm_part(spec.male_part)), comp_map.get(_norm_part(spec.female_part))
-        if male_c is None or fem_c is None:
+        male_cands = _resolve_candidates(spec.male_part, by_instance, by_model)
+        fem_cands = _resolve_candidates(spec.female_part, by_instance, by_model)
+        if not male_cands or not fem_cands:
             any_fail = True
             checks.append({"pair_id": pid, "status": "FAIL", "issue": "missing_component"})
             continue
 
-        coax_err = 0.0
-        if male_c.transform_4x4 and fem_c.transform_4x4 and len(male_c.transform_4x4) == 4 and len(fem_c.transform_4x4) == 4:
-            mp, fp = _transform_point(male_c.transform_4x4, spec.center_xyz_mm), _transform_point(fem_c.transform_4x4, spec.center_xyz_mm)
-            ma, fa = _transform_vec(male_c.transform_4x4, spec.axis), _transform_vec(fem_c.transform_4x4, spec.axis)
-            dot = abs(ma[0] * fa[0] + ma[1] * fa[1] + ma[2] * fa[2])
-            coax_err = _coaxial_distance_mm(mp, ma, fp)
-            if dot < AXIS_COS_TOL or coax_err >= COAXIAL_TOL_MM:
-                any_fail = True
-                checks.append({"pair_id": pid, "status": "FAIL", "coax_mm": round(coax_err, 4), "issue": "coaxial_drift"})
-                continue
+        # Multi-instance aware pairing: evaluate all (male, female) candidate instances and pick best coaxial match.
+        best_pair: tuple[AssembledComponent, AssembledComponent, bool, float] | None = None
+        for mc in male_cands:
+            for fc in fem_cands:
+                if mc.comp_id_path and fc.comp_id_path and mc.comp_id_path == fc.comp_id_path:
+                    continue
+                ok_coax, err_mm = _coax_metrics(mc, fc, spec)
+                if best_pair is None or (ok_coax and not best_pair[2]) or (ok_coax == best_pair[2] and err_mm < best_pair[3]):
+                    best_pair = (mc, fc, ok_coax, err_mm)
+        if best_pair is None:
+            best_pair = (male_cands[0], fem_cands[0], *_coax_metrics(male_cands[0], fem_cands[0], spec))
 
-        pk = _pair_key(spec.male_part, spec.female_part)
-        vol = intf_by_pair.get(pk, 0.0)
+        male_c, fem_c, ok_coax, coax_err = best_pair
+        if not ok_coax:
+            any_fail = True
+            checks.append({
+                "pair_id": pid, "status": "FAIL", "coax_mm": round(coax_err, 4),
+                "instances": [male_c.instance_name or male_c.model_name, fem_c.instance_name or fem_c.model_name],
+                "issue": "coaxial_drift",
+            })
+            continue
+
+        ik = _inst_pair_key(male_c.model_name, male_c.comp_id_path, fem_c.model_name, fem_c.comp_id_path)
+        pk = _pair_key(male_c.model_name, fem_c.model_name)
+        vol = intf_by_inst[ik] if ik in intf_by_inst else intf_by_pair.get(pk, 0.0)
         if vol > 0.0 and not (pk in allow_pairs and vol <= INTENT_INTERFERENCE_MAX_MM3 + 1e-6):
             any_fail = True
             checks.append({"pair_id": pid, "status": "FAIL", "vol_mm3": round(vol, 4), "issue": "illegal_interference"})
             continue
-        if spec.fit_category == FitCategory.MOVING_JOINT and pk in clr_by_pair and clr_by_pair[pk] < MOVING_JOINT_MIN_CLEARANCE_MM - 1e-6:
+        clr_val = clr_by_inst[ik] if ik in clr_by_inst else clr_by_pair.get(pk)
+        if spec.fit_category == FitCategory.MOVING_JOINT and clr_val is not None and clr_val < MOVING_JOINT_MIN_CLEARANCE_MM - 1e-6:
             any_fail = True
-            checks.append({"pair_id": pid, "status": "FAIL", "clr_mm": round(clr_by_pair[pk], 4), "issue": "tight_moving_joint"})
+            checks.append({"pair_id": pid, "status": "FAIL", "clr_mm": round(clr_val, 4), "issue": "tight_moving_joint"})
             continue
         checks.append({"pair_id": pid, "status": "PASS", "coax_mm": round(coax_err, 4)})
 
-    return ("FAIL" if any_fail else "PASS"), checks[:8]
+    checks.sort(key=lambda c: 0 if c["status"] == "FAIL" else 1)
+    return ("FAIL" if any_fail else "PASS"), checks
+
+
+def _fit_assemble_envelope(
+    compact: dict[str, Any],
+    all_intf: list[dict[str, Any]],
+    all_mp: list[dict[str, Any]] | None,
+    all_placed: list[str],
+    all_removed: list[str],
+    all_snaps: list[str],
+) -> tuple[dict[str, Any], bool]:
+    """Pack as many items (FAIL first) as fit within 1,536 bytes; return (payload, was_truncated)."""
+    truncated = False
+    out = dict(compact)
+    out["changes"] = {"placed": all_placed[:8], "removed": all_removed[:8]}
+    if len(all_placed) > 8 or len(all_removed) > 8:
+        truncated = True
+    if all_snaps:
+        out["snapshots"] = all_snaps[:8]
+        if len(all_snaps) > 8:
+            truncated = True
+
+    # Fit interference items dynamically under budget (FAIL items already sorted first).
+    intf_selected: list[dict[str, Any]] = []
+    for row in all_intf:
+        slim = {k: v for k, v in row.items() if k != "paths"}
+        out["interference"]["items"] = [*intf_selected, slim]
+        if _json_bytes(out) <= MAX_ASM_ENVELOPE_BYTES - 96:
+            intf_selected.append(slim)
+        else:
+            truncated = True
+            break
+    out["interference"]["items"] = intf_selected
+    if len(intf_selected) < len(all_intf):
+        out["interference"]["total_items"] = len(all_intf)
+        truncated = True
+
+    if all_mp is not None and "mating_pairs" in out:
+        mp_selected: list[dict[str, Any]] = []
+        for chk in all_mp:
+            out["mating_pairs"]["checks"] = [*mp_selected, chk]
+            if _json_bytes(out) <= MAX_ASM_ENVELOPE_BYTES - 64:
+                mp_selected.append(chk)
+            else:
+                truncated = True
+                break
+        out["mating_pairs"]["checks"] = mp_selected
+        if len(mp_selected) < len(all_mp):
+            out["mating_pairs"]["total_checks"] = len(all_mp)
+            truncated = True
+
+    return out, truncated
 
 
 class AssembleService:
     """Atomic multi-level assembly orchestrator with three-tier interference and mating_pairs verification."""
 
     def __init__(
-        self, engine: CreoEnginePort, store: WorkspaceStorePort, jobs: JobManager,
-        *, sync_budget_s: float = DEFAULT_SYNC_BUDGET_SECONDS,
+        self,
+        engine: CreoEnginePort,
+        store: WorkspaceStorePort,
+        jobs: JobManager,
+        *,
+        sync_budget_s: float = DEFAULT_SYNC_BUDGET_SECONDS,
+        native_timeout_s: float = DEFAULT_BACKGROUND_TIMEOUT_SECONDS,
     ) -> None:
         self._engine = engine
         self._store = store
         self._jobs = jobs
         self._sync_budget_s = sync_budget_s
+        self._native_timeout_s = max(native_timeout_s, sync_budget_s + 30.0)
 
     def execute_assemble(
         self, *, target: str | dict[str, Any] | ModelRef, actions: list[dict[str, Any]] | None = None,
         create: bool = False, expected_revision: int | None = None, idempotency_key: str | None = None,
         check_interference: bool = True, interference_allowlist: list[dict[str, Any]] | None = None,
         verify_mating_pairs: list[str] | None = None, kinematic_sweep: dict[str, Any] | None = None,
+        progress_cb: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         started = time.monotonic()
+        if progress_cb is not None:
+            try:
+                progress_cb("validating", 0.1)
+            except Exception:
+                pass
         ref = ModelRef.parse(target, default_type="assembly")
         act_list = actions or []
         if kinematic_sweep is not None:
@@ -256,15 +426,16 @@ class AssembleService:
             idempotency_key=idempotency_key, req_sha=req_sha, engine=self._engine,
         )
 
-        return self._jobs.run_sync_or_async(
+        return self._jobs.run_with_progress(
             "creo_assemble",
-            lambda: self._run_locked(
+            lambda report, cancel_ev: self._run_locked(
                 ref=ref, entry=entry, create=create, actions=act_list, check_interference=check_interference,
                 allowlist=interference_allowlist, verify_mating_pairs=verify_mating_pairs,
                 kinematic_sweep=kinematic_sweep, idempotency_key=idempotency_key,
-                request_sha256=req_sha, started=started,
+                request_sha256=req_sha, started=started, report=report, cancel_event=cancel_ev,
             ),
             sync_budget_s=self._sync_budget_s,
+            progress_cb=progress_cb,
         )
 
     def _run_locked(
@@ -272,14 +443,19 @@ class AssembleService:
         check_interference: bool, allowlist: list[dict[str, Any]] | None,
         verify_mating_pairs: list[str] | None, kinematic_sweep: dict[str, Any] | None,
         idempotency_key: str | None, request_sha256: str, started: float,
+        report: ProgressCallback, cancel_event: threading.Event,
     ) -> dict[str, Any]:
+        if cancel_event.is_set():
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Assembly transaction cancelled before start.", stage="cancelled")
+        report("checkpoint", 0.30)
         cp, locked = acquire_write_lock_and_checkpoint(ref=ref, entry=entry, owner="creo_assemble", store=self._store)
         try:
+            report("native_assemble", 0.50)
             res = self._engine.assemble(
                 ref, create=create, actions=actions, check_interference=check_interference,
                 compute_clearance=check_interference or bool(verify_mating_pairs),
                 interference_allowlist=allowlist, kinematic_sweep=kinematic_sweep,
-                work_dir=str(self._store.root_dir()), timeout_s=max(self._sync_budget_s + 5.0, 30.0),
+                work_dir=str(self._store.root_dir()), timeout_s=self._native_timeout_s,
             )
         except CreoV2Error as exc:
             if exc.error.code in (ErrorCode.UNKNOWN_OUTCOME, ErrorCode.DAEMON_UNAVAILABLE):
@@ -292,7 +468,8 @@ class AssembleService:
             rb = rollback_or_escalate(ref=ref, original=entry, locked=locked, cp=cp, create=create, owner="creo_assemble", cause=exc, engine=self._engine, store=self._store)
             raise CreoV2Error(exc.error.code, exc.error.message, stage=exc.error.stage, rollback=rb, fix_hint=exc.error.fix_hint) from exc
 
-        verdict, failed_cnt, intent_cnt, intf_compact = _evaluate_interference_matrix(res.interference, allowlist)
+        report("verifying_interference", 0.82)
+        verdict, failed_cnt, intent_cnt, all_intf_rows = _evaluate_interference_matrix(res.interference, allowlist)
         min_clr = min((c.clearance_mm for c in res.clearances), default=None)
 
         new_rev = entry.revision + 1
@@ -300,21 +477,23 @@ class AssembleService:
             "ok": True,
             "model": {"ref": ref.ref, "revision": new_rev, "state_hash": res.model.state_hash},
             "summary": res.summary.to_compact_dict(),
-            "changes": {"placed": res.placed[:8], "removed": res.removed[:8]},
+            "changes": {"placed": [], "removed": []},
             "components_count": len(res.components),
             "bom_items": len(res.bom_summary),
-            "interference": {"verdict": verdict, "failed": failed_cnt, "intent": intent_cnt, "items": intf_compact},
+            "interference": {"verdict": verdict, "failed": failed_cnt, "intent": intent_cnt, "items": []},
             "verified": {"saved_reloaded": res.saved_reloaded},
             "elapsed_ms": res.elapsed_ms or int((time.monotonic() - started) * 1000),
         }
         if min_clr is not None:
             compact["min_clearance_mm"] = round(min_clr, 4)
+
+        all_mp_checks: list[dict[str, Any]] | None = None
         if verify_mating_pairs:
             skel = self._store.load_skeleton()
-            mp_verdict, mp_checks = _verify_mating_pairs(
+            mp_verdict, all_mp_checks = _verify_mating_pairs(
                 verify_mating_pairs, skel.mating_pairs, res.components, res.interference.items, res.clearances, allowlist
             )
-            compact["mating_pairs"] = {"verdict": mp_verdict, "checks": mp_checks}
+            compact["mating_pairs"] = {"verdict": mp_verdict, "checks": []}
         if res.kinematic_sweep is not None:
             ks = res.kinematic_sweep
             ks_summary: dict[str, Any] = {
@@ -329,8 +508,30 @@ class AssembleService:
             if ks.restored_value is not None:
                 ks_summary["restored_to"] = ks.restored_value
             compact["kinematic_sweep"] = ks_summary
-        if res.snapshots:
-            compact["snapshots"] = res.snapshots[:8]
+
+        compact, was_truncated = _fit_assemble_envelope(
+            compact, all_intf_rows, all_mp_checks, res.placed, res.removed, res.snapshots
+        )
+        if was_truncated or failed_cnt > 0:
+            full_report: dict[str, Any] = {
+                "target": ref.ref,
+                "revision": new_rev,
+                "components_count": len(res.components),
+                "interference": {"verdict": verdict, "failed": failed_cnt, "intent": intent_cnt, "items": all_intf_rows},
+                "clearances": [c.model_dump() for c in res.clearances],
+                "mating_pairs": all_mp_checks or [],
+                "placed": res.placed,
+                "removed": res.removed,
+                "snapshots": res.snapshots,
+            }
+            rpath = self._store.save_report(f"asm_{ref.model_name}_r{new_rev}", full_report)
+            try:
+                rel_rp = rpath.resolve().relative_to(self._store.root_dir().resolve()).as_posix()
+            except ValueError:
+                rel_rp = str(rpath)
+            compact["report_path"] = rel_rp
+            if was_truncated:
+                compact["truncated"] = True
 
         commit_entry(ref=ref, prev=entry, new_rev=new_rev, state_hash=res.model.state_hash, cp=cp, idempotency_key=idempotency_key, req_sha=request_sha256, receipt=compact, store=self._store)
         return compact

@@ -1,4 +1,4 @@
-"""ExportService: single format export & complete 5-in-1 factory_package delivery pipeline."""
+"""ExportService: single format export & strict 5-in-1 factory_package delivery pipeline with hard quality gates."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from creo_v2.application.dfm_service import DfmService
 from creo_v2.application.render_service import RenderService
 from creo_v2.domain.dfm_rules import (
     ABSOLUTE_ACCURACY_MM,
+    INTENT_INTERFERENCE_MAX_MM3,
     ROUNDTRIP_MAX_VOLUME_ERROR_PCT,
     SLA_MAX_ANGLE_CONTROL_DEG,
     SLA_MAX_CHORD_HEIGHT_MM,
@@ -21,6 +22,7 @@ from creo_v2.domain.errors import CreoV2Error, ErrorCode
 from creo_v2.domain.models import MaterialProfile, ModelRef, SurfaceFinish
 from creo_v2.domain.tolerances import MATERIAL_DENSITY_G_CM3, MATERIAL_SHRINKAGE_PCT
 from creo_v2.ports.creo_engine import BomPartInfo, CreoEnginePort, FactoryArchiveResult
+from creo_v2.ports.media import ProgressCallback
 from creo_v2.ports.workspace_store import WorkspaceStorePort
 
 VALID_EXPORT_MODES = frozenset({"single", "factory_package"})
@@ -37,6 +39,84 @@ def _lookup_material(raw: str) -> MaterialProfile:
 def _lookup_finish(raw: str) -> SurfaceFinish:
     low = raw.strip().lower()
     return low if low in ("polish", "spark_erode", "texture_fine", "texture_heavy") else "spark_erode"  # type: ignore[return-value]
+
+
+def _norm_part_token(name: str) -> str:
+    base = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for ext in (".prt", ".asm"):
+        if ext in base:
+            base = base.split(ext, 1)[0]
+    return base
+
+
+def _resolve_part_pull_dir(
+    part_id: str, skeleton_entry: Any, bom_metadata: dict[str, Any], default_pull: list[float]
+) -> list[float]:
+    """Resolve per-part pull direction: bom_metadata.part_pull_dirs -> parts[id] -> skeleton.main_pull_dir -> default."""
+    part_pull_dirs = bom_metadata.get("part_pull_dirs")
+    if isinstance(part_pull_dirs, dict):
+        cand = part_pull_dirs.get(part_id) or part_pull_dirs.get(part_id.lower())
+        if isinstance(cand, (list, tuple)) and len(cand) == 3:
+            return [float(cand[0]), float(cand[1]), float(cand[2])]
+    parts_meta = bom_metadata.get("parts")
+    if isinstance(parts_meta, dict):
+        pm = parts_meta.get(part_id) or parts_meta.get(part_id.lower())
+        if isinstance(pm, dict):
+            cand = pm.get("main_pull_dir") or pm.get("pull_dir")
+            if isinstance(cand, (list, tuple)) and len(cand) == 3:
+                return [float(cand[0]), float(cand[1]), float(cand[2])]
+    if skeleton_entry is not None:
+        sk_pull = getattr(skeleton_entry, "main_pull_dir", None) or getattr(skeleton_entry, "pull_dir", None)
+        if isinstance(sk_pull, (list, tuple)) and len(sk_pull) == 3:
+            return [float(sk_pull[0]), float(sk_pull[1]), float(sk_pull[2])]
+    return list(default_pull)
+
+
+def _resolve_part_slider_dirs(part_id: str, bom_metadata: dict[str, Any]) -> list[list[float]] | None:
+    parts_meta = bom_metadata.get("parts")
+    if isinstance(parts_meta, dict):
+        pm = parts_meta.get(part_id) or parts_meta.get(part_id.lower())
+        if isinstance(pm, dict) and isinstance(pm.get("slider_dirs"), list):
+            return [[float(v[0]), float(v[1]), float(v[2])] for v in pm["slider_dirs"] if isinstance(v, (list, tuple)) and len(v) == 3]
+    global_sliders = bom_metadata.get("slider_dirs")
+    if isinstance(global_sliders, list):
+        return [[float(v[0]), float(v[1]), float(v[2])] for v in global_sliders if isinstance(v, (list, tuple)) and len(v) == 3]
+    return None
+
+
+def _evaluate_fatal_interferences(
+    items: list[dict[str, Any]], allowlist: list[dict[str, Any]] | None
+) -> list[dict[str, Any]]:
+    """Return any interference items that are ERROR or exceed/miss interference_allowlist."""
+    allow_map: dict[tuple[str, str], float] = {}
+    for entry in allowlist or []:
+        pair = entry.get("pair")
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            a, b = _norm_part_token(str(pair[0])), _norm_part_token(str(pair[1]))
+            key = (a, b) if a <= b else (b, a)
+            allow_map[key] = min(float(entry.get("max_volume_mm3", INTENT_INTERFERENCE_MAX_MM3)), INTENT_INTERFERENCE_MAX_MM3)
+
+    fatal: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status", "")).upper()
+        if status == "PASS":
+            continue
+        p1 = str(item.get("part_1") or (item.get("pair", ["", ""])[0] if isinstance(item.get("pair"), list) else ""))
+        p2 = str(item.get("part_2") or (item.get("pair", ["", ""])[1] if isinstance(item.get("pair"), list) else ""))
+        vol = float(item.get("volume_mm3", item.get("vol_mm3", 0.0)) or 0.0)
+        if status == "ERROR":
+            fatal.append({"pair": [p1, p2], "vol_mm3": round(vol, 4), "status": "ERROR"})
+            continue
+        a, b = _norm_part_token(p1), _norm_part_token(p2)
+        pk = (a, b) if a <= b else (b, a)
+        cap = allow_map.get(pk)
+        if cap is not None and vol <= cap + 1e-6:
+            continue
+        if vol > 0.0 or status == "FAIL":
+            fatal.append({"pair": [p1, p2], "vol_mm3": round(vol, 4), "status": "FAIL"})
+    return fatal
 
 
 def _fit_envelope_budget(payload: dict[str, Any]) -> dict[str, Any]:
@@ -66,7 +146,16 @@ class ExportService:
         formats: list[str] | None = None, roundtrip_verify: bool = True,
         sla_preset: dict[str, Any] | None = None, bom_metadata: dict[str, Any] | None = None,
         bom_source_assembly: str | dict[str, Any] | ModelRef | None = None,
+        progress_cb: ProgressCallback | None = None,
     ) -> dict[str, Any]:
+        def _report(stage: str, prog: float) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(stage, prog)
+                except Exception:
+                    pass
+
+        _report("export_validate", 0.05)
         if mode not in VALID_EXPORT_MODES:
             raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Invalid export mode '{mode}'. Allowed: single, factory_package.", stage="export")
         ref = ModelRef.parse(target)
@@ -75,6 +164,7 @@ class ExportService:
         skeleton = self._store.load_skeleton()
 
         if mode == "factory_package":
+            _report("checking_skeleton_gate", 0.10)
             ready, blockers = skeleton.can_export_factory_package()
             if not ready:
                 raise CreoV2Error(
@@ -86,7 +176,8 @@ class ExportService:
                 )
             return self._export_factory_package(
                 ref=ref, out_root=out_root, roundtrip_verify=roundtrip_verify,
-                sla_preset=sla_preset, bom_metadata=bom_metadata or {}, bom_source_assembly=bom_source_assembly,
+                sla_preset=sla_preset, bom_metadata=bom_metadata or {},
+                bom_source_assembly=bom_source_assembly, report=_report,
             )
 
         fmt_list = [f.lower() for f in (formats or ["step"])]
@@ -111,7 +202,8 @@ class ExportService:
             }
 
         exported, warnings, roundtrip_ok, wdir = [], [], None, str(self._store.root_dir())
-        for fmt in fmt_list:
+        for idx, fmt in enumerate(fmt_list):
+            _report(f"export_{fmt}", 0.2 + 0.7 * (idx / max(1, len(fmt_list))))
             ext = "x_t" if fmt in ("parasolid", "x_t") else ("stp" if fmt == "step" else fmt)
             norm_fmt = "parasolid" if fmt == "x_t" else fmt
             res = self._engine.export_model(
@@ -124,6 +216,7 @@ class ExportService:
             if res.roundtrip_verified is not None:
                 roundtrip_ok = res.roundtrip_verified if roundtrip_ok is None else (roundtrip_ok and res.roundtrip_verified)
 
+        _report("done", 1.0)
         return _fit_envelope_budget({
             "ok": True, "mode": "single", "model": {"ref": ref.ref},
             "exported_files": exported, "roundtrip_verified": roundtrip_ok, "warnings": warnings[:5],
@@ -133,6 +226,7 @@ class ExportService:
         self, *, ref: ModelRef, out_root: Path, roundtrip_verify: bool,
         sla_preset: dict[str, Any] | None, bom_metadata: dict[str, Any],
         bom_source_assembly: str | dict[str, Any] | ModelRef | None,
+        report: ProgressCallback,
     ) -> dict[str, Any]:
         d_native, d_univ, d_sla, d_dfm = (
             out_root / "01_Creo_Native", out_root / "02_Mold_CAD_Universal",
@@ -145,6 +239,7 @@ class ExportService:
         chord_mm = min(float((sla_preset or {}).get("chord_height", SLA_MAX_CHORD_HEIGHT_MM)), SLA_MAX_CHORD_HEIGHT_MM)
         angle_deg = min(float((sla_preset or {}).get("angle_control", SLA_MAX_ANGLE_CONTROL_DEG)), SLA_MAX_ANGLE_CONTROL_DEG)
 
+        report("native_archive", 0.25)
         archive = self._engine.factory_archive(
             ref, output_dir=str(out_root),
             bom_source_assembly=bom_src_ref if bom_source_assembly is not None else None,
@@ -169,6 +264,7 @@ class ExportService:
             warnings.append(f"Missing components ({len(archive.missing_components)})")
 
         # 02_Mold_CAD_Universal roundtrip verification + hard block on broken solids
+        report("verifying_roundtrip", 0.45)
         failed_rt = self._verify_and_write_roundtrip(d_univ, archive, roundtrip_verify=roundtrip_verify)
         if not archive.parasolid_available and not any("parasolid" in w.lower() or "x_t" in w.lower() for w in warnings):
             warnings.append("Parasolid (.x_t) unavailable (-40); delivered verified STEP AP214.")
@@ -196,20 +292,59 @@ class ExportService:
         if not unique_parts and ref.model_type == "part":
             unique_parts = [BomPartInfo(part_id=ref.model_name, model_name=ref.model_name.upper(), ref=ref.ref, model_type="part", qty_per_set=1)]
 
-        # 04_DFM_And_Interference
+        # 04_DFM_And_Interference (ALL unique parts — zero [:16] truncation — with per-part pull_dir)
+        report("auditing_dfm", 0.65)
         skeleton = self._store.load_skeleton()
-        dfm_by_part, section_img, extra_files = self._run_dfm_and_section(
+        dfm_by_part, fatal_interferences, section_img, extra_files = self._run_dfm_and_section(
             ref=ref, out_root=out_root, d_dfm=d_dfm, unique_parts=unique_parts,
             skeleton=skeleton, bom_metadata=bom_metadata, warnings=warnings,
         )
         exported_count += extra_files
 
         # 05_Mold_BOM.csv & .md (strictly from bom_source_assembly)
+        report("writing_bom", 0.85)
         eff_bom_src = archive.bom_source_ref or bom_src_ref.ref
         bom_rows = self._build_bom_rows(unique_parts, skeleton, bom_metadata, dfm_by_part, eff_bom_src)
         total_qty, total_mass = self._write_bom_files(out_root, skeleton.product_name, eff_bom_src, bom_rows)
         exported_count += 2
 
+        # Hard Quality Release Gate: NEVER issue green factory_package if native_audit, interference, or DFM FAILED!
+        quality_blockers: list[str] = []
+        if not native_passed:
+            parts_bad: list[str] = []
+            if acc_issues:
+                parts_bad.append(f"accuracy!=0.001mm({len(acc_issues)})")
+            if naming_issues:
+                parts_bad.append(f"non_ascii_name({len(naming_issues)})")
+            if archive.missing_components:
+                parts_bad.append(f"missing_comps({len(archive.missing_components)})")
+            quality_blockers.append(f"native_audit_failed[{','.join(parts_bad) or 'failed'}]")
+
+        if fatal_interferences:
+            pairs_preview = ",".join(f"{x['pair'][0]}x{x['pair'][1]}({x['vol_mm3']}mm3)" for x in fatal_interferences[:3])
+            quality_blockers.append(f"fatal_interference({len(fatal_interferences)}:{pairs_preview})")
+
+        dfm_failed = [
+            f"{pid}({info.get('defects_total', 0)})"
+            for pid, info in dfm_by_part.items()
+            if str(info.get("verdict", "")).upper() == "FAIL"
+        ]
+        if dfm_failed:
+            quality_blockers.append(f"dfm_fail({len(dfm_failed)}:{','.join(dfm_failed[:4])})")
+
+        if quality_blockers:
+            raise CreoV2Error(
+                ErrorCode.VALIDATION_ERROR,
+                f"factory_package HARD BLOCKED by quality gate: {'; '.join(quality_blockers)}.",
+                stage="export_quality_gate",
+                fix_hint=(
+                    f"Fix reported defects in {d_native.name}/native_audit.json and "
+                    f"{d_dfm.name}/dfm_and_interference_report.md before releasing mold package."
+                ),
+                guide_topic="error_recovery",
+            )
+
+        report("done", 1.0)
         return _fit_envelope_budget({
             "ok": True, "mode": "factory_package", "model": {"ref": ref.ref},
             "output_dir": str(out_root), "bom_source_assembly": eff_bom_src,
@@ -265,22 +400,40 @@ class ExportService:
     def _run_dfm_and_section(
         self, *, ref: ModelRef, out_root: Path, d_dfm: Path, unique_parts: list[BomPartInfo],
         skeleton: Any, bom_metadata: dict[str, Any], warnings: list[str],
-    ) -> tuple[dict[str, dict[str, Any]], str | None, int]:
+    ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], str | None, int]:
         dfm_by_part: dict[str, dict[str, Any]] = {}
-        extra_files, default_pull = 0, bom_metadata.get("main_pull_dir", [0.0, 0.0, 1.0])
+        extra_files = 0
+        raw_default_pull = bom_metadata.get("main_pull_dir", [0.0, 0.0, 1.0])
+        default_pull = (
+            [float(raw_default_pull[0]), float(raw_default_pull[1]), float(raw_default_pull[2])]
+            if isinstance(raw_default_pull, (list, tuple)) and len(raw_default_pull) == 3
+            else [0.0, 0.0, 1.0]
+        )
+        allowlist_raw = bom_metadata.get("interference_allowlist")
+        allowlist = allowlist_raw if isinstance(allowlist_raw, list) else None
+
         if self._dfm is not None:
-            for p in unique_parts[:16]:
+            for p in unique_parts:
                 sk = skeleton.parts.get(p.part_id) or skeleton.parts.get(p.part_id.lower())
                 mat = sk.material if sk else _lookup_material(str(bom_metadata.get("material", "ABS")))
                 fin = sk.surface_finish if sk else _lookup_finish(str(bom_metadata.get("surface_finish", "spark_erode")))
                 wall = sk.nominal_wall_mm if (sk and sk.nominal_wall_mm) else 1.4
+                part_pull = _resolve_part_pull_dir(p.part_id, sk, bom_metadata, default_pull)
+                part_sliders = _resolve_part_slider_dirs(p.part_id, bom_metadata)
                 try:
-                    dout = self._dfm.audit(target=p.ref, main_pull_dir=default_pull, material=mat, nominal_wall_mm=wall, surface_finish=fin, render_heatmap=True)
+                    dout = self._dfm.audit(
+                        target=p.ref, main_pull_dir=part_pull, slider_dirs=part_sliders,
+                        material=mat, nominal_wall_mm=wall, surface_finish=fin,
+                        interference_allowlist=allowlist, render_heatmap=True,
+                    )
                     if dout.image_bytes:
                         (d_dfm / f"dfm_{p.part_id}_heatmap.jpg").write_bytes(dout.image_bytes)
                         extra_files += 1
                     dfm_by_part[p.part_id] = {
-                        "verdict": dout.payload.get("verdict"), "defects_total": dout.payload.get("defects_total", 0),
+                        "verdict": dout.payload.get("verdict"),
+                        "pull_dir": part_pull,
+                        "defects_total": dout.payload.get("defects_total", 0),
+                        "defects": dout.payload.get("defects", []),
                         "complexity": dout.payload.get("mold_complexity_estimate", {}),
                     }
                 except CreoV2Error as exc:
@@ -306,9 +459,17 @@ class ExportService:
                 shutil.rmtree(sec_tmp, ignore_errors=True)
 
         intf_summary: dict[str, Any] = {}
+        fatal_interferences: list[dict[str, Any]] = []
         try:
-            insp = self._engine.inspect(ref, level="interference")
-            intf_summary = {"total_items": insp.total_items, "items": insp.items[:16]}
+            insp = self._engine.inspect(ref, level="interference", page=1, limit=200)
+            intf_items = list(insp.items)
+            fatal_interferences = _evaluate_fatal_interferences(intf_items, allowlist)
+            intf_summary = {
+                "total_items": insp.total_items,
+                "fatal_count": len(fatal_interferences),
+                "fatal_items": fatal_interferences,
+                "items": intf_items,
+            }
         except CreoV2Error:
             pass
 
@@ -318,16 +479,16 @@ class ExportService:
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         md_lines = [
             f"# DFM 与装配干涉终检报告 — {ref.model_name}", "",
-            f"- 装配三轴剖面图：`{Path(section_img).name if section_img else 'N/A'}` | 干涉记录数：`{intf_summary.get('total_items', 0)}`", "",
-            "| 零件号 | DFM 结论 | 缺陷数 | 滑块 | 斜顶 |", "| :--- | :---: | :---: | :---: | :---: |",
+            f"- 装配三轴剖面图：`{Path(section_img).name if section_img else 'N/A'}` | 干涉记录数：`{intf_summary.get('total_items', 0)}` | 致命干涉：`{len(fatal_interferences)}`", "",
+            "| 零件号 | 拔模方向 | DFM 结论 | 缺陷数 | 滑块 | 斜顶 |", "| :--- | :---: | :---: | :---: | :---: | :---: |",
             *[
-                f"| `{pid}` | {info.get('verdict')} | {info.get('defects_total')} | "
+                f"| `{pid}` | `{info.get('pull_dir')}` | {info.get('verdict')} | {info.get('defects_total')} | "
                 f"{info.get('complexity', {}).get('sliders', 0)} | {info.get('complexity', {}).get('lifters', 0)} |"
                 for pid, info in dfm_by_part.items()
             ],
         ]
         (d_dfm / "dfm_and_interference_report.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
-        return dfm_by_part, section_img, extra_files
+        return dfm_by_part, fatal_interferences, section_img, extra_files
 
     @staticmethod
     def _build_bom_rows(

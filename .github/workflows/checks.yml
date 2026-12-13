@@ -2,7 +2,7 @@ name: Development checks
 
 on:
   push:
-    branches: [main, "codex/**"]
+    branches: [main, "feat/toy-reverse-engineering", "codex/**"]
   pull_request:
   workflow_dispatch:
 
@@ -10,6 +10,28 @@ permissions:
   contents: read
 
 jobs:
+  creo-v2-ci:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+      - name: Install Creo-MCP v2 with reverse-engineering & dev extras
+        run: python -m pip install -e ".[re,dev]"
+      - name: Lint src/creo_v2 and tests/v2 with ruff
+        run: ruff check src/creo_v2 tests/v2
+      - name: Strict static type check src/creo_v2 with mypy
+        run: mypy --strict src/creo_v2
+      - name: Run Creo-MCP v2 offline test suite (>=90% coverage gate)
+        run: pytest tests/v2 --cov=creo_v2 --cov-fail-under=90
+
   windows-unit-and-style:
     runs-on: windows-latest
     env:

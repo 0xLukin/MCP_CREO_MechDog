@@ -326,10 +326,8 @@ inline nlohmann::json v2_run_license_probe(
     }
     std::wstring tmpl_path = template_part_path;
     if (tmpl_path.empty()) {
-        const wchar_t *t_cand =
-            L"F:\\creo12\\Creo 12.4.0.0\\Common Files\\templates\\mmns_part_solid_abs.prt";
-        if (fs::is_regular_file(t_cand))
-            tmpl_path = t_cand;
+        tmpl_path = resolve_creo_template_path(
+            {L"mmns_part_solid_abs.prt", L"mmns_part_solid.prt"});
     }
 
     // Prepare temporary directory under %TEMP%

@@ -61,6 +61,8 @@ class TraceResult:
     rectified: bool
     scale_source: str
     entity_counts: dict[str, int] = field(default_factory=dict)
+    holes: list[dict[str, Any]] = field(default_factory=list)
+    creo_ops: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
 
@@ -231,7 +233,8 @@ def _rectify_with_corners(
     return warped, px_per_mm
 
 
-def _extract_primary_contour_px(deps: VisionDeps, img_bgr: Any) -> Any:
+def _extract_contours_with_holes_px(deps: VisionDeps, img_bgr: Any) -> tuple[Any, list[Any]]:
+    """Extract primary outer part contour and direct inner hole contours via RETR_CCOMP."""
     cv2, np = deps.cv2, deps.np
     h, w = int(img_bgr.shape[0]), int(img_bgr.shape[1])
     lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
@@ -248,18 +251,37 @@ def _extract_primary_contour_px(deps: VisionDeps, img_bgr: Any) -> Any:
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
 
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
     img_area = float(h * w)
-    candidates: list[tuple[float, Any]] = []
-    for cnt in contours:
+    hier = hierarchy[0] if (hierarchy is not None and len(hierarchy) > 0) else None
+    candidates: list[tuple[float, int, Any]] = []
+    for idx, cnt in enumerate(contours):
+        if hier is not None and int(hier[idx][3]) != -1:
+            continue  # Skip inner holes when choosing primary outer silhouette
         area = float(cv2.contourArea(cnt))
         _, _, bw, bh = cv2.boundingRect(cnt)
         if area >= max(50.0, img_area * 0.002) and not (bw >= w * 0.96 and bh >= h * 0.96):
-            candidates.append((area, cnt))
+            candidates.append((area, idx, cnt))
     if not candidates:
         raise _err("未检测到有效零件前景轮廓。", "确保零件与垫板存在明显色差且居中放置。")
-    candidates.sort(key=lambda pair: pair[0], reverse=True)
-    return candidates[0][1]
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    outer_area, outer_idx, outer_cnt = candidates[0]
+
+    holes: list[Any] = []
+    if hier is not None:
+        min_hole_area = max(18.0, outer_area * 0.0015)
+        for idx, cnt in enumerate(contours):
+            if int(hier[idx][3]) == outer_idx:
+                h_area = float(cv2.contourArea(cnt))
+                if min_hole_area <= h_area < outer_area * 0.85:
+                    holes.append(cnt)
+        holes.sort(key=lambda c: float(cv2.contourArea(c)), reverse=True)
+    return outer_cnt, holes
+
+
+def _extract_primary_contour_px(deps: VisionDeps, img_bgr: Any) -> Any:
+    outer_cnt, _ = _extract_contours_with_holes_px(deps, img_bgr)
+    return outer_cnt
 
 
 def _fit_circle_kasa(deps: VisionDeps, pts: list[tuple[float, float]]) -> tuple[float, float, float, float] | None:
@@ -398,12 +420,18 @@ def _fit_contour_entities(
             end_err = max(abs(math.hypot(p_s[0] - cx, p_s[1] - cy) - r), abs(math.hypot(p_e[0] - cx, p_e[1] - cy) - r))
             sweep = _check_arc_sweep(sub_pts, cx, cy)
             if max_err <= arc_tol and end_err <= arc_tol and sweep is not None:
+                a_s_deg = round(math.degrees(math.atan2(p_s[1] - cy, p_s[0] - cx)), 4)
+                a_e_deg = round(math.degrees(math.atan2(p_e[1] - cy, p_e[0] - cx)), 4)
                 cand: dict[str, Any] = {
                     "type": "arc",
                     "start": [round(p_s[0], 3), round(p_s[1], 3)],
                     "end": [round(p_e[0], 3), round(p_e[1], 3)],
                     "center": [round(cx, 3), round(cy, 3)],
+                    "radius": round(r, 3),
                     "radius_mm": round(r, 3),
+                    "start_angle": a_s_deg,
+                    "end_angle": a_e_deg,
+                    "dir": 1 if sweep[1] else -1,
                     "ccw": sweep[1],
                 }
                 aw, ah = _compute_entities_bbox([cand])
@@ -443,7 +471,31 @@ def _fit_contour_entities(
             nxt["points"][0] = list(end_pt)
         else:
             nxt["start"] = list(end_pt)
+            if nxt["type"] == "arc":
+                cx_n, cy_n = float(nxt["center"][0]), float(nxt["center"][1])
+                nxt["start_angle"] = round(math.degrees(math.atan2(float(end_pt[1]) - cy_n, float(end_pt[0]) - cx_n)), 4)
+        cur["name"] = f"e_{cur['type']}_{i + 1}"
     return merged
+
+
+def _fit_hole_entities(
+    deps: VisionDeps, pts_mm: list[tuple[float, float]], *, hole_idx: int, fit_tol_mm: float
+) -> list[dict[str, Any]]:
+    circle = _fit_circle_kasa(deps, pts_mm)
+    if circle is not None:
+        cx, cy, r, max_err = circle
+        if max_err <= max(fit_tol_mm * 1.6, r * 0.05):
+            return [{
+                "type": "circle",
+                "name": f"hole{hole_idx}_circle",
+                "center": [round(cx, 3), round(cy, 3)],
+                "radius": round(r, 3),
+                "radius_mm": round(r, 3),
+            }]
+    ents = _fit_contour_entities(deps, pts_mm, fit_tol_mm=fit_tol_mm)
+    for j, ent in enumerate(ents):
+        ent["name"] = f"hole{hole_idx}_{ent['type']}_{j + 1}"
+    return ents
 
 
 def trace_orthographic_image(
@@ -470,7 +522,8 @@ def trace_orthographic_image(
         rectified = True
         grid = estimate_mat_grid_and_tilt(deps, work_bgr)
 
-    pts_px = _extract_primary_contour_px(deps, work_bgr).reshape(-1, 2).astype(deps.np.float64)
+    outer_cnt, hole_cnts = _extract_contours_with_holes_px(deps, work_bgr)
+    pts_px = outer_cnt.reshape(-1, 2).astype(deps.np.float64)
     x_min, x_max = float(deps.np.min(pts_px[:, 0])), float(deps.np.max(pts_px[:, 0]))
     y_min, y_max = float(deps.np.min(pts_px[:, 1])), float(deps.np.max(pts_px[:, 1]))
     w_px, h_px = x_max - x_min, y_max - y_min
@@ -496,21 +549,48 @@ def trace_orthographic_image(
         raise _err("无法确定毫米比例尺：请传入 caliper_bbox_mm 或提供清晰方格垫板照片。")
 
     cx_px, cy_px = 0.5 * (x_min + x_max), 0.5 * (y_min + y_max)
-    pts_mm = (
-        [((float(px) - cx_px) * sx, (cy_px - float(py)) * sy) for px, py in pts_px]
-        if origin == "center"
-        else [((float(px) - x_min) * sx, (y_max - float(py)) * sy) for px, py in pts_px]
-    )
 
+    def _to_mm(arr_px: Any) -> list[tuple[float, float]]:
+        return (
+            [((float(px) - cx_px) * sx, (cy_px - float(py)) * sy) for px, py in arr_px]
+            if origin == "center"
+            else [((float(px) - x_min) * sx, (y_max - float(py)) * sy) for px, py in arr_px]
+        )
+
+    pts_mm = _to_mm(pts_px)
     entities = _fit_contour_entities(deps, pts_mm, fit_tol_mm=fit_tol_mm)
     fw, fh = _compute_entities_bbox(entities)
     bbox_err = (round(abs(fw - caliper_bbox_mm[0]), 4), round(abs(fh - caliper_bbox_mm[1]), 4)) if caliper_bbox_mm else None
 
+    holes_out: list[dict[str, Any]] = []
+    all_sketch_entities: list[dict[str, Any]] = list(entities)
+    for h_idx, h_cnt in enumerate(hole_cnts, start=1):
+        h_mm = _to_mm(h_cnt.reshape(-1, 2).astype(deps.np.float64))
+        h_ents = _fit_hole_entities(deps, h_mm, hole_idx=h_idx, fit_tol_mm=fit_tol_mm)
+        holes_out.append({"role": "inner_hole", "closed": True, "entities": h_ents})
+        all_sketch_entities.extend(h_ents)
+
     counts: dict[str, int] = {"line": 0, "arc": 0, "spline": 0}
-    for ent in entities:
+    for ent in all_sketch_entities:
         counts[str(ent["type"])] = counts.get(str(ent["type"]), 0) + 1
 
-    profile: dict[str, Any] = {"units": "mm", "origin": origin, "closed": True, "bbox_mm": [round(fw, 3), round(fh, 3)], "entities": entities}
+    sk_label = f"{part_id or 'traced'}_profile"
+    creo_ops: list[dict[str, Any]] = [
+        {
+            "op": "sketch",
+            "label": sk_label,
+            "plane": "XY",
+            "offset": 0.0,
+            "dimensioning": "coordinates",
+            "entities": all_sketch_entities,
+        }
+    ]
+    profile: dict[str, Any] = {
+        "units": "mm", "origin": origin, "closed": True,
+        "bbox_mm": [round(fw, 3), round(fh, 3)], "entities": entities, "creo_ops": creo_ops,
+    }
+    if holes_out:
+        profile["holes"] = holes_out
     if part_id:
         profile["part_id"] = part_id
     sketch_yaml = yaml.safe_dump({"sketch_profile": profile}, sort_keys=False, allow_unicode=True)
@@ -519,7 +599,7 @@ def trace_orthographic_image(
         sketch_yaml=sketch_yaml, entities=entities, fitted_bbox_mm=(round(fw, 3), round(fh, 3)),
         bbox_error_mm=bbox_err, uncalibrated_bbox_mm=uncal_bbox, parallax_correction_pct=parallax_pct,
         perspective_tilt_deg=grid.tilt_deg, rectified=rectified, scale_source=scale_src,
-        entity_counts=counts, warnings=warnings,
+        entity_counts=counts, holes=holes_out, creo_ops=creo_ops, warnings=warnings,
     )
 
 

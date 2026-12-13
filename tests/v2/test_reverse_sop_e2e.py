@@ -264,4 +264,5 @@ def test_five_step_zero_cad_sop_end_to_end_offline(
     assert len(batch_calls) == 2
     for call in batch_calls:
         recompiled = compile_model_plan(call["ops"], part_profile="raw", create=False, skeleton=skel_final)
-        assert recompiled.macros_lowered == len(call["ops"])
+        assert recompiled.macros_lowered == 0
+        assert all(op.op == "modify_dim" for op in recompiled.ops)

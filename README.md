@@ -1,8 +1,14 @@
-# MCP_CREO_MechDog 0.68.0
+# MCP_CREO_MechDog · Creo-MCP v2 (工业版 v2.2)
 
-![version](https://img.shields.io/badge/version-0.68.0-blue) ![license](https://img.shields.io/badge/license-MIT-green) ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey) ![python](https://img.shields.io/badge/python-3.12%2B-blue) ![Creo](https://img.shields.io/badge/Creo-9%20%2F%2010%20%2F%2012-orange) ![MCP](https://img.shields.io/badge/MCP-stdio-purple)
+![version](https://img.shields.io/badge/Creo--MCP-v2.2-brightgreen) ![legacy](https://img.shields.io/badge/legacy--v1-0.68.0-blue) ![license](https://img.shields.io/badge/license-MIT-green) ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey) ![python](https://img.shields.io/badge/python-3.12%2B-blue) ![Creo](https://img.shields.io/badge/Creo-9%20%2F%2010%20%2F%2012.4-orange) ![MCP](https://img.shields.io/badge/MCP-stdio-purple)
 
-当前正式版 **0.68.0**（2026-12-12 MINOR，公开工具 126，内置种子 12 枚）。本版交付越野车车轮总成跨软件 TXT-only 实建反馈修复与性能优化：修复装配体干涉检查（`check_interference`）零干涉误回退 AABB 误报与 Creo 10 跨装配缓存串读、`creo_get_job(detail="poll"/"compact")` 完整透出干涉裁决字段、新增独立只读工具 `creo_check_interference`，以及 `creo_set_material` 纯材料变更轻量化免重复全量巡检（183 特征零件 56.2 s → 1.47 s，提速 38.3×）并改用非弃用 `ProMaterialPropertySet` 修复更新已有材料报 `-2`。[BUG-276](docs/work-items/BUG-276.md)、[FEAT-154](docs/work-items/FEAT-154.md) · [版本说明](docs/release-notes/RELEASE_NOTES_0.68.0.md) · [GitHub Release](https://github.com/wudahua/MCP_CREO_MechDog/releases/tag/v0.68.0)
+**推荐默认主入口已正式升级为 `Creo-MCP v2`（`python -m creo_v2` · 11 个正交生产工具 + 2 个 MCP Resources，常驻 Schema 体积较旧版减少 97.8%，仅 `< 2,600 Tokens`）**。详见 [Creo-MCP v2 快速上手指南](docs/CREO_V2_QUICKSTART.md)。
+
+- **Creo-MCP v2 工业版亮点**：
+  - **双协议单实例常驻 C++ Daemon**：`0x02` 32MB 帧协议 + 严格 Win32 `OVERLAPPED` + 独立 Watchdog `_ctrl` 探活 + 0 写盘三级极速体检 + `ProPartTessellate` 内存 BVH。
+  - **严格 5 层 Clean Architecture + 唯一 `Selector v2`**：`domain ← compiler ← ports ← application ← adapters & mcp` 单向 DIP；32 项对齐 C++ 原生 op + 6 大真几何注塑宏 + 跨事务双路线塑料工艺预检 + 25s 同步/300s 后台长任务解耦 + MCP `ctx.report_progress()` 实时保活。
+  - **零额外费用逆向 + 极速 DFM + 4 重硬门禁五合一开模包**：`creo_reverse`（音视频拆机建树 / 去视差标尺描边 / 网格切片 / SLA 试装原地 `modify_dim` 反调）、`creo_dfm`（`<150ms` C++ BVH + Shrinking Sphere + 零 CUDA 伪彩热力图）、`creo_export(factory_package)`（L1_HARD / 0.001mm 精度与命名 / STEP-X_T 重导零破面 / 全量零件 DFM 与零致命干涉 4 重硬阻断）。
+- **历史兼容入口（v1 · 0.68.0）**：原版 `python -m creo_mechdog`（126 工具，内置种子 12 枚）仍保留在 `src/creo_mechdog/` 供既有脚本平滑过渡。[BUG-276](docs/work-items/BUG-276.md)、[FEAT-154](docs/work-items/FEAT-154.md) · [版本说明](docs/release-notes/RELEASE_NOTES_0.68.0.md) · [GitHub Release](https://github.com/wudahua/MCP_CREO_MechDog/releases/tag/v0.68.0)
 
 > 让 AI 客户端通过 MCP，直接在 Creo Parametric 里创建**原生可编辑的参数化特征**——不是导出死网格，也不是脚本录屏模拟。
 
@@ -63,22 +69,22 @@
 
    安装脚本会自动创建 `.venv/` 虚拟环境、按你本机 SDK 编译原生执行器，并生成 `config.json` 与 `client-config.json`。完整排错与升级指引见 [docs/INSTALL.md](docs/INSTALL.md)。
 
-### 3. 接入 AI 客户端并开始画图
+### 3. 接入 AI 客户端并开始画图（默认推荐 Creo-MCP v2）
 
-将生成的 `client-config.json` 配置填入你的 AI 客户端（WorkBuddy / Claude Desktop / Cursor 等）：
+将以下配置填入你的 AI 客户端（Antigravity / WorkBuddy / Claude Desktop / Cursor 等）：
 
 ```json
 {
   "mcpServers": {
     "MCP_CREO_MechDog": {
       "command": "C:\\MCP_CREO_MechDog\\.venv\\Scripts\\python.exe",
-      "args": ["-m", "creo_mechdog"]
+      "args": ["-m", "creo_v2"]
     }
   }
 }
 ```
 
-> 已有旧配置使用根目录 `server.py` 的用户可继续沿用，无需改动提示词；自动化脚本迁移细节见 [docs/MIGRATION.md](docs/MIGRATION.md#自动化脚本的兼容性)。
+> 如需切回历史 126 工具旧入口，将 `args` 改为 `["-m", "creo_mechdog"]` 即可；新旧双入口共用同一个双协议 `creo_worker.exe` 常驻守护进程。完整 v2 工具与 5 步塑料玩具逆向开模 SOP 见 [docs/CREO_V2_QUICKSTART.md](docs/CREO_V2_QUICKSTART.md)。
 
 连接成功后，直接用自然语言对 AI 说：
 
@@ -144,6 +150,7 @@
 
 | 我想… | 查看文档 |
 | --- | --- |
+| **Creo-MCP v2 快速上手、11 工具与 5 步开模 SOP** | [docs/CREO_V2_QUICKSTART.md](docs/CREO_V2_QUICKSTART.md) |
 | 安装、编译排错与版本升级 | [docs/INSTALL.md](docs/INSTALL.md) |
 | 查阅工具参数、引用格式与放样预检 | [docs/REFERENCE_SYNTAX.md](docs/REFERENCE_SYNTAX.md) |
 | 找可直接参考的建模方案样例 | [examples/](examples/) |
@@ -166,6 +173,6 @@
 
 ## 参与开发与许可证
 
-- **开发者入口**：请先阅读 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) 与 [docs/BACKLOG.md](docs/BACKLOG.md)；离线检查统一使用 `.\.venv\Scripts\python.exe tools\dev_check.py`。
+- **开发者入口**：Creo-MCP v2 离线门禁统一使用 `.venv\Scripts\ruff.exe check src\creo_v2 tests\v2`、`.venv\Scripts\mypy.exe --strict src\creo_v2` 与 `.venv\Scripts\pytest.exe tests\v2 --cov=creo_v2 --cov-fail-under=90`；编译原生 Worker 使用 `powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_worker.ps1`。历史 v1 入口与台账见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) 与 [docs/BACKLOG.md](docs/BACKLOG.md)。
 - **问题反馈**：欢迎在 [GitHub Issues](https://github.com/wudahua/MCP_CREO_MechDog/issues) 提交使用反馈、环境适配日志或功能建议。
 - **许可证**：[MIT](LICENSE)。第三方依赖声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)；PTC Creo 软件、SDK、模板与许可不包含在本项目中。

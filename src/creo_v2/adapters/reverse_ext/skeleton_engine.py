@@ -596,14 +596,35 @@ def parse_fit_feedback_text(
     return parsed
 
 
+def _resolve_part_target(skeleton: SkeletonDocument, part_id: str) -> str:
+    """Resolve real workspace relative path from skeleton.parts[part_id].file_ref, falling back safely."""
+    entry = skeleton.parts.get(part_id) or skeleton.parts.get(part_id.lower())
+    if entry is not None and entry.file_ref:
+        return entry.file_ref
+    return f"parts/{part_id}.prt"
+
+
+def _parse_feat_dim_binding(raw: str | None, default_feature: str, default_dim_index: int) -> dict[str, Any]:
+    if raw and ":" in raw:
+        feat, sym = raw.split(":", 1)
+        out: dict[str, Any] = {"feature": feat.strip()}
+        if sym.strip():
+            out["symbol"] = sym.strip()
+        return out
+    return {"feature": raw.strip() if raw else default_feature, "dim_index": default_dim_index}
+
+
 def build_fit_feedback_plan_yaml(
     skeleton: SkeletonDocument,
     affected_pair_ids: list[str],
     affected_categories: list[FitCategory],
+    *,
+    pair_deltas: dict[str, tuple[float, float]] | None = None,
 ) -> str:
-    """Generate an executable batch creo_model parameter-tuning YAML plan for affected parts."""
+    """Generate an executable in-place modify_dim creo_model tuning YAML plan (never stacks duplicate macros)."""
     part_ops: dict[str, list[dict[str, Any]]] = {}
     verified_pairs: list[str] = []
+    deltas = pair_deltas or {}
 
     target_pairs: dict[str, MatingPairSpec] = {}
     for pid in affected_pair_ids:
@@ -619,37 +640,75 @@ def build_fit_feedback_plan_yaml(
         spec = PLASTIC_TOLERANCE_TABLE[pair.fit_category]
         rad = spec.default_radial_mm if pair.radial_clearance_mm is None else pair.radial_clearance_mm
         ax = spec.default_axial_mm if pair.axial_clearance_mm is None else pair.axial_clearance_mm
-        for side, part_id in (("male", pair.male_part), ("female", pair.female_part)):
-            if pair.fit_category == FitCategory.SHELL_LIP_GROOVE:
-                op_spec: dict[str, Any] = {
-                    "op": "macro:lip_groove",
-                    "label": f"fit_{pid}_{side}",
-                    "side": "lip" if side == "male" else "groove",
+        dr, da = deltas.get(pid, (0.0, 0.0))
+        fmap = pair.feature_dim_map
+
+        if pair.fit_category == FitCategory.SHELL_LIP_GROOVE:
+            if abs(dr) > 1e-6 or abs(da) < 1e-6:
+                m_bind = _parse_feat_dim_binding(fmap.get("male_lip"), f"{pid}_lip_outer", 0)
+                part_ops.setdefault(pair.male_part, []).append({
+                    "op": "modify_dim",
+                    "label": f"fit_{pid}_male_radial",
+                    **m_bind,
+                    "delta_mm": round(-2.0 * dr, 3) if abs(dr) > 1e-6 else 0.0,
                     "clearance_mm": round(rad, 3),
-                    "axial_gap_mm": round(ax, 3),
-                    "point": [round(v, 3) for v in pair.center_xyz_mm],
-                }
-            else:
-                op_spec = {
-                    "op": "macro:mating_half",
-                    "label": f"fit_{pid}_{side}",
                     "pair_id": pid,
-                    "side": side,
-                    "fit": pair.fit_category.value,
-                    "nominal_dia_mm": round(pair.nominal_diameter_mm, 3),
-                    "radial_clearance_mm": round(rad, 3),
+                })
+            if abs(da) > 1e-6 or abs(dr) < 1e-6:
+                f_bind = _parse_feat_dim_binding(fmap.get("female_groove"), f"{pid}_groove_step", 0)
+                part_ops.setdefault(pair.female_part, []).append({
+                    "op": "modify_dim",
+                    "label": f"fit_{pid}_female_axial",
+                    **f_bind,
+                    "delta_mm": round(da, 3),
                     "axial_gap_mm": round(ax, 3),
-                    "point": [round(v, 3) for v in pair.center_xyz_mm],
-                }
-            part_ops.setdefault(part_id, []).append(op_spec)
+                    "pair_id": pid,
+                })
+        else:
+            # In-place modify female socket bore diameter (and blind depth if axial feedback given)
+            female_dia = round(pair.nominal_diameter_mm + (0.02 if pair.fit_category == FitCategory.PRESS_FIT_PIN else 2.0 * rad), 3)
+            if abs(dr) > 1e-6 or abs(da) < 1e-6:
+                f_dia_bind = _parse_feat_dim_binding(fmap.get("female_dia"), f"{pid}_socket_hole", 0)
+                part_ops.setdefault(pair.female_part, []).append({
+                    "op": "modify_dim",
+                    "label": f"fit_{pid}_female_dia",
+                    **f_dia_bind,
+                    "value_mm": female_dia,
+                    "delta_mm": round(2.0 * dr, 3),
+                    "radial_clearance_mm": round(rad, 3),
+                    "pair_id": pid,
+                })
+                if pair.fit_category == FitCategory.PRESS_FIT_PIN:
+                    m_dia_bind = _parse_feat_dim_binding(fmap.get("male_dia"), f"{pid}_pin", 0)
+                    male_env_dia = round(pair.nominal_diameter_mm - 2.0 * rad, 3)
+                    part_ops.setdefault(pair.male_part, []).append({
+                        "op": "modify_dim",
+                        "label": f"fit_{pid}_male_crush",
+                        **m_dia_bind,
+                        "value_mm": male_env_dia,
+                        "delta_mm": round(-2.0 * dr, 3),
+                        "radial_clearance_mm": round(rad, 3),
+                        "pair_id": pid,
+                    })
+            if abs(da) > 1e-6:
+                f_dep_bind = _parse_feat_dim_binding(fmap.get("female_depth"), f"{pid}_socket_hole", 1)
+                part_ops.setdefault(pair.female_part, []).append({
+                    "op": "modify_dim",
+                    "label": f"fit_{pid}_female_depth",
+                    **f_dep_bind,
+                    "delta_mm": round(da, 3),
+                    "axial_gap_mm": round(ax, 3),
+                    "pair_id": pid,
+                })
 
     batch_calls = [
-        {"target": f"parts/{pid}.prt", "part_id": pid, "ops": ops}
+        {"target": _resolve_part_target(skeleton, pid), "part_id": pid, "ops": ops}
         for pid, ops in sorted(part_ops.items())
     ]
     plan_doc: dict[str, Any] = {
         "fit_feedback_plan": {
             "version": "2.2",
+            "strategy": "in_place_modify_dim",
             "skeleton_ref": ".creo_v2/skeleton.yaml",
             "batch_creo_model_calls": batch_calls,
             "tolerance_overrides": skeleton.tolerance_overrides,
@@ -694,6 +753,7 @@ def apply_fit_feedback(store: WorkspaceStorePort, inputs: dict[str, Any]) -> Rev
     applied: list[dict[str, Any]] = []
     affected_pairs: list[str] = []
     affected_cats: list[FitCategory] = []
+    pair_deltas: dict[str, tuple[float, float]] = {}
 
     for idx, item in enumerate(adjustments):
         delta_r = float(item.get("delta_radial_mm", 0.0))
@@ -714,6 +774,8 @@ def apply_fit_feedback(store: WorkspaceStorePort, inputs: dict[str, Any]) -> Rev
             skeleton.tolerance_overrides[pair_id] = {"radial_clearance_mm": new_r, "axial_clearance_mm": new_a}
             applied.append({"target": pair_id, "radial_mm": new_r, "axial_mm": new_a})
             affected_pairs.append(pair_id)
+            prev_dr, prev_da = pair_deltas.get(pair_id, (0.0, 0.0))
+            pair_deltas[pair_id] = (round(prev_dr + delta_r, 3), round(prev_da + delta_a, 3))
         elif isinstance(cat_raw, str):
             try:
                 cat = FitCategory(cat_raw)
@@ -730,13 +792,15 @@ def apply_fit_feedback(store: WorkspaceStorePort, inputs: dict[str, Any]) -> Rev
                     skeleton.mating_pairs[pid] = pair.model_copy(
                         update={"radial_clearance_mm": new_r, "axial_clearance_mm": new_a}
                     )
+                    prev_dr, prev_da = pair_deltas.get(pid, (0.0, 0.0))
+                    pair_deltas[pid] = (round(prev_dr + delta_r, 3), round(prev_da + delta_a, 3))
             applied.append({"target": cat.value, "radial_mm": new_r, "axial_mm": new_a})
             affected_cats.append(cat)
         else:
             raise _err(f"adjustments[{idx}] 必须指定已存在的 pair_id 或合法 fit_category。")
 
     skeleton_path = store.save_skeleton(skeleton)
-    plan_yaml = build_fit_feedback_plan_yaml(skeleton, affected_pairs, affected_cats)
+    plan_yaml = build_fit_feedback_plan_yaml(skeleton, affected_pairs, affected_cats, pair_deltas=pair_deltas)
     plan_id = f"fit_plan_{uuid.uuid4().hex[:8]}"
     artifact_path = store.save_ingest_artifact(
         plan_id,

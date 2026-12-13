@@ -3,6 +3,8 @@
 #include "pch.h"
 #include "v2_context.h"
 #include "preview.h"
+#include <ProAsmcomp.h>
+#include <ProAsmcomppath.h>
 #include <ProXsec.h>
 #include <ProCombstate.h>
 #include <ProDtmPln.h>
@@ -11,10 +13,83 @@
 
 #include <cmath>
 #include <filesystem>
+#include <set>
 
 namespace creov2 {
 
 namespace {
+
+std::wstring strip_name_ext_upper(std::wstring s) {
+    s = DaemonSessionState::to_upper(DaemonSessionState::strip_creo_version(s));
+    size_t slash = s.find_last_of(L"\\/");
+    if (slash != std::wstring::npos)
+        s = s.substr(slash + 1);
+    if (s.size() >= 4 && (s.substr(s.size() - 4) == L".PRT" || s.substr(s.size() - 4) == L".ASM"))
+        s = s.substr(0, s.size() - 4);
+    return s;
+}
+
+struct XsecExcludeCollector {
+    ProSolid root_asm = nullptr;
+    const std::set<std::wstring> *exclude_upper = nullptr;
+    std::vector<int> cur_path;
+    std::vector<ProSelection> selections;
+};
+
+ProError collect_xsec_exclude_cb(ProFeature *f, ProError st, ProAppData data) {
+    if (st != PRO_TK_NO_ERROR)
+        return PRO_TK_NO_ERROR;
+    auto *ctx = static_cast<XsecExcludeCollector *>(data);
+    ProFeattype ft = PRO_FEAT_FIRST_FEAT;
+    ProFeatStatus fs = PRO_FEAT_INVALID;
+    if (ProFeatureTypeGet(f, &ft) != PRO_TK_NO_ERROR || ft != PRO_FEAT_COMPONENT)
+        return PRO_TK_NO_ERROR;
+    if (ProFeatureStatusGet(f, &fs) != PRO_TK_NO_ERROR || fs != PRO_FEAT_ACTIVE)
+        return PRO_TK_NO_ERROR;
+
+    ProAsmcomp comp = *f;
+    ProMdl child = nullptr;
+    if (ProAsmcompMdlGet(&comp, &child) != PRO_TK_NO_ERROR || !child)
+        return PRO_TK_NO_ERROR;
+    if (ctx->cur_path.size() >= PRO_MAX_ASSEM_LEVEL)
+        return PRO_TK_NO_ERROR;
+    ctx->cur_path.push_back(f->id);
+
+    ProMdlName cmn = {};
+    std::wstring mname_up;
+    if (ProMdlMdlnameGet(child, cmn) == PRO_TK_NO_ERROR)
+        mname_up = strip_name_ext_upper(cmn);
+
+    ProName fname = {};
+    std::wstring iname_up;
+    if (ProModelitemNameGet(f, fname) == PRO_TK_NO_ERROR && fname[0])
+        iname_up = strip_name_ext_upper(fname);
+
+    bool matched = (!mname_up.empty() && ctx->exclude_upper->count(mname_up) > 0) ||
+                   (!iname_up.empty() && ctx->exclude_upper->count(iname_up) > 0);
+
+    ProMdlType ctype = PRO_MDL_PART;
+    ProMdlTypeGet(child, &ctype);
+    if (matched) {
+        ProIdTable id_tab = {};
+        int depth = static_cast<int>(ctx->cur_path.size());
+        for (int i = 0; i < depth; ++i)
+            id_tab[i] = ctx->cur_path[static_cast<size_t>(i)];
+        ProAsmcomppath cpath = {};
+        ProModelitem mi = {};
+        ProSelection sel = nullptr;
+        if (ProAsmcomppathInit(ctx->root_asm, id_tab, depth, &cpath) == PRO_TK_NO_ERROR &&
+            ProMdlToModelitem(child, &mi) == PRO_TK_NO_ERROR &&
+            ProSelectionAlloc(&cpath, &mi, &sel) == PRO_TK_NO_ERROR && sel) {
+            ctx->selections.push_back(sel);
+        }
+    } else if (ctype == PRO_MDL_ASSEMBLY) {
+        ProSolidFeatVisit(static_cast<ProSolid>(child), collect_xsec_exclude_cb, nullptr, ctx);
+    }
+
+    ctx->cur_path.pop_back();
+    return PRO_TK_NO_ERROR;
+}
 
 void build_view_matrix(const double eye_in[3], const double up_in[3], ProMatrix out) {
     auto norm3 = [](double v[3]) {
@@ -160,7 +235,8 @@ struct ScopedRenderWindow {
                           std::to_string(static_cast<int>(code_out)) + ")";
                 return false;
             }
-            created_new = true;
+            // Never mark as newly deletable if Creo reused the existing base window (win_id == prev_win)
+            created_new = (win_id != prev_win);
         }
         code_out = ProWindowCurrentSet(win_id);
         if (code_out != PRO_TK_NO_ERROR) {
@@ -178,12 +254,13 @@ struct ScopedRenderWindow {
     }
 
     void close() {
-        if (created_new && win_id >= 0) {
+        const int closed_id = win_id;
+        if (created_new && win_id >= 0 && win_id != prev_win) {
             ProWindowDelete(win_id);
             win_id = -1;
             created_new = false;
         }
-        if (prev_win >= 0) {
+        if (prev_win >= 0 && prev_win != closed_id) {
             ProWindowCurrentSet(prev_win);
             ProWindowActivate(prev_win);
             prev_win = -1;
@@ -617,14 +694,48 @@ J handle_v2_render(JobContext &ctx, const J &req) {
             }
         }
 
-        // Optional exclude_parts for assemblies (best-effort match by component name)
+        // Optional exclude_parts for assemblies: collect real ProSelection array for ProXSectionPlanarCreate!
         std::set<std::wstring> exclude_upper;
         if (req.contains("exclude_parts") && req["exclude_parts"].is_array()) {
             for (const auto &ep : req["exclude_parts"]) {
-                if (ep.is_string())
-                    exclude_upper.insert(DaemonSessionState::to_upper(wide(ep.get<std::string>())));
+                if (ep.is_string()) {
+                    std::wstring norm = strip_name_ext_upper(wide(ep.get<std::string>()));
+                    if (!norm.empty())
+                        exclude_upper.insert(std::move(norm));
+                }
             }
         }
+        ProSelection *exclude_arr = nullptr;
+        int excluded_count = 0;
+        if (mt == PRO_MDL_ASSEMBLY && !exclude_upper.empty()) {
+            XsecExcludeCollector exc;
+            exc.root_asm = work_solid;
+            exc.exclude_upper = &exclude_upper;
+            ProSolidFeatVisit(work_solid, collect_xsec_exclude_cb, nullptr, &exc);
+            if (!exc.selections.empty()) {
+                if (ProArrayAlloc(static_cast<int>(exc.selections.size()), sizeof(ProSelection), 1,
+                                  reinterpret_cast<ProArray *>(&exclude_arr)) == PRO_TK_NO_ERROR &&
+                    exclude_arr) {
+                    for (size_t ei = 0; ei < exc.selections.size(); ++ei)
+                        exclude_arr[ei] = exc.selections[ei];
+                    excluded_count = static_cast<int>(exc.selections.size());
+                } else {
+                    for (auto &s : exc.selections)
+                        ProSelectionFree(&s);
+                }
+            }
+        }
+        auto free_exclude_arr = [&]() {
+            if (exclude_arr) {
+                for (int ei = 0; ei < excluded_count; ++ei) {
+                    if (exclude_arr[ei])
+                        ProSelectionFree(&exclude_arr[ei]);
+                }
+                ProArrayFree(reinterpret_cast<ProArray *>(&exclude_arr));
+                exclude_arr = nullptr;
+                excluded_count = 0;
+            }
+        };
 
         int plane_idx = 0;
         for (const auto &pdef : planes_req) {
@@ -714,11 +825,11 @@ J handle_v2_render(JobContext &ctx, const J &req) {
             wcscpy_s(xsec_name, PRO_MDLNAME_SIZE, xsec_wname.c_str());
 
             // Keep ProXSectionPlanarCreate flip=0 so clip_opt alone controls which half is clipped
-            // (avoids double-flip cancellation when flip=true).
+            // (avoids double-flip cancellation when flip=true). Pass real exclude_arr when provided!
             ProXsecMdlname r_xsec = nullptr;
             ProError xerr = ProXSectionPlanarCreate(
                 work_solid, xsec_name, cut_sel, PRO_XSECTYPE_MODEL, nullptr, 0,
-                PRO_XSEC_MODEL_EXCLUDE, nullptr, nullptr, &r_xsec);
+                PRO_XSEC_MODEL_EXCLUDE, exclude_arr, nullptr, &r_xsec);
             if (cut_sel)
                 ProSelectionFree(&cut_sel);
 
@@ -813,6 +924,8 @@ J handle_v2_render(JobContext &ctx, const J &req) {
                 ProXsecMdlnameFree(&r_xsec);
         }
 
+        const int final_excluded_count = excluded_count;
+        free_exclude_arr();
         if (existing_cs_arr)
             ProArrayFree(reinterpret_cast<ProArray *>(&existing_cs_arr));
 
@@ -830,6 +943,7 @@ J handle_v2_render(JobContext &ctx, const J &req) {
         return ctx.ok({
             {"mode", "section"},
             {"used_memory_copy", using_mem_copy},
+            {"excluded_parts_count", final_excluded_count},
             {"images", std::move(images)},
             {"model_contaminated", before_s.state_hash != after_s.state_hash},
             {"state_hash_before", before_s.state_hash},

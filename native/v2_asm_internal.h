@@ -32,13 +32,76 @@ struct WalkCtx {
     std::map<std::string, int> *bom_counts = nullptr;
     std::map<std::string, std::string> *bom_types = nullptr;
     std::map<std::string, std::vector<int>> *alias_paths = nullptr;
+    std::string cur_prefix;
+    bool collect_geom = true;
 };
 
 struct AllowlistRule {
     std::string a_upper;
     std::string b_upper;
-    double max_vol_mm3 = 1e18;
+    double max_vol_mm3 = 0.15;
     std::string reason;
+};
+
+// Lightweight RAII window context guard so ProFitGlobalinterferenceCompute / ProFitInterferenceCompute
+// never suffer silent misses when a prior v2_render call switched/closed GUI windows.
+struct ScopedAsmFitWindow {
+    int win_id = -1;
+    int prev_win = -1;
+    bool created_new = false;
+    bool switched = false;
+
+    void ensure(ProMdl asm_mdl) {
+        if (!asm_mdl)
+            return;
+        prev_win = -1;
+        ProWindowCurrentGet(&prev_win);
+        int existing = -1;
+        if (ProMdlWindowGet(asm_mdl, &existing) == PRO_TK_NO_ERROR && existing >= 0) {
+            win_id = existing;
+            created_new = false;
+            if (existing != prev_win) {
+                if (ProWindowCurrentSet(existing) == PRO_TK_NO_ERROR) {
+                    ProWindowActivate(existing);
+                    switched = true;
+                }
+            }
+            return;
+        }
+        ProMdlName mn = {};
+        if (ProMdlMdlnameGet(asm_mdl, mn) != PRO_TK_NO_ERROR || !mn[0])
+            return;
+        int new_wid = -1;
+        if (ProObjectwindowMdlnameCreate(mn, PRO_ASSEMBLY, &new_wid) == PRO_TK_NO_ERROR &&
+            new_wid >= 0) {
+            win_id = new_wid;
+            created_new = (new_wid != prev_win);
+            switched = true;
+            ProWindowCurrentSet(win_id);
+            ProMdlDisplay(asm_mdl);
+            ProWindowActivate(win_id);
+        }
+    }
+
+    void release() {
+        const int closed_id = win_id;
+        if (created_new && win_id >= 0 && win_id != prev_win) {
+            ProWindowDelete(win_id);
+            win_id = -1;
+            created_new = false;
+        }
+        if (switched && prev_win >= 0 && prev_win != closed_id) {
+            ProWindowCurrentSet(prev_win);
+            ProWindowActivate(prev_win);
+        }
+        switched = false;
+        prev_win = -1;
+        win_id = -1;
+    }
+
+    ~ScopedAsmFitWindow() {
+        release();
+    }
 };
 
 // Implemented in v2_assemble.cpp
@@ -60,7 +123,8 @@ void evaluate_interference_and_clearance(ProMdl asm_mdl, double mm_scale,
                                          const std::vector<AllowlistRule> &allow_rules,
                                          bool check_interf, bool compute_clr,
                                          J &out_interference, J &out_clearances,
-                                         double &out_min_clearance_mm);
+                                         double &out_min_clearance_mm,
+                                         double clearance_max_dist_mm = 10.0);
 
 // Implemented in v2_kinematics.cpp
 ProError apply_kinematic_joint(DaemonSessionState &session, ProSolid asm_solid, ProMdl child_mdl,

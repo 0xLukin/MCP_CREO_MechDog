@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import tempfile
@@ -11,12 +12,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from creo_v2.domain.dfm_rules import SURFACE_FINISH_MIN_DRAFT_DEG, DfmFinding, DfmSeverity
+from creo_v2.domain.dfm_rules import (
+    INTENT_INTERFERENCE_MAX_MM3,
+    SURFACE_FINISH_MIN_DRAFT_DEG,
+    DfmFinding,
+    DfmSeverity,
+)
 from creo_v2.domain.errors import CreoV2Error, ErrorCode
 from creo_v2.domain.models import MaterialProfile, ModelRef, SurfaceFinish
 from creo_v2.domain.selector import parse_selector
 from creo_v2.ports.creo_engine import CreoEnginePort
 from creo_v2.ports.dfm_heatmap import DfmHeatmapPort, DfmHeatmapRequest
+from creo_v2.ports.media import ProgressCallback
 from creo_v2.ports.workspace_store import WorkspaceStorePort
 
 MAX_DFM_ENVELOPE_BYTES = 1_536
@@ -40,6 +47,90 @@ def _norm_vec3(raw: list[float] | tuple[float, float, float], name: str) -> tupl
     if mag < 1e-6:
         raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"'{name}' cannot be the zero vector.", stage="dfm_validate")
     return (round(x / mag, 6), round(y / mag, 6), round(z / mag, 6))
+
+
+def _norm_part_token(name: str) -> str:
+    base = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for ext in (".prt", ".asm"):
+        if ext in base:
+            base = base.split(ext, 1)[0]
+    return base
+
+
+def _normalize_allowlist(raw: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"interference_allowlist[{idx}] must be an object.", stage="dfm_validate")
+        pair = entry.get("pair")
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"interference_allowlist[{idx}].pair must contain 2 part names.", stage="dfm_validate")
+        raw_cap = entry.get("max_volume_mm3", INTENT_INTERFERENCE_MAX_MM3)
+        if isinstance(raw_cap, bool) or not isinstance(raw_cap, (int, float)) or float(raw_cap) < 0:
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"interference_allowlist[{idx}].max_volume_mm3 must be >= 0.", stage="dfm_validate")
+        out.append({
+            "pair": [str(pair[0]), str(pair[1])],
+            "max_volume_mm3": min(float(raw_cap), INTENT_INTERFERENCE_MAX_MM3),
+            "reason": str(entry.get("reason") or "allowed_intent")[:60],
+        })
+    return out
+
+
+def _apply_allowlist_to_findings(
+    findings: list[DfmFinding], allowlist: list[dict[str, Any]]
+) -> tuple[list[DfmFinding], int]:
+    """Downgrade allowlisted micro-interference (<=0.15 mm3) findings to PASS_WITH_INTENT (WARNING)."""
+    if not allowlist:
+        return findings, 0
+    allow_map: dict[tuple[str, str], float] = {}
+    for item in allowlist:
+        a, b = _norm_part_token(item["pair"][0]), _norm_part_token(item["pair"][1])
+        key = (a, b) if a <= b else (b, a)
+        allow_map[key] = float(item["max_volume_mm3"])
+
+    adjusted: list[DfmFinding] = []
+    allowed_cnt = 0
+    for f in findings:
+        cat_low = f.category.lower()
+        if "interference" in cat_low:
+            hint_pair = f.selector_hint.get("pair") if isinstance(f.selector_hint, dict) else None
+            matched_cap: float | None = None
+            if isinstance(hint_pair, (list, tuple)) and len(hint_pair) == 2:
+                a, b = _norm_part_token(str(hint_pair[0])), _norm_part_token(str(hint_pair[1]))
+                matched_cap = allow_map.get((a, b) if a <= b else (b, a))
+            else:
+                msg_low = f.message.lower()
+                for (a, b), cap in allow_map.items():
+                    if a in msg_low and b in msg_low:
+                        matched_cap = cap
+                        break
+            vol = f.measured_value if f.measured_value is not None else 0.0
+            if matched_cap is not None and vol <= matched_cap + 1e-6:
+                allowed_cnt += 1
+                adjusted.append(
+                    f.model_copy(
+                        update={
+                            "severity": DfmSeverity.WARNING,
+                            "category": "interference_intent",
+                        }
+                    )
+                )
+                continue
+        adjusted.append(f)
+    return adjusted, allowed_cnt
+
+
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.name == kwarg or param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
 
 
 def _diversify_findings(findings: list[DfmFinding]) -> list[DfmFinding]:
@@ -130,7 +221,16 @@ class DfmService:
         nominal_wall_mm: float | None = None, surface_finish: SurfaceFinish = "spark_erode",
         shutoff_check: bool = True, shutoff_selectors: list[dict[str, Any]] | None = None,
         interference_allowlist: list[dict[str, Any]] | None = None, render_heatmap: bool = False,
+        progress_cb: ProgressCallback | None = None,
     ) -> DfmOutput:
+        def _report(stage: str, prog: float) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(stage, prog)
+                except Exception:
+                    pass
+
+        _report("dfm_validate", 0.1)
         if surface_finish not in SURFACE_FINISH_MIN_DRAFT_DEG:
             raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Invalid surface_finish '{surface_finish}'.", stage="dfm_validate")
         ref = ModelRef.parse(target)
@@ -139,6 +239,7 @@ class DfmService:
         if shutoff_selectors:
             for sel in shutoff_selectors:
                 parse_selector(sel)
+        norm_allowlist = _normalize_allowlist(interference_allowlist)
         if render_heatmap and self._heatmap is None:
             raise CreoV2Error(
                 ErrorCode.CAPABILITY_UNAVAILABLE,
@@ -146,18 +247,38 @@ class DfmService:
                 stage="dfm_heatmap", fix_hint="Install extras: pip install numpy pillow",
             )
 
-        res = self._engine.dfm_audit(
-            ref, main_pull_dir=pull_vec, slider_dirs=sliders, material=material,
-            nominal_wall_mm=nominal_wall_mm, surface_finish=surface_finish,
-            shutoff_check=shutoff_check, shutoff_selectors=shutoff_selectors,
-            include_mesh_scalars=render_heatmap, work_dir=str(self._store.root_dir()),
-        )
-        diverse_findings = _diversify_findings(res.findings)
+        _report("native_dfm_scan", 0.4)
+        if _supports_kwarg(self._engine.dfm_audit, "interference_allowlist"):
+            res = self._engine.dfm_audit(
+                ref, main_pull_dir=pull_vec, slider_dirs=sliders, material=material,
+                nominal_wall_mm=nominal_wall_mm, surface_finish=surface_finish,
+                shutoff_check=shutoff_check, shutoff_selectors=shutoff_selectors,
+                interference_allowlist=norm_allowlist or None,
+                include_mesh_scalars=render_heatmap, work_dir=str(self._store.root_dir()),
+            )
+        else:
+            res = self._engine.dfm_audit(
+                ref, main_pull_dir=pull_vec, slider_dirs=sliders, material=material,
+                nominal_wall_mm=nominal_wall_mm, surface_finish=surface_finish,
+                shutoff_check=shutoff_check, shutoff_selectors=shutoff_selectors,
+                include_mesh_scalars=render_heatmap, work_dir=str(self._store.root_dir()),
+            )
+
+        adjusted_findings, allowed_intent_cnt = _apply_allowlist_to_findings(res.findings, norm_allowlist)
+        total_allowed = allowed_intent_cnt + res.allowed_interference_count
+        diverse_findings = _diversify_findings(adjusted_findings)
+
+        effective_verdict = res.verdict
+        if allowed_intent_cnt > 0:
+            has_fail = any(f.severity == DfmSeverity.FAIL for f in diverse_findings)
+            has_warn = any(f.severity == DfmSeverity.WARNING for f in diverse_findings)
+            effective_verdict = "FAIL" if has_fail else ("WARN" if has_warn else "PASS")
 
         image_bytes: bytes | None = None
         image_path: str | None = None
         heatmap_ms: int | None = None
         if render_heatmap and self._heatmap is not None:
+            _report("rendering_heatmap", 0.75)
             if res.mesh_scalars is None or not res.mesh_scalars.triangles:
                 raise CreoV2Error(
                     ErrorCode.CAPABILITY_UNAVAILABLE,
@@ -186,7 +307,7 @@ class DfmService:
         payload: dict[str, Any] = {
             "ok": True,
             "model": {"ref": ref.ref, "state_hash": res.model.state_hash},
-            "verdict": res.verdict,
+            "verdict": effective_verdict,
             "surface_finish": surface_finish,
             "min_draft_limit_deg": SURFACE_FINISH_MIN_DRAFT_DEG[surface_finish],
             "mold_complexity_estimate": res.complexity.model_dump(),
@@ -194,6 +315,8 @@ class DfmService:
             "defects": [],
             "native_ms": res.elapsed_ms,
         }
+        if total_allowed > 0:
+            payload["interference_intent_allowed"] = total_allowed
         if image_path:
             payload["heatmap_path"] = image_path
             payload["heatmap_bytes"] = len(image_bytes) if image_bytes else 0
@@ -214,4 +337,5 @@ class DfmService:
                 else:
                     break
         payload["defects"] = selected
+        _report("done", 1.0)
         return DfmOutput(payload=payload, image_bytes=image_bytes, image_mime="image/jpeg", image_path=image_path)

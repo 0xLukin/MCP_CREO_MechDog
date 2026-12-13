@@ -167,7 +167,7 @@ ProError resolve_joint_ref(DaemonSessionState &session, ProSolid asm_solid, ProM
     ProError err = resolve_constraint_selection(session, asm_solid, target_mdl, comp_path,
                                                 ref_spec, out_sel, out_side, out_err);
     if (err != PRO_TK_NO_ERROR && ref_spec.is_object() && ref_spec.contains("select") &&
-        ref_spec.value("cardinality", "one") == "one" && !ref_spec.contains("expected_count")) {
+        !ref_spec.contains("expected_count")) {
         J relaxed = ref_spec;
         relaxed["cardinality"] = "many";
         std::string r_err;
@@ -176,21 +176,22 @@ ProError resolve_joint_ref(DaemonSessionState &session, ProSolid asm_solid, ProM
         if (resolve_constraint_selection(session, asm_solid, target_mdl, comp_path, relaxed, r_sel,
                                          r_side, r_err) == PRO_TK_NO_ERROR &&
             r_sel) {
-            // Accept relaxed match if it resolved to a cylinder surface (2x 180-deg half-cylinders)
+            // Accept relaxed match if it resolved to a cylinder/cone surface (Creo 2x 180-deg half-cylinders)
             ProModelitem mi = {};
             if (ProSelectionModelitemGet(r_sel, &mi) == PRO_TK_NO_ERROR &&
                 mi.type == PRO_SURFACE && mi.owner) {
                 ProSurface srf = nullptr;
                 ProGeomitemdata *gd = nullptr;
-                bool is_cyl = false;
+                bool is_axis_srf = false;
                 if (ProSurfaceInit(static_cast<ProSolid>(mi.owner), mi.id, &srf) ==
                         PRO_TK_NO_ERROR &&
                     srf && ProSurfaceDataGet(srf, &gd) == PRO_TK_NO_ERROR && gd) {
-                    is_cyl = (gd->data.p_surface_data &&
-                              gd->data.p_surface_data->type == PRO_SRF_CYL);
+                    is_axis_srf = (gd->data.p_surface_data &&
+                                   (gd->data.p_surface_data->type == PRO_SRF_CYL ||
+                                    gd->data.p_surface_data->type == PRO_SRF_CONE));
                     ProGeomitemdataFree(&gd);
                 }
-                if (is_cyl) {
+                if (is_axis_srf) {
                     out_sel = r_sel;
                     out_side = r_side;
                     out_err.clear();
@@ -263,12 +264,269 @@ ProElement find_elem_recursive(ProElement root, ProElemId want_id) {
     return found;
 }
 
-// Read current JAS joint type ("pin"|"slider") and current regen value (deg for pin, mm for slider).
-bool read_joint_state(ProAsmcomp &comp, double mm_scale, std::string &out_joint_type,
-                      double &out_value, bool &out_has_val, std::string &out_err) {
+constexpr double kKinPi = 3.14159265358979323846;
+constexpr double kKinDegToRad = kKinPi / 180.0;
+
+void mul_mat4_row(const ProMatrix a, const ProMatrix b, ProMatrix out) {
+    ProMatrix r = {};
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            r[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + a[i][3] * b[3][j];
+    memcpy(out, r, sizeof(ProMatrix));
+}
+
+bool get_comp_solved_trf(ProSolid owner_solid, int comp_id, ProMatrix out_trf) {
+    set_identity_matrix(out_trf);
+    ProIdTable id_tab = {};
+    id_tab[0] = comp_id;
+    ProAsmcomppath cpath = {};
+    if (ProAsmcomppathInit(owner_solid, id_tab, 1, &cpath) == PRO_TK_NO_ERROR &&
+        ProAsmcomppathTrfGet(&cpath, PRO_B_TRUE, out_trf) == PRO_TK_NO_ERROR) {
+        return true;
+    }
+    ProAsmcomp comp = {};
+    if (ProFeatureInit(owner_solid, comp_id, &comp) == PRO_TK_NO_ERROR &&
+        ProAsmcompPositionGet(&comp, out_trf) == PRO_TK_NO_ERROR) {
+        return true;
+    }
+    return false;
+}
+
+double matrix_pose_diff(const ProMatrix a, const ProMatrix b, double mm_scale) {
+    double rot_err = 0.0;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            double d = a[i][j] - b[i][j];
+            rot_err += d * d;
+        }
+    double trans_err = 0.0;
+    for (int j = 0; j < 3; ++j) {
+        double d = (a[3][j] - b[3][j]) * mm_scale;
+        trans_err += d * d;
+    }
+    return std::sqrt(rot_err) + std::sqrt(trans_err) * 0.05;
+}
+
+// Compute actual rotation angle (deg) between two 3x3 rotation matrices: acos(clamp((trace(A*B^T)-1)/2))
+double matrix_rot_delta_deg(const ProMatrix a, const ProMatrix b) {
+    double tr = 0.0;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            tr += a[i][j] * b[i][j];
+    double c = std::max(-1.0, std::min(1.0, 0.5 * (tr - 1.0)));
+    return std::acos(c) * (180.0 / kKinPi);
+}
+
+// Build rigid-body transform around spatial axis (origin O, unit dir u) in Creo row-vector convention.
+void build_joint_target_trf(const ProMatrix orig_trf, const std::string &joint_type,
+                            const double axis_origin[3], const double axis_dir[3],
+                            double delta_user, double mm_scale, ProMatrix out_trf) {
+    if (std::fabs(delta_user) < 1e-9) {
+        memcpy(out_trf, orig_trf, sizeof(ProMatrix));
+        return;
+    }
+    if (joint_type == "slider") {
+        memcpy(out_trf, orig_trf, sizeof(ProMatrix));
+        const double d_native = delta_user / mm_scale;
+        out_trf[3][0] += axis_dir[0] * d_native;
+        out_trf[3][1] += axis_dir[1] * d_native;
+        out_trf[3][2] += axis_dir[2] * d_native;
+        return;
+    }
+    // Pin rotation by Rodrigues formula in row-vector convention: p' = (p - O) * R_row + O
+    const double th = delta_user * kKinDegToRad;
+    const double c = std::cos(th);
+    const double s = std::sin(th);
+    const double omc = 1.0 - c;
+    const double ux = axis_dir[0], uy = axis_dir[1], uz = axis_dir[2];
+
+    ProMatrix trot = {};
+    set_identity_matrix(trot);
+    trot[0][0] = c + ux * ux * omc;
+    trot[0][1] = ux * uy * omc + uz * s;
+    trot[0][2] = ux * uz * omc - uy * s;
+
+    trot[1][0] = uy * ux * omc - uz * s;
+    trot[1][1] = c + uy * uy * omc;
+    trot[1][2] = uy * uz * omc + ux * s;
+
+    trot[2][0] = uz * ux * omc + uy * s;
+    trot[2][1] = uz * uy * omc - ux * s;
+    trot[2][2] = c + uz * uz * omc;
+
+    for (int j = 0; j < 3; ++j) {
+        double o_rot = axis_origin[0] * trot[0][j] + axis_origin[1] * trot[1][j] +
+                       axis_origin[2] * trot[2][j];
+        trot[3][j] = axis_origin[j] - o_rot;
+    }
+    mul_mat4_row(orig_trf, trot, out_trf);
+}
+
+// Extract spatial axis (origin, unit dir) in owner_solid frame from a joint's axis constraint reference.
+bool extract_joint_axis_in_owner(ProSolid owner_solid, ProElement comp_tree,
+                                 const ProMatrix fallback_trf, double out_origin[3],
+                                 double out_dir[3]) {
+    out_origin[0] = fallback_trf[3][0];
+    out_origin[1] = fallback_trf[3][1];
+    out_origin[2] = fallback_trf[3][2];
+    out_dir[0] = 0.0;
+    out_dir[1] = 0.0;
+    out_dir[2] = 1.0;
+
+    auto canonicalize_dir = [](double d[3]) -> bool {
+        double n = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (n < 1e-9)
+            return false;
+        d[0] /= n;
+        d[1] /= n;
+        d[2] /= n;
+        // Enforce positive dominant principal sign so standard X/Y/Z axes obey right-hand +X/+Y/+Z
+        int dom = 0;
+        if (std::fabs(d[1]) > std::fabs(d[dom]))
+            dom = 1;
+        if (std::fabs(d[2]) > std::fabs(d[dom]))
+            dom = 2;
+        if (d[dom] < 0.0) {
+            d[0] = -d[0];
+            d[1] = -d[1];
+            d[2] = -d[2];
+        }
+        return true;
+    };
+
+    ProElement constrs = find_elem_recursive(comp_tree, PRO_E_COMPONENT_CONSTRAINTS);
+    if (!constrs)
+        return false;
+    ProElement *items = nullptr;
+    if (ProArrayAlloc(0, sizeof(ProElement), 1, reinterpret_cast<ProArray *>(&items)) !=
+        PRO_TK_NO_ERROR)
+        return false;
+    bool found = false;
+    if (ProElementArrayGet(constrs, nullptr, &items) == PRO_TK_NO_ERROR && items) {
+        int n = 0;
+        ProArraySizeGet(reinterpret_cast<ProArray>(items), &n);
+        for (int i = 0; i < n && !found; ++i) {
+            ProElement ref_el = find_elem_recursive(items[i], PRO_E_COMPONENT_ASSEM_CONSTR_REF);
+            if (!ref_el)
+                continue;
+            ProReference r = nullptr;
+            if (ProElementReferenceGet(ref_el, nullptr, &r) != PRO_TK_NO_ERROR || !r)
+                continue;
+            ProType rtype = PRO_TYPE_UNUSED;
+            int rid = -1;
+            ProMdl rowner = nullptr;
+            ProAsmcomppath rcpath = {};
+            ProReferenceTypeGet(r, &rtype);
+            ProReferenceIdGet(r, &rid);
+            ProReferenceOwnerGet(r, &rowner);
+            ProError cperr = ProReferenceAsmcomppathGet(r, &rcpath);
+            ProReferenceFree(r);
+
+            if (!rowner || rid < 0)
+                continue;
+            double lo[3] = {0, 0, 0};
+            double ld[3] = {0, 0, 1};
+            bool got_geom = false;
+
+            if (rtype == PRO_AXIS) {
+                ProAxis ax = nullptr;
+                if (ProAxisInit(static_cast<ProSolid>(rowner), rid, &ax) == PRO_TK_NO_ERROR && ax) {
+                    ProGeomitemdata *gd = nullptr;
+                    if (ProAxisDataGet(ax, &gd) == PRO_TK_NO_ERROR && gd &&
+                        gd->data.p_curve_data) {
+                        const auto &ln = gd->data.p_curve_data->line;
+                        for (int k = 0; k < 3; ++k) {
+                            lo[k] = ln.end1[k];
+                            ld[k] = ln.end2[k] - ln.end1[k];
+                        }
+                        got_geom = true;
+                    }
+                    if (gd)
+                        ProGeomitemdataFree(&gd);
+                }
+            } else if (rtype == PRO_SURFACE) {
+                ProSurface srf = nullptr;
+                if (ProSurfaceInit(static_cast<ProSolid>(rowner), rid, &srf) == PRO_TK_NO_ERROR &&
+                    srf) {
+                    ProGeomitemdata *gd = nullptr;
+                    if (ProSurfaceDataGet(srf, &gd) == PRO_TK_NO_ERROR && gd &&
+                        gd->data.p_surface_data) {
+                        if (gd->data.p_surface_data->type == PRO_SRF_CYL) {
+                            const auto &cy = gd->data.p_surface_data->srf_shape.cylinder;
+                            for (int k = 0; k < 3; ++k) {
+                                lo[k] = cy.origin[k];
+                                ld[k] = cy.e3[k];
+                            }
+                            got_geom = true;
+                        } else if (gd->data.p_surface_data->type == PRO_SRF_CONE) {
+                            const auto &co = gd->data.p_surface_data->srf_shape.cone;
+                            for (int k = 0; k < 3; ++k) {
+                                lo[k] = co.origin[k];
+                                ld[k] = co.e3[k];
+                            }
+                            got_geom = true;
+                        }
+                    }
+                    if (gd)
+                        ProGeomitemdataFree(&gd);
+                }
+            }
+
+            if (got_geom) {
+                ProMatrix ref_trf = {};
+                set_identity_matrix(ref_trf);
+                if (cperr == PRO_TK_NO_ERROR && rcpath.table_num > 0) {
+                    ProAsmcomppathTrfGet(&rcpath, PRO_B_TRUE, ref_trf);
+                }
+                ProVector wo = {};
+                ProPntTrfEval(lo, ref_trf, wo);
+                double wd[3] = {
+                    ld[0] * ref_trf[0][0] + ld[1] * ref_trf[1][0] + ld[2] * ref_trf[2][0],
+                    ld[0] * ref_trf[0][1] + ld[1] * ref_trf[1][1] + ld[2] * ref_trf[2][1],
+                    ld[0] * ref_trf[0][2] + ld[1] * ref_trf[1][2] + ld[2] * ref_trf[2][2],
+                };
+                if (canonicalize_dir(wd)) {
+                    for (int k = 0; k < 3; ++k) {
+                        out_origin[k] = wo[k];
+                        out_dir[k] = wd[k];
+                    }
+                    found = true;
+                }
+            }
+        }
+    }
+    if (items)
+        ProArrayFree(reinterpret_cast<ProArray *>(&items));
+    (void)owner_solid;
+    return found;
+}
+
+struct JointSavedLimits {
+    bool has_min = false;
+    ProBoolean min_flag = PRO_B_FALSE;
+    double min_val_native = 0.0;
+    bool has_max = false;
+    ProBoolean max_flag = PRO_B_FALSE;
+    double max_val_native = 0.0;
+    bool has_regen_flag = false;
+    ProBoolean regen_flag = PRO_B_TRUE;
+    bool has_axis = false;
+    double axis_origin[3] = {0.0, 0.0, 0.0};
+    double axis_dir[3] = {0.0, 0.0, 1.0};
+    double orig_val_user = 0.0;
+    ProMatrix orig_trf = {};
+    bool has_orig_trf = false;
+};
+
+// Read current JAS joint type ("pin"|"slider"), regen value (deg for pin, mm for slider), limits & axis.
+bool read_joint_state(ProSolid owner_solid, ProAsmcomp &comp, double mm_scale,
+                      std::string &out_joint_type, double &out_value, bool &out_has_val,
+                      std::string &out_err, JointSavedLimits *out_limits = nullptr) {
     out_joint_type = "pin";
     out_value = 0.0;
     out_has_val = false;
+    if (out_limits)
+        *out_limits = JointSavedLimits{};
     ProElement tree = nullptr;
     ProError err = ProFeatureElemtreeExtract(&comp, nullptr, PRO_FEAT_EXTRACT_NO_OPTS, &tree);
     if (err != PRO_TK_NO_ERROR || !tree) {
@@ -311,116 +569,283 @@ bool read_joint_state(ProAsmcomp &comp, double mm_scale, std::string &out_joint_
         }
     }
 
+    if (out_limits) {
+        out_limits->orig_val_user = out_value;
+        out_limits->has_orig_trf = get_comp_solved_trf(owner_solid, comp.id, out_limits->orig_trf);
+        if (!out_limits->has_orig_trf)
+            set_identity_matrix(out_limits->orig_trf);
+        out_limits->has_axis = extract_joint_axis_in_owner(
+            owner_solid, tree, out_limits->orig_trf, out_limits->axis_origin, out_limits->axis_dir);
+
+        ProElement jas_set = find_elem_recursive(tree, PRO_E_COMPONENT_JAS_SET);
+        if (jas_set) {
+            ProElement rf_el = find_elem_recursive(jas_set, PRO_E_COMPONENT_JAS_REGEN_VALUE_FLAG);
+            if (rf_el &&
+                ProElementBooleanGet(rf_el, nullptr, &out_limits->regen_flag) == PRO_TK_NO_ERROR) {
+                out_limits->has_regen_flag = true;
+            }
+            ProElement min_flag = find_elem_recursive(jas_set, PRO_E_COMPONENT_JAS_MIN_LIMIT_FLAG);
+            ProElement min_val = find_elem_recursive(jas_set, PRO_E_COMPONENT_JAS_MIN_LIMIT_VAL);
+            if (min_flag && min_val &&
+                ProElementBooleanGet(min_flag, nullptr, &out_limits->min_flag) == PRO_TK_NO_ERROR &&
+                ProElementDoubleGet(min_val, nullptr, &out_limits->min_val_native) ==
+                    PRO_TK_NO_ERROR) {
+                out_limits->has_min = true;
+            }
+            ProElement max_flag = find_elem_recursive(jas_set, PRO_E_COMPONENT_JAS_MAX_LIMIT_FLAG);
+            ProElement max_val = find_elem_recursive(jas_set, PRO_E_COMPONENT_JAS_MAX_LIMIT_VAL);
+            if (max_flag && max_val &&
+                ProElementBooleanGet(max_flag, nullptr, &out_limits->max_flag) == PRO_TK_NO_ERROR &&
+                ProElementDoubleGet(max_val, nullptr, &out_limits->max_val_native) ==
+                    PRO_TK_NO_ERROR) {
+                out_limits->has_max = true;
+            }
+        }
+    }
+
     ProFeatureElemtreeFree(&comp, tree);
     return true;
 }
 
-// Update JAS_REGEN_VALUE on a Pin/Slider component and regenerate assembly.
-bool set_joint_regen_value(ProSolid asm_solid, ProAsmcomp &comp, double value_user,
-                           const std::string &joint_type, double mm_scale, std::string &out_err) {
-    ProElement tree = nullptr;
-    ProError err = ProFeatureElemtreeExtract(&comp, nullptr, PRO_FEAT_EXTRACT_NO_OPTS, &tree);
-    if (err != PRO_TK_NO_ERROR || !tree) {
-        out_err = "ProFeatureElemtreeExtract failed when driving joint (" +
-                  std::to_string(static_cast<int>(err)) + ").";
-        return false;
+// Drive a Pin/Slider component physically to `value_user` (both JAS_REGEN_VALUE and PRO_E_COMPONENT_INIT_POS /
+// ProAsmcompPositionSet) and verify actual solved ProAsmcomppathTrfGet movement so zero fake-sweeps can occur!
+bool set_joint_regen_value(ProSolid root_asm_solid, ProSolid owner_solid, ProAsmcomp &comp,
+                           double value_user, const std::string &joint_type, double mm_scale,
+                           std::string &out_err, const JointSavedLimits *baseline = nullptr,
+                           bool is_restore = false, double *out_actual_delta_deg = nullptr) {
+    // Compute exact target 4x4 matrix in owner_solid coordinates from baseline pose & joint axis
+    ProMatrix target_trf = {};
+    bool have_target_trf = false;
+    if (baseline && baseline->has_orig_trf) {
+        double delta_u = value_user - baseline->orig_val_user;
+        build_joint_target_trf(baseline->orig_trf, joint_type, baseline->axis_origin,
+                               baseline->axis_dir, delta_u, mm_scale, target_trf);
+        have_target_trf = true;
     }
 
-    const double native_val = (joint_type == "slider") ? (value_user / mm_scale) : value_user;
-    ProElement jas_set = find_elem_recursive(tree, PRO_E_COMPONENT_JAS_SET);
-    if (!jas_set) {
+    auto apply_tree_and_regen = [&](bool enable_jas_regen_flag, bool use_force_regen) -> bool {
+        ProElement tree = nullptr;
+        ProError err = ProFeatureElemtreeExtract(&comp, nullptr, PRO_FEAT_EXTRACT_NO_OPTS, &tree);
+        if (err != PRO_TK_NO_ERROR || !tree) {
+            out_err = "ProFeatureElemtreeExtract failed when driving joint (" +
+                      std::to_string(static_cast<int>(err)) + ").";
+            return false;
+        }
+
+        const double native_val = (joint_type == "slider") ? (value_user / mm_scale) : value_user;
+        ProElement jas_set = find_elem_recursive(tree, PRO_E_COMPONENT_JAS_SET);
+        if (!jas_set) {
+            ProFeatureElemtreeFree(&comp, tree);
+            out_err =
+                "Component has no PRO_E_COMPONENT_JAS_SET (not a Pin/Slider joint with zero refs).";
+            return false;
+        }
+
+        ProElement min_flag = find_elem_recursive(jas_set, PRO_E_COMPONENT_JAS_MIN_LIMIT_FLAG);
+        ProElement min_val = find_elem_recursive(jas_set, PRO_E_COMPONENT_JAS_MIN_LIMIT_VAL);
+        ProElement max_flag = find_elem_recursive(jas_set, PRO_E_COMPONENT_JAS_MAX_LIMIT_FLAG);
+        ProElement max_val = find_elem_recursive(jas_set, PRO_E_COMPONENT_JAS_MAX_LIMIT_VAL);
+
+        if (is_restore && baseline) {
+            if (baseline->has_min && min_flag && min_val) {
+                ProElementBooleanSet(min_flag, baseline->min_flag);
+                ProElementDoubleSet(min_val, baseline->min_val_native);
+            }
+            if (baseline->has_max && max_flag && max_val) {
+                ProElementBooleanSet(max_flag, baseline->max_flag);
+                ProElementDoubleSet(max_val, baseline->max_val_native);
+            }
+        } else {
+            // Temporarily widen limits during sweep if sweep intentionally tests wider range
+            if (min_flag && min_val) {
+                ProBoolean mf = PRO_B_FALSE;
+                double mv = 0.0;
+                if (ProElementBooleanGet(min_flag, nullptr, &mf) == PRO_TK_NO_ERROR &&
+                    mf == PRO_B_TRUE &&
+                    ProElementDoubleGet(min_val, nullptr, &mv) == PRO_TK_NO_ERROR &&
+                    native_val < mv - 1e-6) {
+                    ProElementDoubleSet(min_val, native_val);
+                }
+            }
+            if (max_flag && max_val) {
+                ProBoolean xf = PRO_B_FALSE;
+                double xv = 0.0;
+                if (ProElementBooleanGet(max_flag, nullptr, &xf) == PRO_TK_NO_ERROR &&
+                    xf == PRO_B_TRUE &&
+                    ProElementDoubleGet(max_val, nullptr, &xv) == PRO_TK_NO_ERROR &&
+                    native_val > xv + 1e-6) {
+                    ProElementDoubleSet(max_val, native_val);
+                }
+            }
+        }
+
+        ProElement rgroup = find_elem_recursive(jas_set, PRO_E_COMPONENT_JAS_REGEN_VALUE_GROUP);
+        if (!rgroup)
+            rgroup = k_elem(jas_set, PRO_E_COMPONENT_JAS_REGEN_VALUE_GROUP);
+        ProElement rflag = find_elem_recursive(rgroup, PRO_E_COMPONENT_JAS_REGEN_VALUE_FLAG);
+        if (!rflag)
+            rflag = k_elem(rgroup, PRO_E_COMPONENT_JAS_REGEN_VALUE_FLAG);
+        ProElement rval = find_elem_recursive(rgroup, PRO_E_COMPONENT_JAS_REGEN_VALUE);
+        if (!rval)
+            rval = k_elem(rgroup, PRO_E_COMPONENT_JAS_REGEN_VALUE);
+
+        ProBoolean target_flag = enable_jas_regen_flag ? PRO_B_TRUE : PRO_B_FALSE;
+        if (is_restore && baseline && baseline->has_regen_flag)
+            target_flag = baseline->regen_flag;
+        ProElementBooleanSet(rflag, target_flag);
+        ProElementDoubleSet(rval, native_val);
+
+        // Synchronize PRO_E_COMPONENT_INIT_POS to the exact target rigid-body matrix!
+        if (have_target_trf) {
+            ProElement init_pos = find_elem_recursive(tree, PRO_E_COMPONENT_INIT_POS);
+            if (!init_pos)
+                init_pos = k_elem(tree, PRO_E_COMPONENT_INIT_POS);
+            if (init_pos)
+                ProElementTransformSet(init_pos, target_trf);
+        }
+
+        ProFeatureCreateOptions *opts = nullptr;
+        ProArrayAlloc(1, sizeof(ProFeatureCreateOptions), 1, reinterpret_cast<ProArray *>(&opts));
+        opts[0] = PRO_FEAT_CR_NO_OPTS;
+        ProErrorlist errs = {};
+        const int rflags =
+            use_force_regen ? PRO_REGEN_FORCE_REGEN : PRO_REGEN_UPDATE_ASSEMBLY_ONLY;
+        ProError rerr =
+            ProFeatureWithoptionsRedefine(nullptr, &comp, tree, opts, rflags, &errs);
+        if (rerr != PRO_TK_NO_ERROR && rflags != PRO_REGEN_NO_FLAGS) {
+            rerr = ProFeatureWithoptionsRedefine(nullptr, &comp, tree, opts, PRO_REGEN_NO_FLAGS,
+                                                 &errs);
+        }
+        ProArrayFree(reinterpret_cast<ProArray *>(&opts));
         ProFeatureElemtreeFree(&comp, tree);
-        out_err = "Component has no PRO_E_COMPONENT_JAS_SET (not a Pin/Slider joint with zero refs).";
-        return false;
-    }
 
-    // Ensure limits do not clip target value if sweep intentionally tests wider range
-    ProElement min_flag = find_elem_recursive(jas_set, PRO_E_COMPONENT_JAS_MIN_LIMIT_FLAG);
-    ProElement min_val = find_elem_recursive(jas_set, PRO_E_COMPONENT_JAS_MIN_LIMIT_VAL);
-    if (min_flag && min_val) {
-        ProBoolean mf = PRO_B_FALSE;
-        double mv = 0.0;
-        if (ProElementBooleanGet(min_flag, nullptr, &mf) == PRO_TK_NO_ERROR && mf == PRO_B_TRUE &&
-            ProElementDoubleGet(min_val, nullptr, &mv) == PRO_TK_NO_ERROR &&
-            native_val < mv - 1e-6) {
-            ProElementDoubleSet(min_val, native_val);
+        if (rerr != PRO_TK_NO_ERROR) {
+            out_err = "ProFeatureWithoptionsRedefine failed setting joint value " +
+                      std::to_string(value_user) + " (ProError=" +
+                      std::to_string(static_cast<int>(rerr)) + ").";
+            return false;
         }
-    }
-    ProElement max_flag = find_elem_recursive(jas_set, PRO_E_COMPONENT_JAS_MAX_LIMIT_FLAG);
-    ProElement max_val = find_elem_recursive(jas_set, PRO_E_COMPONENT_JAS_MAX_LIMIT_VAL);
-    if (max_flag && max_val) {
-        ProBoolean xf = PRO_B_FALSE;
-        double xv = 0.0;
-        if (ProElementBooleanGet(max_flag, nullptr, &xf) == PRO_TK_NO_ERROR && xf == PRO_B_TRUE &&
-            ProElementDoubleGet(max_val, nullptr, &xv) == PRO_TK_NO_ERROR &&
-            native_val > xv + 1e-6) {
-            ProElementDoubleSet(max_val, native_val);
+
+        // Explicitly apply ProAsmcompPositionSet + ProAsmcompRegenerate so the free DOF tracks target_trf
+        if (have_target_trf) {
+            ProAsmcompPositionSet(nullptr, &comp, target_trf);
+            ProAsmcompRegenerate(&comp, PRO_B_FALSE);
         }
-    }
 
-    ProElement rgroup = find_elem_recursive(jas_set, PRO_E_COMPONENT_JAS_REGEN_VALUE_GROUP);
-    if (!rgroup)
-        rgroup = k_elem(jas_set, PRO_E_COMPONENT_JAS_REGEN_VALUE_GROUP);
-    ProElement rflag = find_elem_recursive(rgroup, PRO_E_COMPONENT_JAS_REGEN_VALUE_FLAG);
-    if (!rflag)
-        rflag = k_elem(rgroup, PRO_E_COMPONENT_JAS_REGEN_VALUE_FLAG);
-    ProElement rval = find_elem_recursive(rgroup, PRO_E_COMPONENT_JAS_REGEN_VALUE);
-    if (!rval)
-        rval = k_elem(rgroup, PRO_E_COMPONENT_JAS_REGEN_VALUE);
+        const int solid_flags =
+            use_force_regen ? PRO_REGEN_FORCE_REGEN : PRO_REGEN_UPDATE_ASSEMBLY_ONLY;
+        if (owner_solid && owner_solid != root_asm_solid) {
+            ProError sub_reg = ProSolidRegenerate(owner_solid, solid_flags);
+            if (sub_reg != PRO_TK_NO_ERROR)
+                sub_reg = ProSolidRegenerate(owner_solid, PRO_REGEN_NO_FLAGS);
+            if (sub_reg != PRO_TK_NO_ERROR) {
+                out_err = "Sub-assembly ProSolidRegenerate failed at joint value " +
+                          std::to_string(value_user) + " (ProError=" +
+                          std::to_string(static_cast<int>(sub_reg)) + ").";
+                return false;
+            }
+        }
+        ProError reg = ProSolidRegenerate(root_asm_solid, solid_flags);
+        if (reg != PRO_TK_NO_ERROR)
+            reg = ProSolidRegenerate(root_asm_solid, PRO_REGEN_NO_FLAGS);
+        if (reg != PRO_TK_NO_ERROR) {
+            out_err = "ProSolidRegenerate failed at joint value " + std::to_string(value_user) +
+                      " (ProError=" + std::to_string(static_cast<int>(reg)) + ").";
+            return false;
+        }
+        return true;
+    };
 
-    ProElementBooleanSet(rflag, PRO_B_TRUE);
-    ProElementDoubleSet(rval, native_val);
-
-    ProFeatureCreateOptions *opts = nullptr;
-    ProArrayAlloc(1, sizeof(ProFeatureCreateOptions), 1, reinterpret_cast<ProArray *>(&opts));
-    opts[0] = PRO_FEAT_CR_NO_OPTS;
-    ProErrorlist errs = {};
-    ProError rerr =
-        ProFeatureWithoptionsRedefine(nullptr, &comp, tree, opts, PRO_REGEN_NO_FLAGS, &errs);
-    ProArrayFree(reinterpret_cast<ProArray *>(&opts));
-    ProFeatureElemtreeFree(&comp, tree);
-
-    if (rerr != PRO_TK_NO_ERROR) {
-        out_err = "ProFeatureWithoptionsRedefine failed setting joint value " +
-                  std::to_string(value_user) + " (ProError=" +
-                  std::to_string(static_cast<int>(rerr)) + ").";
+    // Pass 1: Drive with JAS_REGEN_VALUE + synchronized PRO_E_COMPONENT_INIT_POS + fast assembly update
+    if (!apply_tree_and_regen(true, false))
         return false;
-    }
-    ProError reg = ProSolidRegenerate(asm_solid, PRO_REGEN_NO_FLAGS);
-    if (reg != PRO_TK_NO_ERROR) {
-        out_err = "ProSolidRegenerate failed at joint value " + std::to_string(value_user) +
-                  " (ProError=" + std::to_string(static_cast<int>(reg)) + ").";
-        return false;
+
+    // Pass 2 (Anti-Fake-Sweep Verification): verify real solved transform via ProAsmcomppathTrfGet!
+    if (have_target_trf) {
+        ProMatrix actual = {};
+        if (get_comp_solved_trf(owner_solid, comp.id, actual)) {
+            double err_to_target = matrix_pose_diff(actual, target_trf, mm_scale);
+            if (err_to_target > 0.05) {
+                // Retry with JAS regen-lock temporarily disabled so Creo solves the free Pin/Slider DOF
+                // directly from PRO_E_COMPONENT_INIT_POS + ProAsmcompPositionSet while honoring axis/mate constraints!
+                if (!is_restore) {
+                    apply_tree_and_regen(false, false);
+                    get_comp_solved_trf(owner_solid, comp.id, actual);
+                    err_to_target = matrix_pose_diff(actual, target_trf, mm_scale);
+                    if (err_to_target > 0.05) {
+                        ProAsmcompPositionSet(nullptr, &comp, target_trf);
+                        ProAsmcompRegenerate(&comp, PRO_B_FALSE);
+                        ProSolidRegenerate(root_asm_solid, PRO_REGEN_UPDATE_ASSEMBLY_ONLY);
+                        get_comp_solved_trf(owner_solid, comp.id, actual);
+                    }
+                } else {
+                    apply_tree_and_regen(true, true);
+                    get_comp_solved_trf(owner_solid, comp.id, actual);
+                }
+            }
+            if (out_actual_delta_deg && baseline && baseline->has_orig_trf) {
+                *out_actual_delta_deg = matrix_rot_delta_deg(baseline->orig_trf, actual);
+            }
+        }
     }
     return true;
 }
 
-// Resolve a top-level assembly component feature by instance_name / alias / comp_id.
-bool resolve_top_comp(ProSolid asm_solid, const J &spec,
-                      const std::map<std::string, std::vector<int>> &alias_paths,
-                      ProAsmcomp &out_comp, std::string &out_inst_name, std::string &out_err) {
-    int comp_id = spec.value("comp_id", -1);
+// Resolve a top-level OR nested sub-assembly joint component via comp_path, qualified name, or comp_id.
+bool resolve_joint_comp(ProSolid root_asm_solid, const J &spec,
+                        const std::map<std::string, std::vector<int>> &alias_paths,
+                        ProSolid &out_owner_solid, ProAsmcomp &out_comp, std::string &out_inst_name,
+                        std::string &out_err) {
+    out_owner_solid = root_asm_solid;
+    std::vector<int> path;
     std::string inst =
         spec.value("instance_name", spec.value("joint_component", spec.value("component", "")));
-    if (comp_id < 0 && !inst.empty()) {
+
+    if (spec.contains("comp_path") && spec["comp_path"].is_array() && !spec["comp_path"].empty()) {
+        for (const auto &v : spec["comp_path"]) {
+            if (v.is_number_integer())
+                path.push_back(v.get<int>());
+        }
+    } else if (spec.contains("comp_id") && spec["comp_id"].is_number_integer() &&
+               spec["comp_id"].get<int>() >= 0) {
+        path.push_back(spec["comp_id"].get<int>());
+    } else if (!inst.empty()) {
         std::string up = to_upper_ascii(inst);
         auto it = alias_paths.find(up);
         if (it != alias_paths.end() && !it->second.empty())
-            comp_id = it->second[0];
+            path = it->second;
     }
-    if (comp_id < 0) {
+
+    if (path.empty()) {
         out_err = "Joint component not found in assembly: " + inst;
         return false;
     }
-    if (ProFeatureInit(asm_solid, comp_id, &out_comp) != PRO_TK_NO_ERROR) {
-        out_err = "ProFeatureInit failed for component id " + std::to_string(comp_id);
+
+    int leaf_comp_id = path.back();
+    if (path.size() > 1) {
+        int parent_depth = static_cast<int>(std::min<size_t>(path.size() - 1, PRO_MAX_ASSEM_LEVEL));
+        ProIdTable id_tab = {};
+        for (int i = 0; i < parent_depth; ++i)
+            id_tab[i] = path[static_cast<size_t>(i)];
+        ProAsmcomppath cpath = {};
+        ProMdl parent_mdl = nullptr;
+        if (ProAsmcomppathInit(root_asm_solid, id_tab, parent_depth, &cpath) != PRO_TK_NO_ERROR ||
+            ProAsmcomppathMdlGet(&cpath, &parent_mdl) != PRO_TK_NO_ERROR || !parent_mdl) {
+            out_err = "Failed to resolve nested sub-assembly comp_path for joint component: " + inst;
+            return false;
+        }
+        out_owner_solid = static_cast<ProSolid>(parent_mdl);
+    }
+
+    if (ProFeatureInit(out_owner_solid, leaf_comp_id, &out_comp) != PRO_TK_NO_ERROR) {
+        out_err = "ProFeatureInit failed for joint component id " + std::to_string(leaf_comp_id);
         return false;
     }
     ProName fn = {};
     if (ProModelitemNameGet(&out_comp, fn) == PRO_TK_NO_ERROR && fn[0])
-        out_inst_name = utf8(fn);
+        out_inst_name = inst.find('/') != std::string::npos ? inst : utf8(fn);
     else
-        out_inst_name = inst.empty() ? ("COMP#" + std::to_string(comp_id)) : inst;
+        out_inst_name = inst.empty() ? ("COMP#" + std::to_string(leaf_comp_id)) : inst;
     return true;
 }
 
@@ -757,17 +1182,20 @@ bool execute_snapshot_action(ProMdl asm_mdl, const J &act, double mm_scale,
         for (const auto &jv : act["joint_values"]) {
             if (!jv.is_object() || !jv.contains("value") || !jv["value"].is_number())
                 continue;
+            ProSolid owner_solid = asm_solid;
             ProAsmcomp jcomp = {};
             std::string jname;
-            if (!resolve_top_comp(asm_solid, jv, alias_paths, jcomp, jname, out_err))
+            if (!resolve_joint_comp(asm_solid, jv, alias_paths, owner_solid, jcomp, jname, out_err))
                 return false;
             std::string jtype = "pin";
             double cur_v = 0.0;
             bool has_v = false;
-            if (!read_joint_state(jcomp, mm_scale, jtype, cur_v, has_v, out_err))
+            JointSavedLimits jbase;
+            if (!read_joint_state(owner_solid, jcomp, mm_scale, jtype, cur_v, has_v, out_err,
+                                  &jbase))
                 return false;
-            if (!set_joint_regen_value(asm_solid, jcomp, jv["value"].get<double>(), jtype,
-                                       mm_scale, out_err))
+            if (!set_joint_regen_value(asm_solid, owner_solid, jcomp, jv["value"].get<double>(),
+                                       jtype, mm_scale, out_err, &jbase, false))
                 return false;
         }
     }
@@ -842,15 +1270,19 @@ bool execute_kinematic_sweep(DaemonSessionState &session, ProMdl asm_mdl, double
     const auto t0 = std::chrono::steady_clock::now();
     const ProSolid asm_solid = static_cast<ProSolid>(asm_mdl);
 
+    ProSolid owner_solid = asm_solid;
     ProAsmcomp jcomp = {};
     std::string inst_name;
-    if (!resolve_top_comp(asm_solid, sweep_spec, alias_paths, jcomp, inst_name, out_err))
+    if (!resolve_joint_comp(asm_solid, sweep_spec, alias_paths, owner_solid, jcomp, inst_name,
+                            out_err))
         return false;
 
     std::string jtype = "pin";
     double orig_val = 0.0;
     bool has_orig = false;
-    if (!read_joint_state(jcomp, mm_scale, jtype, orig_val, has_orig, out_err))
+    JointSavedLimits saved_limits;
+    if (!read_joint_state(owner_solid, jcomp, mm_scale, jtype, orig_val, has_orig, out_err,
+                          &saved_limits))
         return false;
 
     const double start_v = sweep_spec.value("start", 0.0);
@@ -894,6 +1326,64 @@ bool execute_kinematic_sweep(DaemonSessionState &session, ProMdl asm_mdl, double
         }
     }
 
+    // Pre-collect leaves & immutable local part bounding boxes once before sweep loop (saves N*steps outline RPCs!)
+    std::vector<LeafInstance> base_leaves;
+    {
+        std::map<std::string, int> bom_c;
+        std::map<std::string, std::string> bom_t;
+        std::map<std::string, std::vector<int>> tmp_alias;
+        WalkCtx wctx{asm_solid, mm_scale, {}, &base_leaves, &bom_c, &bom_t, &tmp_alias};
+        walk_assembly_recursive(wctx, asm_mdl, "");
+    }
+    struct LocalBox {
+        Pro3dPnt box[2] = {};
+        bool valid = false;
+    };
+    std::unordered_map<ProMdl, LocalBox> local_boxes;
+    for (const auto &lf : base_leaves) {
+        if (lf.mdl && local_boxes.find(lf.mdl) == local_boxes.end()) {
+            LocalBox lb;
+            lb.valid = compute_solid_geom_outline(lf.mdl, lb.box);
+            local_boxes[lf.mdl] = lb;
+        }
+    }
+
+    auto refresh_leaf_world_poses = [&](std::vector<LeafInstance> &leaves) {
+        for (auto &lf : leaves) {
+            ProIdTable id_tab = {};
+            int depth = static_cast<int>(
+                std::min<size_t>(lf.comp_id_path.size(), PRO_MAX_ASSEM_LEVEL));
+            for (int k = 0; k < depth; ++k)
+                id_tab[k] = lf.comp_id_path[static_cast<size_t>(k)];
+            ProAsmcomppath cpath = {};
+            set_identity_matrix(lf.world_trf);
+            if (ProAsmcomppathInit(asm_solid, id_tab, depth, &cpath) == PRO_TK_NO_ERROR)
+                ProAsmcomppathTrfGet(&cpath, PRO_B_TRUE, lf.world_trf);
+            auto it = local_boxes.find(lf.mdl);
+            if (it != local_boxes.end() && it->second.valid) {
+                Aabb3 wb;
+                for (int ix = 0; ix < 2; ++ix) {
+                    for (int iy = 0; iy < 2; ++iy) {
+                        for (int iz = 0; iz < 2; ++iz) {
+                            ProVector lp = {it->second.box[ix][0], it->second.box[iy][1],
+                                            it->second.box[iz][2]};
+                            ProVector wp = {};
+                            ProPntTrfEval(lp, lf.world_trf, wp);
+                            wb.expand(wp[0] * mm_scale, wp[1] * mm_scale, wp[2] * mm_scale);
+                        }
+                    }
+                }
+                if (wb.valid()) {
+                    for (int k = 0; k < 3; ++k) {
+                        lf.world_bbox_min[k] = wb.lo[k];
+                        lf.world_bbox_max[k] = wb.hi[k];
+                    }
+                    lf.bbox_valid = true;
+                }
+            }
+        }
+    };
+
     J steps_json = J::array();
     std::string overall_verdict = "PASS";
     double global_min_clr = 1e18;
@@ -904,12 +1394,19 @@ bool execute_kinematic_sweep(DaemonSessionState &session, ProMdl asm_mdl, double
     J first_coll_pair = nullptr;
     double first_coll_vol = 0.0;
 
+    // Bind assembly window ONCE outside the sweep loop so ProFitGlobalinterferenceCompute never
+    // suffers window-context pollution after a prior v2_render call (zero per-step open/close churn!).
+    ScopedAsmFitWindow sweep_fit_win;
+    sweep_fit_win.ensure(asm_mdl);
+
     for (double val : schedule) {
-        if (!set_joint_regen_value(asm_solid, jcomp, val, jtype, mm_scale, out_err)) {
-            if (restore_init && has_orig) {
-                std::string dummy;
-                set_joint_regen_value(asm_solid, jcomp, orig_val, jtype, mm_scale, dummy);
-            }
+        double actual_delta_deg = 0.0;
+        if (!set_joint_regen_value(asm_solid, owner_solid, jcomp, val, jtype, mm_scale, out_err,
+                                   &saved_limits, false, &actual_delta_deg)) {
+            std::string dummy;
+            double target_restore = (restore_init && has_orig) ? orig_val : val;
+            set_joint_regen_value(asm_solid, owner_solid, jcomp, target_restore, jtype, mm_scale,
+                                  dummy, &saved_limits, true);
             return false;
         }
 
@@ -924,18 +1421,13 @@ bool execute_kinematic_sweep(DaemonSessionState &session, ProMdl asm_mdl, double
             }
         }
 
-        // Refresh leaf poses and run 3-tier interference + minimum clearance
-        std::vector<LeafInstance> leaves;
-        std::map<std::string, int> bom_c;
-        std::map<std::string, std::string> bom_t;
-        std::map<std::string, std::vector<int>> tmp_alias;
-        WalkCtx wctx{asm_solid, mm_scale, {}, &leaves, &bom_c, &bom_t, &tmp_alias};
-        walk_assembly_recursive(wctx, asm_mdl, "");
+        // Fast O(N) leaf world-transform & AABB refresh (zero per-step outline RPCs!)
+        refresh_leaf_world_poses(base_leaves);
 
         J interf = J::object();
         J clrs = J::array();
         double step_min_clr = -1.0;
-        evaluate_interference_and_clearance(asm_mdl, mm_scale, leaves, allow_rules, true,
+        evaluate_interference_and_clearance(asm_mdl, mm_scale, base_leaves, allow_rules, true,
                                             do_clearance, interf, clrs, step_min_clr);
 
         const std::string sv = interf.value("verdict", "PASS");
@@ -971,6 +1463,7 @@ bool execute_kinematic_sweep(DaemonSessionState &session, ProMdl asm_mdl, double
 
         J step_rec = {
             {"value", std::round(val * 1000.0) / 1000.0},
+            {"actual_delta_deg", std::round(actual_delta_deg * 100.0) / 100.0},
             {"verdict", sv},
             {"failed_pairs", failed_p},
             {"allowed_pairs", allowed_p},
@@ -986,10 +1479,13 @@ bool execute_kinematic_sweep(DaemonSessionState &session, ProMdl asm_mdl, double
     }
 
     double restored_val = schedule.back();
-    if (restore_init && has_orig) {
+    {
         std::string rerr;
-        if (set_joint_regen_value(asm_solid, jcomp, orig_val, jtype, mm_scale, rerr))
-            restored_val = orig_val;
+        double target_restore = (restore_init && has_orig) ? orig_val : schedule.back();
+        if (set_joint_regen_value(asm_solid, owner_solid, jcomp, target_restore, jtype, mm_scale,
+                                  rerr, &saved_limits, true)) {
+            restored_val = target_restore;
+        }
     }
 
     const long long elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(

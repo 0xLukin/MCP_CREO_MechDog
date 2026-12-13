@@ -444,7 +444,7 @@ class MultiBackendMediaAnalyzer(MediaAnalysisPort):
         if not vids:
             return []
         if progress_cb:
-            progress_cb("extracting_frames", 0.72)
+            progress_cb("extracting_frames", 0.85)
         out_dir = (Path(req.workspace_root) if req.workspace_root else Path.cwd()) / ".creo_v2" / "ingest" / "keyframes"
         paths: list[str] = []
         for vp in vids:
@@ -455,9 +455,11 @@ class MultiBackendMediaAnalyzer(MediaAnalysisPort):
         if not req.raw_payload:
             raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "backend='paste' 必须提供 raw_payload。", stage="reverse", guide_topic="astra_prompt")
         if progress_cb:
-            progress_cb("validating", 0.35)
+            progress_cb("validating", 0.65)
         draft, raw_obj = parse_untrusted_payload(req.raw_payload)
         kfs = self._maybe_extract_keyframes(req, draft, progress_cb)
+        if progress_cb:
+            progress_cb("done", 1.0)
         return RawMediaOutput(status="ok", backend_used="paste", draft=draft, raw_json=raw_obj, audio_track_analyzed=draft.audio_track_analyzed, ortho_keyframes=kfs)
 
     def _analyze_codex(self, req: MediaAnalysisRequest, *, allow_fallback: bool, progress_cb: ProgressCallback | None) -> RawMediaOutput:
@@ -483,7 +485,7 @@ class MultiBackendMediaAnalyzer(MediaAnalysisPort):
         ws_root = Path(req.workspace_root) if req.workspace_root else Path.cwd()
         with ReadOnlyStagingArea(ws_root) as staging:
             if progress_cb:
-                progress_cb("staging", 0.15)
+                progress_cb("staging", 0.20)
             mflags: list[str] = []
             for idx, mpath in enumerate(validated):
                 sp, _ = staging.stage_media(mpath, idx)
@@ -499,7 +501,7 @@ class MultiBackendMediaAnalyzer(MediaAnalysisPort):
                 *mflags, "-",
             ]
             if progress_cb:
-                progress_cb("analyzing", 0.30)
+                progress_cb("analyzing", 0.45)
 
             job = _ProcessTreeGuard()
             proc: subprocess.Popen[str] | None = None
@@ -522,6 +524,8 @@ class MultiBackendMediaAnalyzer(MediaAnalysisPort):
                 is_rollout = any(tok in snip.lower() for tok in ("model", "not found", "rollout", "access", "403", "404", "67375", "permission"))
                 return _fail_or_fb("MODEL_ROLLOUT_UNAVAILABLE" if is_rollout else "CODEX_OUTPUT_INVALID", f"codex exec 失败 (code={proc.returncode if proc else -1}): {snip}")
 
+            if progress_cb:
+                progress_cb("validating", 0.70)
             raw_text = out_f.read_text(encoding="utf-8") if out_f.exists() else stdout_t
             try:
                 draft, raw_obj = parse_untrusted_payload(raw_text)
@@ -531,6 +535,8 @@ class MultiBackendMediaAnalyzer(MediaAnalysisPort):
                 raise
 
         kfs = self._maybe_extract_keyframes(req, draft, progress_cb)
+        if progress_cb:
+            progress_cb("done", 1.0)
         return RawMediaOutput(
             status="ok", backend_used="codex_cli", draft=draft, raw_json=raw_obj,
             audio_track_analyzed=draft.audio_track_analyzed if has_vid else False, ortho_keyframes=kfs,
@@ -554,10 +560,14 @@ class MultiBackendMediaAnalyzer(MediaAnalysisPort):
                 frame_paths.extend(f.path for f in extract_ortho_keyframes(vp, out_dir, max_frames=6))
 
         if progress_cb:
-            progress_cb("analyzing", 0.55)
+            progress_cb("analyzing", 0.45)
         raw_text = self._api_caller(req, frame_paths)[0] if self._api_caller else self._invoke_openai_frames(api_key, req, frame_paths)
+        if progress_cb:
+            progress_cb("validating", 0.75)
         draft, raw_obj = parse_untrusted_payload(raw_text)
         honest = draft.model_copy(update={"audio_track_analyzed": False})
+        if progress_cb:
+            progress_cb("done", 1.0)
         return RawMediaOutput(
             status="ok", backend_used="api", draft=honest,
             raw_json={**raw_obj, "audio_track_analyzed": False}, audio_track_analyzed=False,

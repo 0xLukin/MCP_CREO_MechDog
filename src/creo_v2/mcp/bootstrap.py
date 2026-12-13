@@ -11,6 +11,7 @@ from typing import Any
 from creo_v2.adapters.native_pipe import NativePipeCreoEngine
 from creo_v2.adapters.workspace import LocalWorkspaceStore
 from creo_v2.application import (
+    DEFAULT_BACKGROUND_TIMEOUT_SECONDS,
     DEFAULT_SYNC_BUDGET_SECONDS,
     AssembleService,
     DfmService,
@@ -96,6 +97,7 @@ def build_container(
     reverse_engine: ReverseEnginePort | None = None,
     heatmap_renderer: DfmHeatmapPort | None = None,
     sync_budget_s: float = DEFAULT_SYNC_BUDGET_SECONDS,
+    native_timeout_s: float = DEFAULT_BACKGROUND_TIMEOUT_SECONDS,
     load_reverse_ext: bool = True,
 ) -> AppContainer:
     """Assemble all v2 layers using strict Dependency Inversion."""
@@ -112,7 +114,10 @@ def build_container(
         if heatmap_renderer is not None
         else (_try_load_heatmap_renderer() if load_reverse_ext else None)
     )
-    jobs = JobManager(default_sync_budget_s=sync_budget_s)
+    jobs = JobManager(
+        default_sync_budget_s=sync_budget_s,
+        default_background_timeout_s=native_timeout_s,
+    )
     render_svc = RenderService(wired_engine, wired_store)
     dfm_svc = DfmService(wired_engine, wired_store, wired_heatmap)
     return AppContainer(
@@ -124,8 +129,12 @@ def build_container(
         jobs=jobs,
         inspect_svc=InspectService(wired_engine, wired_store),
         render_svc=render_svc,
-        model_tx_svc=ModelTxService(wired_engine, wired_store, jobs, sync_budget_s=sync_budget_s),
-        assemble_svc=AssembleService(wired_engine, wired_store, jobs, sync_budget_s=sync_budget_s),
+        model_tx_svc=ModelTxService(
+            wired_engine, wired_store, jobs, sync_budget_s=sync_budget_s, native_timeout_s=native_timeout_s
+        ),
+        assemble_svc=AssembleService(
+            wired_engine, wired_store, jobs, sync_budget_s=sync_budget_s, native_timeout_s=native_timeout_s
+        ),
         dfm_svc=dfm_svc,
         export_svc=ExportService(wired_engine, wired_store, dfm_svc=dfm_svc, render_svc=render_svc),
         recover_svc=RecoverService(wired_engine, wired_store),

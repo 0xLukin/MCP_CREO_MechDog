@@ -263,6 +263,8 @@ int feature_id(const J &ref) {
     if (ref.is_number_integer())
         return ref.get<int>();
     std::string label = ref.get<std::string>();
+    if (!label.empty() && label[0] == '@')
+        label = label.substr(1);
     // Some public clients stringify the integer branch of str|int anyOf
     // (BUG-073); digit-only strings cannot be feature labels, so normalize
     // them to feature IDs like the Python-side LoftOp contract does.
@@ -281,6 +283,35 @@ int feature_id(const J &ref) {
     if (feature_tombstones.contains(label))
         throw std::runtime_error("Feature label '" + label +
                                  "' is a tombstone of a deleted feature and cannot be referenced");
+    // Cross-transaction lookup: resolve live Creo feature name directly on active `board`
+    if (board) {
+        struct LiveFeatNameScan {
+            std::string want_up;
+            int found_id = -1;
+        } scan;
+        scan.want_up = label;
+        std::transform(scan.want_up.begin(), scan.want_up.end(), scan.want_up.begin(),
+                       [](unsigned char c) { return (char)std::toupper(c); });
+        auto cb = [](ProFeature *f, ProError st, ProAppData d) -> ProError {
+            if (st != PRO_TK_NO_ERROR)
+                return PRO_TK_NO_ERROR;
+            auto *p = static_cast<LiveFeatNameScan *>(d);
+            ProName pn = {};
+            if (ProModelitemNameGet(f, pn) == PRO_TK_NO_ERROR && pn[0]) {
+                std::string s = utf8(pn);
+                std::transform(s.begin(), s.end(), s.begin(),
+                               [](unsigned char c) { return (char)std::toupper(c); });
+                if (s == p->want_up) {
+                    p->found_id = f->id;
+                    return PRO_TK_USER_ABORT;
+                }
+            }
+            return PRO_TK_NO_ERROR;
+        };
+        ProSolidFeatVisit((ProSolid)board, cb, nullptr, &scan);
+        if (scan.found_id >= 0)
+            return scan.found_id;
+    }
     std::string known;
     int count = 0;
     for (auto it = aliases.begin(); it != aliases.end() && count < 10; ++it, ++count)
@@ -288,7 +319,7 @@ int feature_id(const J &ref) {
     throw std::runtime_error(
         "Unknown feature label: " + label +
         (known.empty() ? "; this model has no registered aliases; reference features by "
-                         "numeric ID from inspect_model(features)"
+                         "numeric ID or exact Creo feature name from inspect_model(tree)"
                        : "; available labels: " + known + (aliases.size() > 10 ? ", ..." : "")));
 }
 ProFeature feature(const J &ref) {

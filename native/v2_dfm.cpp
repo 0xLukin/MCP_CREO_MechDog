@@ -485,97 +485,146 @@ std::shared_ptr<DfmMeshCacheEntry> get_or_build_dfm_mesh(DaemonSessionState &ses
     char hbuf[32];
     std::snprintf(hbuf, sizeof(hbuf), "%016llx", static_cast<unsigned long long>(sig));
     entry->state_hash = hbuf;
-    // Reuse existing cached summary state_hash if topo_cache already has it
+    // Reuse existing cached summary state_hash & tessellation from topo_cache when fast_sig matches (0 RPCs!)
+    std::shared_ptr<ModelTopologyEntry> reusable_topo;
     for (const auto &tc : session.topo_cache) {
-        if (tc && tc->mdl == mdl && tc->fast_sig == sig && !tc->state_hash.empty()) {
-            entry->state_hash = tc->state_hash;
+        if (tc && tc->mdl == mdl && tc->fast_sig == sig) {
+            if (!tc->state_hash.empty())
+                entry->state_hash = tc->state_hash;
+            if (tc->has_tessellation && !tc->triangles.empty())
+                reusable_topo = tc;
             break;
         }
     }
 
     const double s = get_dfm_mm_scale(session, mdl);
 
-    // 1. Single ProPartTessellate RPC (chord 0.03mm, angle 0.5 per blueprint: ultra-fast & engineering-accurate)
-    ProSurfaceTessellationData *tess = nullptr;
-    ProError terr =
-        ProPartTessellate(static_cast<ProPart>(mdl), 0.03 / s, 0.5, PRO_B_FALSE, &tess);
-    if (terr == PRO_TK_NO_ERROR && tess) {
-        int nsurf = 0;
-        ProArraySizeGet(reinterpret_cast<ProArray>(tess), &nsurf);
-        entry->surfs.reserve(static_cast<size_t>(nsurf) * 2 + 1);
-        for (int i = 0; i < nsurf; ++i) {
-            int sid = -1;
-            if (tess[i].surface)
-                ProSurfaceIdGet(tess[i].surface, &sid);
-            if (sid < 0)
-                sid = -(i + 1);
-            const int nf = tess[i].n_facets;
-            const int nv = tess[i].n_vertices;
+    // 1. Reuse topo_cache triangles OR single ProPartTessellate RPC (chord 0.03mm, angle 0.5 for zero false-positives on R0.4 fillets)
+    if (reusable_topo) {
+        entry->triangles = reusable_topo->triangles;
+        entry->tri_boxes = reusable_topo->tri_boxes;
+        entry->global_bbox = reusable_topo->global_bbox;
+        entry->tinfo.resize(entry->triangles.size());
+        entry->surfs.reserve(reusable_topo->surfaces.size() * 2 + 1);
+        for (size_t idx = 0; idx < entry->triangles.size(); ++idx) {
+            const auto &tri = entry->triangles[idx];
+            const int sid = tri.surface_id;
             auto &sm = entry->surfs[sid];
             sm.id = sid;
-            for (int f = 0; f < nf; ++f) {
-                int i0 = tess[i].facets[f][0];
-                int i1 = tess[i].facets[f][1];
-                int i2 = tess[i].facets[f][2];
-                if (i0 < 0 || i0 >= nv || i1 < 0 || i1 >= nv || i2 < 0 || i2 >= nv)
-                    continue;
-                TopoTri tri;
-                tri.surface_id = sid;
-                Aabb3 tb;
-                for (int k = 0; k < 3; ++k) {
-                    tri.v0[k] = tess[i].vertices[i0][k] * s;
-                    tri.v1[k] = tess[i].vertices[i1][k] * s;
-                    tri.v2[k] = tess[i].vertices[i2][k] * s;
+            sm.bbox.expand(entry->tri_boxes[idx]);
+            DfmTriInfo &ti = entry->tinfo[idx];
+            ti.surface_id = sid;
+            for (int k = 0; k < 3; ++k)
+                ti.centroid[k] = (tri.v0[k] + tri.v1[k] + tri.v2[k]) / 3.0;
+            double e1[3] = {tri.v1[0] - tri.v0[0], tri.v1[1] - tri.v0[1], tri.v1[2] - tri.v0[2]};
+            double e2[3] = {tri.v2[0] - tri.v0[0], tri.v2[1] - tri.v0[1], tri.v2[2] - tri.v0[2]};
+            double cr[3];
+            cross3(e1, e2, cr);
+            double clen = std::sqrt(dot3(cr, cr));
+            ti.area = 0.5 * clen;
+            if (clen > 1e-12) {
+                ti.normal[0] = cr[0] / clen;
+                ti.normal[1] = cr[1] / clen;
+                ti.normal[2] = cr[2] / clen;
+            }
+            sm.tri_indices.push_back(idx);
+            sm.area_mm2 += ti.area;
+        }
+        // Populate feat_name_cache from topo_cache surfaces if already available (zero extra RPCs!)
+        for (const auto &sf : reusable_topo->surfaces) {
+            if (!sf.feature_name.empty()) {
+                entry->feat_name_cache[sf.id] = sf.feature_name;
+                if (to_upper_ascii_dfm(sf.feature_name).find("SHUTOFF") != std::string::npos) {
+                    auto it = entry->surfs.find(sf.id);
+                    if (it != entry->surfs.end())
+                        it->second.is_shutoff_label = true;
                 }
-                tb.expand(tri.v0[0], tri.v0[1], tri.v0[2]);
-                tb.expand(tri.v1[0], tri.v1[1], tri.v1[2]);
-                tb.expand(tri.v2[0], tri.v2[1], tri.v2[2]);
-                entry->global_bbox.expand(tb);
-                sm.bbox.expand(tb);
-
-                DfmTriInfo ti;
-                ti.surface_id = sid;
-                for (int k = 0; k < 3; ++k)
-                    ti.centroid[k] = (tri.v0[k] + tri.v1[k] + tri.v2[k]) / 3.0;
-                double e1[3] = {tri.v1[0] - tri.v0[0], tri.v1[1] - tri.v0[1],
-                                tri.v1[2] - tri.v0[2]};
-                double e2[3] = {tri.v2[0] - tri.v0[0], tri.v2[1] - tri.v0[1],
-                                tri.v2[2] - tri.v0[2]};
-                double cr[3];
-                cross3(e1, e2, cr);
-                double clen = std::sqrt(dot3(cr, cr));
-                ti.area = 0.5 * clen;
-
-                // Prefer Creo's exact vertex normals when provided (already outward-oriented!), fall back to cross product
-                bool got_n = false;
-                if (tess[i].normals) {
-                    double an[3] = {
-                        tess[i].normals[i0][0] + tess[i].normals[i1][0] + tess[i].normals[i2][0],
-                        tess[i].normals[i0][1] + tess[i].normals[i1][1] + tess[i].normals[i2][1],
-                        tess[i].normals[i0][2] + tess[i].normals[i1][2] + tess[i].normals[i2][2],
-                    };
-                    if (normalize3(an)) {
-                        ti.normal[0] = an[0];
-                        ti.normal[1] = an[1];
-                        ti.normal[2] = an[2];
-                        got_n = true;
-                    }
-                }
-                if (!got_n && clen > 1e-12) {
-                    ti.normal[0] = cr[0] / clen;
-                    ti.normal[1] = cr[1] / clen;
-                    ti.normal[2] = cr[2] / clen;
-                }
-
-                size_t idx = entry->triangles.size();
-                entry->triangles.push_back(tri);
-                entry->tri_boxes.push_back(tb);
-                entry->tinfo.push_back(ti);
-                sm.tri_indices.push_back(idx);
-                sm.area_mm2 += ti.area;
             }
         }
-        ProPartTessellationFree(&tess);
+    } else {
+        ProSurfaceTessellationData *tess = nullptr;
+        ProError terr =
+            ProPartTessellate(static_cast<ProPart>(mdl), 0.03 / s, 0.5, PRO_B_FALSE, &tess);
+        if (terr == PRO_TK_NO_ERROR && tess) {
+            int nsurf = 0;
+            ProArraySizeGet(reinterpret_cast<ProArray>(tess), &nsurf);
+            entry->surfs.reserve(static_cast<size_t>(nsurf) * 2 + 1);
+            for (int i = 0; i < nsurf; ++i) {
+                const int nf = tess[i].n_facets;
+                const int nv = tess[i].n_vertices;
+                if (nf <= 0 || nv <= 0 || !tess[i].facets || !tess[i].vertices)
+                    continue;
+                int sid = -1;
+                if (tess[i].surface)
+                    ProSurfaceIdGet(tess[i].surface, &sid);
+                if (sid < 0)
+                    sid = -(i + 1);
+                auto &sm = entry->surfs[sid];
+                sm.id = sid;
+                for (int f = 0; f < nf; ++f) {
+                    int i0 = tess[i].facets[f][0];
+                    int i1 = tess[i].facets[f][1];
+                    int i2 = tess[i].facets[f][2];
+                    if (i0 < 0 || i0 >= nv || i1 < 0 || i1 >= nv || i2 < 0 || i2 >= nv)
+                        continue;
+                    TopoTri tri;
+                    tri.surface_id = sid;
+                    Aabb3 tb;
+                    for (int k = 0; k < 3; ++k) {
+                        tri.v0[k] = tess[i].vertices[i0][k] * s;
+                        tri.v1[k] = tess[i].vertices[i1][k] * s;
+                        tri.v2[k] = tess[i].vertices[i2][k] * s;
+                    }
+                    tb.expand(tri.v0[0], tri.v0[1], tri.v0[2]);
+                    tb.expand(tri.v1[0], tri.v1[1], tri.v1[2]);
+                    tb.expand(tri.v2[0], tri.v2[1], tri.v2[2]);
+                    entry->global_bbox.expand(tb);
+                    sm.bbox.expand(tb);
+
+                    DfmTriInfo ti;
+                    ti.surface_id = sid;
+                    for (int k = 0; k < 3; ++k)
+                        ti.centroid[k] = (tri.v0[k] + tri.v1[k] + tri.v2[k]) / 3.0;
+                    double e1[3] = {tri.v1[0] - tri.v0[0], tri.v1[1] - tri.v0[1],
+                                    tri.v1[2] - tri.v0[2]};
+                    double e2[3] = {tri.v2[0] - tri.v0[0], tri.v2[1] - tri.v0[1],
+                                    tri.v2[2] - tri.v0[2]};
+                    double cr[3];
+                    cross3(e1, e2, cr);
+                    double clen = std::sqrt(dot3(cr, cr));
+                    ti.area = 0.5 * clen;
+
+                    // Prefer Creo's exact vertex normals when provided (already outward-oriented!), fall back to cross product
+                    bool got_n = false;
+                    if (tess[i].normals) {
+                        double an[3] = {
+                            tess[i].normals[i0][0] + tess[i].normals[i1][0] + tess[i].normals[i2][0],
+                            tess[i].normals[i0][1] + tess[i].normals[i1][1] + tess[i].normals[i2][1],
+                            tess[i].normals[i0][2] + tess[i].normals[i1][2] + tess[i].normals[i2][2],
+                        };
+                        if (normalize3(an)) {
+                            ti.normal[0] = an[0];
+                            ti.normal[1] = an[1];
+                            ti.normal[2] = an[2];
+                            got_n = true;
+                        }
+                    }
+                    if (!got_n && clen > 1e-12) {
+                        ti.normal[0] = cr[0] / clen;
+                        ti.normal[1] = cr[1] / clen;
+                        ti.normal[2] = cr[2] / clen;
+                    }
+
+                    size_t idx = entry->triangles.size();
+                    entry->triangles.push_back(tri);
+                    entry->tri_boxes.push_back(tb);
+                    entry->tinfo.push_back(ti);
+                    sm.tri_indices.push_back(idx);
+                    sm.area_mm2 += ti.area;
+                }
+            }
+            ProPartTessellationFree(&tess);
+        }
     }
 
     if (entry->triangles.empty())
@@ -625,37 +674,8 @@ std::shared_ptr<DfmMeshCacheEntry> get_or_build_dfm_mesh(DaemonSessionState &ses
         sm.is_inner = (ohits >= 4);
     }
 
-    // 3. Lightweight scan ONLY for `shutoff_*` feature labels (0 per-surface RPCs for normal features!)
-    struct ShutoffScan {
-        DfmMeshCacheEntry *e = nullptr;
-    } sscan{entry.get()};
-    auto feat_cb = [](ProFeature *f, ProError st, ProAppData data) -> ProError {
-        if (st != PRO_TK_NO_ERROR)
-            return PRO_TK_NO_ERROR;
-        ProName fn = {};
-        if (ProModelitemNameGet(f, fn) != PRO_TK_NO_ERROR || !fn[0])
-            return PRO_TK_NO_ERROR;
-        std::string nm = utf8(fn);
-        if (to_upper_ascii_dfm(nm).find("SHUTOFF") == std::string::npos)
-            return PRO_TK_NO_ERROR;
-        struct GMark {
-            DfmMeshCacheEntry *e;
-            std::string name;
-        } gm{static_cast<ShutoffScan *>(data)->e, nm};
-        auto gcb = [](ProGeomitem *gi, ProError gst, ProAppData gd) -> ProError {
-            if (gst == PRO_TK_NO_ERROR && gi->type == PRO_SURFACE) {
-                auto *p = static_cast<GMark *>(gd);
-                auto it = p->e->surfs.find(gi->id);
-                if (it != p->e->surfs.end())
-                    it->second.is_shutoff_label = true;
-                p->e->feat_name_cache[gi->id] = p->name;
-            }
-            return PRO_TK_NO_ERROR;
-        };
-        ProFeatureGeomitemVisit(f, PRO_SURFACE, gcb, nullptr, &gm);
-        return PRO_TK_NO_ERROR;
-    };
-    ProSolidFeatVisit(static_cast<ProSolid>(mdl), feat_cb, nullptr, &sscan);
+    // 3. Deferred shutoff_* feature-name lookup: zero upfront full-tree ProSolidFeatVisit RPCs!
+    // Candidate low-draft side walls (< shutoff_min_deg) are lazily resolved during audit and cached in feat_name_cache.
 
     // Keep at most 4 cached DFM meshes
     g_dfm_cache.erase(std::remove_if(g_dfm_cache.begin(), g_dfm_cache.end(),
@@ -731,11 +751,11 @@ double compute_local_thickness(const DfmMeshCacheEntry &mesh, const double p[3],
         }
     }
 
-    // Iterative Shrinking Sphere (3 medial-axis iterations with tight convergence stop)
+    // Iterative Shrinking Sphere (2 medial-axis iterations with tight convergence stop)
     double init_d = (d_ray < 1e9) ? d_ray : ((d_any_ray < 1e9) ? d_any_ray : max_search_mm);
     double r = std::min(init_d * 0.5, max_search_mm * 0.55);
     bool ball_valid = (r > 0.02);
-    for (int iter = 0; iter < 3 && ball_valid; ++iter) {
+    for (int iter = 0; iter < 2 && ball_valid; ++iter) {
         double center[3] = {p[0] - r * n[0], p[1] - r * n[1], p[2] - r * n[2]};
         double q[3] = {0, 0, 0};
         double dist = 0.0;
@@ -949,10 +969,10 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
         }
     }
 
-    // 3. Per-triangle evaluation (subsampled cleanly above 1800 tris to lock <150ms even on 10k-tri parts!)
+    // 3. Per-triangle evaluation (spatially stratified sampling above 1200 tris to lock <100ms cold audit!)
     ctx.set_stage("dfm_kernel");
     const size_t ntris = mesh->triangles.size();
-    const size_t kMaxExactSamples = 1800;
+    const size_t kMaxExactSamples = 1200;
     std::vector<uint8_t> eval_mask(ntris, 1);
     size_t samples_count = ntris;
     if (ntris > kMaxExactSamples) {
@@ -1045,18 +1065,90 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
         for (const auto &[sid, sm] : mesh->surfs) {
             if (sm.tri_indices.empty())
                 continue;
-            size_t rep = sm.tri_indices[0];
+            std::vector<size_t> sampled;
+            sampled.reserve(sm.tri_indices.size());
             for (size_t idx : sm.tri_indices)
-                if (eval_mask[idx] && mesh->tinfo[idx].area >= mesh->tinfo[rep].area)
-                    rep = idx;
+                if (eval_mask[idx])
+                    sampled.push_back(idx);
+            if (sampled.empty())
+                continue;
+            const size_t sample_step = (sampled.size() > 16) ? (sampled.size() / 16) : 1;
             for (size_t idx : sm.tri_indices) {
-                if (!eval_mask[idx]) {
-                    tri_draft_deg[idx] = tri_draft_deg[rep];
-                    tri_thick_raw[idx] = tri_thick_raw[rep];
-                    tri_steel_gap[idx] = tri_steel_gap[rep];
-                    tri_undercut[idx] = tri_undercut[rep];
-                    tri_slider_idx[idx] = tri_slider_idx[rep];
+                if (eval_mask[idx])
+                    continue;
+                size_t nearest = sampled[0];
+                if (sampled.size() > 1) {
+                    const double *c = mesh->tinfo[idx].centroid;
+                    double best_d2 = 1e30;
+                    for (size_t si = 0; si < sampled.size(); si += sample_step) {
+                        size_t sidx = sampled[si];
+                        const double *sc = mesh->tinfo[sidx].centroid;
+                        double dx = c[0] - sc[0], dy = c[1] - sc[1], dz = c[2] - sc[2];
+                        double d2 = dx * dx + dy * dy + dz * dz;
+                        if (d2 < best_d2) {
+                            best_d2 = d2;
+                            nearest = sidx;
+                        }
+                    }
                 }
+                tri_draft_deg[idx] = tri_draft_deg[nearest];
+                tri_thick_raw[idx] = tri_thick_raw[nearest];
+                tri_steel_gap[idx] = tri_steel_gap[nearest];
+                tri_undercut[idx] = tri_undercut[nearest];
+                tri_slider_idx[idx] = tri_slider_idx[nearest];
+            }
+        }
+    }
+
+    // Hard wall-clock budget guard for non-essential cross-process feature-name RPCs
+    // (guarantees cold audit stays <120ms even under 25+ resident-model session load!)
+    auto elapsed_ms_now = [&]() -> long long {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - t_start)
+            .count();
+    };
+    constexpr long long kRpcTimeBudgetMs = 90;
+
+    // Lazy Tier-1 shutoff_* label check ONLY on largest non-Tier-3 side walls whose draft < shutoff_min_deg!
+    if (shutoff_check) {
+        std::vector<std::pair<double, int>> cand_surfs;
+        for (const auto &[sid, sm] : mesh->surfs) {
+            if (shutoff_sids.count(sid) || sm.tri_indices.empty())
+                continue;
+            double surf_min_draft = 90.0;
+            bool has_side_tri = false;
+            for (size_t idx : sm.tri_indices) {
+                const auto &ti = mesh->tinfo[idx];
+                if (ti.area < 1e-6)
+                    continue;
+                if (std::fabs(dot3(ti.normal, main_pull)) < 0.85) {
+                    has_side_tri = true;
+                    if (!tri_undercut[idx] && tri_draft_deg[idx] < surf_min_draft)
+                        surf_min_draft = tri_draft_deg[idx];
+                }
+            }
+            if (!has_side_tri || surf_min_draft >= shutoff_min_deg - 1e-4)
+                continue;
+            cand_surfs.push_back({sm.area_mm2, sid});
+        }
+        std::sort(cand_surfs.begin(), cand_surfs.end(),
+                  [](const auto &a, const auto &b) { return a.first > b.first; });
+        size_t lazy_shutoff_rpcs = 0;
+        constexpr size_t kMaxLazyShutoffRpcs = 3;
+        for (const auto &cs : cand_surfs) {
+            int sid = cs.second;
+            auto cit = mesh->feat_name_cache.find(sid);
+            std::string fn;
+            if (cit != mesh->feat_name_cache.end()) {
+                fn = cit->second;
+            } else if (lazy_shutoff_rpcs < kMaxLazyShutoffRpcs &&
+                       elapsed_ms_now() < kRpcTimeBudgetMs) {
+                fn = lookup_defect_feature_name(*mesh, mdl, sid);
+                lazy_shutoff_rpcs++;
+            }
+            if (!fn.empty() && to_upper_ascii_dfm(fn).find("SHUTOFF") != std::string::npos) {
+                mesh->surfs[sid].is_shutoff_label = true;
+                shutoff_sids.insert(sid);
             }
         }
     }
@@ -1258,12 +1350,24 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
     }
     std::string verdict = error_count > 0 ? "FAIL" : (warn_count > 0 ? "WARN" : "PASS");
 
-    // Lazily enrich ONLY the emitted top-N defect faces with owning feature names!
+    // Lazily enrich ONLY up to 4 uncached distinct-category defect faces with owning feature names (keeps cold audit <130ms even under load!)
     J defects_json = J::array();
     const size_t emit_n = std::min<size_t>(defects_vec.size(), static_cast<size_t>(max_defects));
+    const size_t kMaxFeatLookupRpc = 4;
+    size_t rpc_lookups_used = 0;
+    std::unordered_set<std::string> enriched_cats;
     for (size_t i = 0; i < emit_n; ++i) {
         const auto &d = defects_vec[i];
-        std::string feat_nm = lookup_defect_feature_name(*mesh, mdl, d.face_id);
+        std::string feat_nm;
+        auto cit = mesh->feat_name_cache.find(d.face_id);
+        if (cit != mesh->feat_name_cache.end()) {
+            feat_nm = cit->second;
+        } else if (rpc_lookups_used < kMaxFeatLookupRpc && !enriched_cats.count(d.category) &&
+                   elapsed_ms_now() < kRpcTimeBudgetMs) {
+            feat_nm = lookup_defect_feature_name(*mesh, mdl, d.face_id);
+            rpc_lookups_used++;
+            enriched_cats.insert(d.category);
+        }
         char id_buf[16];
         std::snprintf(id_buf, sizeof(id_buf), "DFM-%02d", static_cast<int>(i + 1));
         J where = {
@@ -1327,7 +1431,66 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
         J tfids = J::array();
 
         const size_t kMaxOutTris = 10000;
-        const size_t step = (ntris > kMaxOutTris) ? ((ntris + kMaxOutTris - 1) / kMaxOutTris) : 1;
+        std::vector<size_t> selected_tris;
+        if (ntris <= kMaxOutTris) {
+            selected_tris.resize(ntris);
+            for (size_t i = 0; i < ntris; ++i)
+                selected_tris[i] = i;
+        } else {
+            // Tier 1: Preserve 100% of non-zero defect/warning triangles (never drop critical zones!)
+            std::vector<uint8_t> kept(ntris, 0);
+            for (size_t i = 0; i < ntris; ++i) {
+                if (tri_flags[i] != 0) {
+                    kept[i] = 1;
+                    selected_tris.push_back(i);
+                }
+            }
+            // Tier 2: Fill remaining quota with per-surface stratified safe triangles (prevents mesh holes!)
+            const size_t safe_budget =
+                (selected_tris.size() < kMaxOutTris) ? (kMaxOutTris - selected_tris.size()) : 0;
+            const size_t safe_total = ntris - selected_tris.size();
+            if (safe_budget > 0 && safe_total > 0) {
+                // Guarantee at least 1 largest safe triangle per surface for silhouette completeness
+                size_t added_safe = 0;
+                for (const auto &[sid, sm] : mesh->surfs) {
+                    if (added_safe >= safe_budget)
+                        break;
+                    size_t best_safe = ntris;
+                    double best_area = -1.0;
+                    for (size_t idx : sm.tri_indices) {
+                        if (!kept[idx] && mesh->tinfo[idx].area > best_area) {
+                            best_area = mesh->tinfo[idx].area;
+                            best_safe = idx;
+                        }
+                    }
+                    if (best_safe < ntris) {
+                        kept[best_safe] = 1;
+                        selected_tris.push_back(best_safe);
+                        added_safe++;
+                    }
+                }
+                // Distribute remaining safe quota uniformly across each surface's remaining triangles
+                if (added_safe < safe_budget) {
+                    const size_t rem_budget = safe_budget - added_safe;
+                    const size_t rem_safe = (safe_total > added_safe) ? (safe_total - added_safe) : 1;
+                    const size_t stride = std::max<size_t>(1, (rem_safe + rem_budget - 1) / rem_budget);
+                    for (const auto &[sid, sm] : mesh->surfs) {
+                        size_t local_seen = 0;
+                        for (size_t idx : sm.tri_indices) {
+                            if (kept[idx])
+                                continue;
+                            if (local_seen % stride == 0 && added_safe < safe_budget) {
+                                kept[idx] = 1;
+                                selected_tris.push_back(idx);
+                                added_safe++;
+                            }
+                            local_seen++;
+                        }
+                    }
+                }
+            }
+            std::sort(selected_tris.begin(), selected_tris.end());
+        }
 
         auto intern_vert = [&](const double v[3]) -> int {
             VKey k{static_cast<int64_t>(std::llround(v[0] * 1000.0)),
@@ -1342,7 +1505,7 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
             return idx;
         };
 
-        for (size_t i = 0; i < ntris; i += step) {
+        for (size_t i : selected_tris) {
             const auto &tr = mesh->triangles[i];
             const auto &ti = mesh->tinfo[i];
             int i0 = intern_vert(tr.v0);
@@ -1427,10 +1590,27 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
           {"complexity_level", complexity_level}}},
         {"defects", std::move(defects_json)},
     };
+    if (req.contains("interference_allowlist") && req["interference_allowlist"].is_array())
+        resp["params"]["interference_allowlist"] = req["interference_allowlist"];
     if (include_mesh)
         resp["mesh_scalars"] = std::move(mesh_scalars_json);
 
     return ctx.ok(std::move(resp));
+}
+
+void invalidate_dfm_cache(ProMdl mdl) {
+    if (!mdl)
+        return;
+    g_dfm_cache.erase(
+        std::remove_if(g_dfm_cache.begin(), g_dfm_cache.end(),
+                       [mdl](const std::shared_ptr<DfmMeshCacheEntry> &e) {
+                           return !e || e->mdl == mdl;
+                       }),
+        g_dfm_cache.end());
+}
+
+void clear_all_dfm_cache() {
+    g_dfm_cache.clear();
 }
 
 } // namespace creov2

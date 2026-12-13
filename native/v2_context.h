@@ -21,15 +21,104 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace creov2 {
+
+// Implemented in v2_dfm.cpp to prevent stale handle reuse / memory leak on erase.
+void invalidate_dfm_cache(ProMdl mdl);
+void clear_all_dfm_cache();
+
+// Resolve a Creo template path without hardcoding drive letters:
+// 1) explicit_path if provided & exists
+// 2) env CREO_ROOT / MECHDOG_CREO_ROOT
+// 3) config.json ("creo_root") next to worker's parent project root
+// 4) standard PTC/Creo installation locations
+inline std::wstring resolve_creo_template_path(const std::vector<std::wstring> &filenames,
+                                               const std::string &explicit_path = "") {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!explicit_path.empty()) {
+        std::wstring ep = wide(explicit_path);
+        if (fs::is_regular_file(ep, ec))
+            return ep;
+    }
+
+    std::vector<fs::path> roots;
+    auto push_env_root = [&](const char *var_name) {
+        char *val = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&val, &len, var_name) == 0 && val && *val) {
+            roots.emplace_back(wide(std::string(val)));
+        }
+        if (val)
+            free(val);
+    };
+    push_env_root("MECHDOG_CREO_ROOT");
+    push_env_root("CREO_ROOT");
+
+    // Check config.json in repository root (parent of build/creo_worker.exe)
+    wchar_t exe_buf[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0) {
+        fs::path repo_root = fs::path(exe_buf).parent_path().parent_path();
+        fs::path cfg_p = repo_root / L"config.json";
+        if (fs::is_regular_file(cfg_p, ec)) {
+            try {
+                std::ifstream in(cfg_p);
+                J cfg;
+                in >> cfg;
+                if (cfg.contains("creo_root") && cfg["creo_root"].is_string() &&
+                    !cfg["creo_root"].get<std::string>().empty()) {
+                    roots.emplace_back(wide(cfg["creo_root"].get<std::string>()));
+                }
+            } catch (...) {
+            }
+        }
+    }
+
+    // Fallback discovery of common Creo installations
+    const wchar_t *common_roots[] = {
+        L"F:\\creo12\\Creo 12.4.0.0",
+        L"C:\\Program Files\\PTC\\Creo 12.4.0.0",
+        L"C:\\Program Files\\PTC\\Creo 12.0.0.0",
+        L"C:\\Program Files\\PTC\\Creo 11.0.0.0",
+        L"C:\\Program Files\\PTC\\Creo 10.0.0.0",
+    };
+    for (const wchar_t *cr : common_roots)
+        roots.emplace_back(cr);
+
+    // Also scan C:\Program Files\PTC for any Creo* folder
+    fs::path ptc_dir(L"C:\\Program Files\\PTC");
+    if (fs::is_directory(ptc_dir, ec)) {
+        for (const auto &ent : fs::directory_iterator(ptc_dir, ec)) {
+            if (ent.is_directory(ec)) {
+                std::wstring fn = ent.path().filename().wstring();
+                if (fn.rfind(L"Creo", 0) == 0 || fn.rfind(L"creo", 0) == 0)
+                    roots.push_back(ent.path());
+            }
+        }
+    }
+
+    for (const auto &root : roots) {
+        fs::path tmpl_dir = root / L"Common Files" / L"templates";
+        if (!fs::is_directory(tmpl_dir, ec))
+            continue;
+        for (const auto &fname : filenames) {
+            fs::path cand = tmpl_dir / fname;
+            if (fs::is_regular_file(cand, ec))
+                return cand.wstring();
+        }
+    }
+    return L"";
+}
 
 // ============================================================================
 // Watchdog shared health state (read lock-free/fast by Watchdog control thread)
@@ -408,12 +497,16 @@ struct ModelTopologyEntry {
 
     std::vector<TopoTri> triangles;
     std::vector<Aabb3> tri_boxes;
+    std::unordered_map<int, std::vector<int>> surf_tri_indices;
     FlatBvh tri_bvh;
 
     // Ray-triangle intersection test for BVH external hemisphere occlusion (inner/outer determination).
     // Ignores hits on `ignore_surf_id` only within `min_self_t` so concave single-surface bores still self-occlude!
     bool ray_hits_any_other_surface(const double orig[3], const double dir[3], int ignore_surf_id,
                                     double max_t = 1e6, double min_self_t = 0.05) const;
+
+    // Exact point-to-surface distance using BVH/tessellated triangles (falls back to analytic plane/AABB).
+    double point_to_surface_dist(int surf_id, const double p[3], const TopoSurface *sf_opt = nullptr) const;
 };
 
 // ============================================================================
@@ -573,6 +666,7 @@ class DaemonSessionState {
                            [mdl](const DaemonLoadedEntry &e) { return e.handle == mdl; }),
             loaded_lru.end());
         invalidate_topo_cache(mdl);
+        invalidate_dfm_cache(mdl);
         feat_type_cache.erase(mdl);
         principal_planes_cache.erase(mdl);
         mm_scale_cache.erase(mdl);
@@ -580,18 +674,20 @@ class DaemonSessionState {
 
     // Evict oldest unmodified daemon-loaded models when over cap.
     // NEVER erases models not loaded by this daemon, modified models, or the user's active GUI model.
+    // Checks ProMdlErase return code: models in use by assemblies (PRO_TK_E_IN_USE) stay tracked!
     void enforce_lru_cap(ProMdl protect_mdl = nullptr) {
         if (loaded_lru.size() <= kMaxLoadedLru)
             return;
         ProMdl current_gui_mdl = nullptr;
         ProMdlCurrentGet(&current_gui_mdl);
+        std::unordered_set<ProMdl> unevictable;
         while (loaded_lru.size() > kMaxLoadedLru) {
             // Sort candidate indices locally from oldest to newest to avoid O(K) RPCs per eviction
             std::vector<size_t> order;
             order.reserve(loaded_lru.size());
             for (size_t i = 0; i < loaded_lru.size(); ++i) {
                 ProMdl h = loaded_lru[i].handle;
-                if (h == protect_mdl || h == current_gui_mdl)
+                if (h == protect_mdl || h == current_gui_mdl || unevictable.count(h))
                     continue;
                 order.push_back(i);
             }
@@ -599,31 +695,38 @@ class DaemonSessionState {
                 return loaded_lru[a].last_access_seq < loaded_lru[b].last_access_seq;
             });
 
-            size_t victim_idx = loaded_lru.size();
+            bool evicted_one = false;
             for (size_t idx : order) {
                 ProMdl h = loaded_lru[idx].handle;
                 ProBoolean modified = PRO_B_TRUE;
                 if (ProMdlModificationVerify(h, &modified) != PRO_TK_NO_ERROR ||
-                    modified == PRO_B_TRUE)
+                    modified == PRO_B_TRUE) {
+                    unevictable.insert(h);
                     continue;
+                }
                 int wid = -1;
                 if (ProMdlWindowGet(h, &wid) == PRO_TK_NO_ERROR && wid >= 0) {
                     // Protect user GUI window
                     loaded_lru[idx].last_access_seq = ++access_seq;
+                    unevictable.insert(h);
                     continue;
                 }
-                victim_idx = idx;
-                break;
+                ProError eerr = ProMdlErase(h);
+                if (eerr == PRO_TK_NO_ERROR) {
+                    invalidate_topo_cache(h);
+                    invalidate_dfm_cache(h);
+                    feat_type_cache.erase(h);
+                    principal_planes_cache.erase(h);
+                    mm_scale_cache.erase(h);
+                    loaded_lru.erase(loaded_lru.begin() + static_cast<ptrdiff_t>(idx));
+                    evicted_one = true;
+                    break;
+                }
+                // Model is referenced by an open assembly (PRO_TK_E_IN_USE) or busy: keep tracking it!
+                unevictable.insert(h);
             }
-            if (victim_idx >= loaded_lru.size())
+            if (!evicted_one)
                 break;
-            ProMdl victim = loaded_lru[victim_idx].handle;
-            invalidate_topo_cache(victim);
-            feat_type_cache.erase(victim);
-            principal_planes_cache.erase(victim);
-            mm_scale_cache.erase(victim);
-            ProMdlErase(victim);
-            loaded_lru.erase(loaded_lru.begin() + static_cast<ptrdiff_t>(victim_idx));
         }
     }
 
@@ -631,19 +734,39 @@ class DaemonSessionState {
     void cleanup_all_daemon_loaded() {
         ProMdl current_gui_mdl = nullptr;
         ProMdlCurrentGet(&current_gui_mdl);
-        for (const auto &e : loaded_lru) {
-            if (!e.handle || e.handle == current_gui_mdl)
-                continue;
-            ProBoolean modified = PRO_B_TRUE;
-            if (ProMdlModificationVerify(e.handle, &modified) == PRO_TK_NO_ERROR &&
-                modified == PRO_B_FALSE) {
-                int wid = -1;
-                if (ProMdlWindowGet(e.handle, &wid) != PRO_TK_NO_ERROR || wid < 0)
-                    ProMdlErase(e.handle);
+        // Multi-pass erase: assemblies first, then leaf parts (avoids PRO_TK_E_IN_USE order failures)
+        for (int pass = 0; pass < 3; ++pass) {
+            bool any = false;
+            for (auto it = loaded_lru.begin(); it != loaded_lru.end();) {
+                ProMdl h = it->handle;
+                if (!h || h == current_gui_mdl) {
+                    ++it;
+                    continue;
+                }
+                if (pass == 0 && it->type != PRO_MDL_ASSEMBLY) {
+                    ++it;
+                    continue;
+                }
+                ProBoolean modified = PRO_B_TRUE;
+                if (ProMdlModificationVerify(h, &modified) == PRO_TK_NO_ERROR &&
+                    modified == PRO_B_FALSE) {
+                    int wid = -1;
+                    if (ProMdlWindowGet(h, &wid) != PRO_TK_NO_ERROR || wid < 0) {
+                        if (ProMdlErase(h) == PRO_TK_NO_ERROR) {
+                            it = loaded_lru.erase(it);
+                            any = true;
+                            continue;
+                        }
+                    }
+                }
+                ++it;
             }
+            if (!any && pass > 0)
+                break;
         }
         loaded_lru.clear();
         topo_cache.clear();
+        clear_all_dfm_cache();
         feat_type_cache.clear();
         principal_planes_cache.clear();
         mm_scale_cache.clear();
@@ -948,11 +1071,26 @@ J handle_v2_mirror_part(JobContext &ctx, const J &req);
 J handle_v2_split_bodies(JobContext &ctx, const J &req);
 J handle_v2_assemble(JobContext &ctx, const J &req);
 J handle_v2_dfm_audit(JobContext &ctx, const J &req);
+J handle_v2_import(JobContext &ctx, const J &req);
 
 // Shared Phase 2 helpers (implemented in v2_phase2_part.cpp / v2_exec.cpp)
 ProError apply_absolute_accuracy_mm(DaemonSessionState &session, ProMdl mdl, double accuracy_mm);
 J resolve_selector_v2_public(DaemonSessionState &session, ProMdl mdl, const J &sel,
                              const std::string &default_select = "face");
+void set_active_v2_session(DaemonSessionState *session);
+DaemonSessionState *get_active_v2_session();
+ProSelection resolve_selector_v2_to_selection(const J &sel,
+                                              const std::string &default_select = "face");
+
+struct ScopedActiveV2Session {
+    DaemonSessionState *prev = nullptr;
+    explicit ScopedActiveV2Session(DaemonSessionState *cur) : prev(get_active_v2_session()) {
+        set_active_v2_session(cur);
+    }
+    ~ScopedActiveV2Session() {
+        set_active_v2_session(prev);
+    }
+};
 
 J v2_dispatch_request(DaemonSessionState &session, const J &req);
 

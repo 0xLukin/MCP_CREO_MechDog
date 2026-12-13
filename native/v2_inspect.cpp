@@ -169,6 +169,62 @@ bool ray_triangle_hit_t(const double orig[3], const double dir[3], const TopoTri
     return false;
 }
 
+double point_triangle_dist_sq(const double p[3], const double a[3], const double b[3],
+                              const double c[3]) noexcept {
+    // Christer Ericson, "Real-Time Collision Detection" ClosestPtPointTriangle
+    double ab[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+    double ac[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+    double ap[3] = {p[0] - a[0], p[1] - a[1], p[2] - a[2]};
+    auto dot3 = [](const double u[3], const double v[3]) {
+        return u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    };
+    auto dsq = [&](double qx, double qy, double qz) {
+        double dx = p[0] - qx, dy = p[1] - qy, dz = p[2] - qz;
+        return dx * dx + dy * dy + dz * dz;
+    };
+
+    double d1 = dot3(ab, ap);
+    double d2 = dot3(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0)
+        return dsq(a[0], a[1], a[2]);
+
+    double bp[3] = {p[0] - b[0], p[1] - b[1], p[2] - b[2]};
+    double d3 = dot3(ab, bp);
+    double d4 = dot3(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3)
+        return dsq(b[0], b[1], b[2]);
+
+    double vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+        double v = d1 / (d1 - d3);
+        return dsq(a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]);
+    }
+
+    double cp[3] = {p[0] - c[0], p[1] - c[1], p[2] - c[2]};
+    double d5 = dot3(ab, cp);
+    double d6 = dot3(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6)
+        return dsq(c[0], c[1], c[2]);
+
+    double vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+        double w = d2 / (d2 - d6);
+        return dsq(a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]);
+    }
+
+    double va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+        double w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return dsq(b[0] + w * (c[0] - b[0]), b[1] + w * (c[1] - b[1]), b[2] + w * (c[2] - b[2]));
+    }
+
+    double denom = 1.0 / (va + vb + vc);
+    double v = vb * denom;
+    double w = vc * denom;
+    return dsq(a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w,
+               a[2] + ab[2] * v + ac[2] * w);
+}
+
 struct L1FeatAccum {
     FastSummaryResult *res = nullptr;
     uint64_t digest = 14695981039346656037ULL;
@@ -585,6 +641,50 @@ bool ModelTopologyEntry::ray_hits_any_other_surface(const double orig[3], const 
         }
     }
     return false;
+}
+
+double ModelTopologyEntry::point_to_surface_dist(int surf_id, const double p[3],
+                                                 const TopoSurface *sf_opt) const {
+    auto it = surf_tri_indices.find(surf_id);
+    if (it != surf_tri_indices.end() && !it->second.empty()) {
+        double best_d2 = 1e30;
+        for (int idx : it->second) {
+            if (idx < 0 || static_cast<size_t>(idx) >= triangles.size())
+                continue;
+            const TopoTri &tri = triangles[static_cast<size_t>(idx)];
+            double d2 = point_triangle_dist_sq(p, tri.v0, tri.v1, tri.v2);
+            if (d2 < best_d2)
+                best_d2 = d2;
+        }
+        if (best_d2 < 1e29)
+            return std::sqrt(best_d2);
+    }
+
+    const TopoSurface *sf = sf_opt;
+    if (!sf) {
+        for (const auto &s : surfaces) {
+            if (s.id == surf_id) {
+                sf = &s;
+                break;
+            }
+        }
+    }
+    if (!sf)
+        return 1e15;
+
+    double aabb_d2 = sf->bbox.dist_sq_to_point(p[0], p[1], p[2]);
+    if (sf->has_normal) {
+        double nlen = std::sqrt(sf->normal[0] * sf->normal[0] + sf->normal[1] * sf->normal[1] +
+                                sf->normal[2] * sf->normal[2]);
+        if (nlen > 1e-9) {
+            double plane_d = std::fabs((p[0] - sf->origin[0]) * sf->normal[0] +
+                                       (p[1] - sf->origin[1]) * sf->normal[1] +
+                                       (p[2] - sf->origin[2]) * sf->normal[2]) /
+                             nlen;
+            return std::sqrt(std::max(aabb_d2, plane_d * plane_d));
+        }
+    }
+    return std::sqrt(aabb_d2);
 }
 
 // Ultra-fast 2-RPC model signature (~2 ms) for L3 topology cache validation
@@ -1062,8 +1162,11 @@ std::shared_ptr<ModelTopologyEntry> get_or_build_topology(DaemonSessionState &se
                         }
                     }
 
+                    int tri_idx = static_cast<int>(entry->triangles.size());
                     entry->triangles.push_back(tri);
                     entry->tri_boxes.push_back(tb);
+                    if (sid >= 0)
+                        entry->surf_tri_indices[sid].push_back(tri_idx);
                 }
             }
             ProPartTessellationFree(&tess);

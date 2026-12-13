@@ -225,6 +225,8 @@ class ReverseExtEngine(ReverseEnginePort):
             "scale_source": result.scale_source, "rectified": result.rectified, "tilt_deg": result.perspective_tilt_deg,
             "fitted_bbox_mm": list(result.fitted_bbox_mm), "entities": result.entity_counts,
         }
+        if result.holes:
+            summary["holes"] = len(result.holes)
         if result.bbox_error_mm is not None:
             summary["bbox_error_mm"] = list(result.bbox_error_mm)
         if result.parallax_correction_pct is not None:

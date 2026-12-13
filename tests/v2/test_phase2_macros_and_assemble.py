@@ -119,8 +119,11 @@ def test_plastic_macro_lip_groove_and_rib_network() -> None:
         ],
         part_profile="raw",
     )
-    assert len(rib_plan.ops) == 3
-    assert all(op.op == "extrude" and op.params["profile"]["type"] == "polygon" for op in rib_plan.ops)
+    assert len(rib_plan.ops) == 6  # 3 drafted ribs + 3 R0.3 root fillets
+    rib_exts = [op for op in rib_plan.ops if op.op == "extrude"]
+    assert len(rib_exts) == 3
+    assert all(op.params["profile"]["type"] == "polygon" and float(op.params.get("draft_angle", 0.0)) < 0 for op in rib_exts)
+    assert sum(1 for op in rib_plan.ops if op.op == "round") == 3
 
     # Rib violations: >0.7T, H>3T, draft<0.5deg, tip<0.4mm
     with pytest.raises(CreoV2Error):
@@ -169,7 +172,7 @@ def test_plastic_macro_pin_hole_pair_and_mating_half_with_skeleton() -> None:
         part_profile="raw",
         skeleton=skel,
     )
-    assert [op.label for op in fem_plan.ops] == ["pin_fl_f_socket_cyl", "pin_fl_f_socket_hole"]
+    assert [op.label for op in fem_plan.ops] == ["pin_fl_f_socket_cyl", "pin_fl_f_socket_hole", "pin_fl_f_socket_c"]
 
     # Press-fit pin with crush_ribs=0 is HARD BLOCKED (no full-perimeter dead interference)
     with pytest.raises(CreoV2Error) as e_crush:

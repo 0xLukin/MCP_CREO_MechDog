@@ -1,13 +1,16 @@
-"""Ultra-thin MCP 2.x server adapter (9 Phase-1 production tools + 2 MCP Resources, <=12,800 chars schema)."""
+"""Ultra-thin MCP 2.x server adapter (11 production tools + 2 MCP Resources, <=12,800 chars schema)."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import os
+from collections.abc import Callable
 from typing import Any
 
 from mcp import types
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 
 from creo_v2.application import encode_preview_jpeg
 from creo_v2.domain.errors import ActionableError, CreoV2Error, ErrorCode
@@ -18,6 +21,7 @@ from creo_v2.mcp.guides import (
     get_guide_text,
     serialize_session_snapshot_resource,
 )
+from creo_v2.ports.media import ProgressCallback
 
 
 def _ok_result(
@@ -45,14 +49,62 @@ def _err_result(exc: Exception) -> types.CallToolResult:
     )
 
 
+async def _safe_report_progress(ctx: Context[Any, Any], progress: float, message: str) -> None:
+    try:
+        await ctx.report_progress(progress, 1.0, message)
+    except Exception:
+        pass
+
+
+def _make_progress_bridge(
+    ctx: Context[Any, Any] | None,
+) -> tuple[ProgressCallback | None, list[asyncio.Task[None]]]:
+    """Build a thread-safe ProgressCallback forwarding worker-thread updates to MCP ctx.report_progress."""
+    tasks: list[asyncio.Task[None]] = []
+    if ctx is None:
+        return None, tasks
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None, tasks
+
+    def _schedule(stage: str, prog: float) -> None:
+        clamped = max(0.0, min(1.0, float(prog)))
+
+        def _spawn() -> None:
+            tasks.append(loop.create_task(_safe_report_progress(ctx, clamped, stage)))
+
+        try:
+            loop.call_soon_threadsafe(_spawn)
+        except RuntimeError:
+            pass
+
+    return _schedule, tasks
+
+
+async def _run_with_progress(
+    ctx: Context[Any, Any] | None,
+    fn: Callable[[ProgressCallback | None], Any],
+) -> Any:
+    """Execute sync service off the event loop while forwarding progress updates via MCP Context."""
+    cb, tasks = _make_progress_bridge(ctx)
+    try:
+        return await asyncio.to_thread(fn, cb)
+    finally:
+        # Yield once so call_soon_threadsafe callbacks create their tasks, then await completion.
+        await asyncio.sleep(0)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
 def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
-    """Create the thin Creo-MCP v2 server with Phase 1 core tools and 2 MCP Resources."""
+    """Create the thin Creo-MCP v2 server with 11 production tools and 2 MCP Resources."""
     app = container or build_container()
     server = MCPServer(
         name="creo-mcp-v2",
         instructions=(
-            "Creo 12.4 AI-Native CAD & plastic toy reverse-engineering MCP v2. "
-            "Read creo://guide/{topic} or call creo_guide before writing complex DSL."
+            "Creo 12.4 AI-Native CAD & plastic toy reverse-engineering MCP v2 (11 production tools + 2 Resources). "
+            "Read creo://guide/{topic} or call creo_guide before writing DSL, assembly, DFM, or export payloads."
         ),
     )
 
@@ -120,18 +172,22 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
         description="Atomic part create/edit transaction with offline DSL/plastic pre-check, idempotency, light checkpoint & auto-rollback.",
         annotations=types.ToolAnnotations(destructive_hint=False, idempotent_hint=False),
     )
-    def creo_model(
+    async def creo_model(
         target: str, ops: list[dict[str, Any]] | str, create: bool = False, model_type: ModelType | None = None,
         part_profile: PartProfile = "thin_shell", material_profile: MaterialProfile = "ABS",
         surface_finish: SurfaceFinish = "spark_erode", expected_revision: int | None = None,
         idempotency_key: str | None = None, dry_run: bool = False, verify: dict[str, Any] | None = None,
+        ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         try:
-            res = app.model_tx_svc.execute_model_tx(
-                target=target, ops=ops, create=create, model_type=model_type, part_profile=part_profile,
-                material_profile=material_profile, surface_finish=surface_finish,
-                expected_revision=expected_revision, idempotency_key=idempotency_key,
-                dry_run=dry_run, verify=verify,
+            res: dict[str, Any] = await _run_with_progress(
+                ctx,
+                lambda cb: app.model_tx_svc.execute_model_tx(
+                    target=target, ops=ops, create=create, model_type=model_type, part_profile=part_profile,
+                    material_profile=material_profile, surface_finish=surface_finish,
+                    expected_revision=expected_revision, idempotency_key=idempotency_key,
+                    dry_run=dry_run, verify=verify, progress_cb=cb,
+                ),
             )
             img = encode_preview_jpeg(res["preview_path"]) if isinstance(res.get("preview_path"), str) else None
             return _ok_result(res, image_bytes=img)
@@ -143,21 +199,24 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
         description="Atomic multi-level assembly (default|csys|mate|align|pin|slider), mating_pairs check, 3-tier interference & kinematic_sweep.",
         annotations=types.ToolAnnotations(destructive_hint=False, idempotent_hint=False),
     )
-    def creo_assemble(
+    async def creo_assemble(
         target: str, actions: list[dict[str, Any]] | None = None, create: bool = False,
         expected_revision: int | None = None, idempotency_key: str | None = None,
         check_interference: bool = True, interference_allowlist: list[dict[str, Any]] | None = None,
         verify_mating_pairs: list[str] | None = None, kinematic_sweep: dict[str, Any] | None = None,
+        ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         try:
-            return _ok_result(
-                app.assemble_svc.execute_assemble(
+            res: dict[str, Any] = await _run_with_progress(
+                ctx,
+                lambda cb: app.assemble_svc.execute_assemble(
                     target=target, actions=actions, create=create, expected_revision=expected_revision,
                     idempotency_key=idempotency_key, check_interference=check_interference,
                     interference_allowlist=interference_allowlist, verify_mating_pairs=verify_mating_pairs,
-                    kinematic_sweep=kinematic_sweep,
-                )
+                    kinematic_sweep=kinematic_sweep, progress_cb=cb,
+                ),
             )
+            return _ok_result(res)
         except Exception as exc:
             return _err_result(exc)
 
@@ -166,19 +225,24 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
         description="Fast C++ BVH+ShrinkingSphere DFM audit (draft/shutoff/wall/hotspot/thin-steel) with optional <150KB pseudocolor heatmap.",
         annotations=types.ToolAnnotations(read_only_hint=True, idempotent_hint=True),
     )
-    def creo_dfm(
+    async def creo_dfm(
         target: str, main_pull_dir: list[float], slider_dirs: list[list[float]] | None = None,
         material: MaterialProfile = "ABS", nominal_wall_mm: float | None = None,
         surface_finish: SurfaceFinish = "spark_erode", shutoff_check: bool = True,
         shutoff_selectors: list[dict[str, Any]] | None = None,
         interference_allowlist: list[dict[str, Any]] | None = None, render_heatmap: bool = False,
+        ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         try:
-            out = app.dfm_svc.audit(
-                target=target, main_pull_dir=main_pull_dir, slider_dirs=slider_dirs,
-                material=material, nominal_wall_mm=nominal_wall_mm, surface_finish=surface_finish,
-                shutoff_check=shutoff_check, shutoff_selectors=shutoff_selectors,
-                interference_allowlist=interference_allowlist, render_heatmap=render_heatmap,
+            out = await _run_with_progress(
+                ctx,
+                lambda cb: app.dfm_svc.audit(
+                    target=target, main_pull_dir=main_pull_dir, slider_dirs=slider_dirs,
+                    material=material, nominal_wall_mm=nominal_wall_mm, surface_finish=surface_finish,
+                    shutoff_check=shutoff_check, shutoff_selectors=shutoff_selectors,
+                    interference_allowlist=interference_allowlist, render_heatmap=render_heatmap,
+                    progress_cb=cb,
+                ),
             )
             return _ok_result(out.payload, image_bytes=out.image_bytes, image_mime=out.image_mime)
         except Exception as exc:
@@ -200,30 +264,40 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
         description="Zero-Creo reverse engineering (video_ingest|image_trace|caliper_blueprint|mesh_align|mesh_slice|fit_feedback).",
         annotations=types.ToolAnnotations(idempotent_hint=False),
     )
-    def creo_reverse(mode: str, inputs: dict[str, Any]) -> types.CallToolResult:
+    async def creo_reverse(
+        mode: str, inputs: dict[str, Any], ctx: Context[Any, Any] | None = None
+    ) -> types.CallToolResult:
         try:
-            return _ok_result(app.reverse_svc.run(mode=mode, inputs=inputs))
+            res: dict[str, Any] = await _run_with_progress(
+                ctx,
+                lambda cb: app.reverse_svc.run(mode=mode, inputs=inputs, progress_cb=cb),
+            )
+            return _ok_result(res)
         except Exception as exc:
             return _err_result(exc)
 
     @server.tool(
         name="creo_export",
-        description="Export CAD (step|parasolid|stl|3mf|pdf|dxf) or 5-in-1 factory_package (hard-blocked if critical dims unverified).",
+        description="Export CAD (step|parasolid|stl|3mf|pdf|dxf) or 5-in-1 factory_package (hard-blocked if quality/L1_HARD gates fail).",
         annotations=types.ToolAnnotations(idempotent_hint=True),
     )
-    def creo_export(
+    async def creo_export(
         target: str, output_dir: str, mode: str = "single", formats: list[str] | None = None,
         roundtrip_verify: bool = True, sla_preset: dict[str, Any] | None = None,
         bom_metadata: dict[str, Any] | None = None, bom_source_assembly: str | None = None,
+        ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         try:
-            return _ok_result(
-                app.export_svc.export(
+            res: dict[str, Any] = await _run_with_progress(
+                ctx,
+                lambda cb: app.export_svc.export(
                     target=target, output_dir=output_dir, mode=mode, formats=formats,
                     roundtrip_verify=roundtrip_verify, sla_preset=sla_preset,
                     bom_metadata=bom_metadata, bom_source_assembly=bom_source_assembly,
-                )
+                    progress_cb=cb,
+                ),
             )
+            return _ok_result(res)
         except Exception as exc:
             return _err_result(exc)
 
@@ -256,5 +330,20 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
             return _ok_result(app.recover_svc.recover(action=action, target=target, apply=apply))
         except Exception as exc:
             return _err_result(exc)
+
+    if os.environ.get("CREO_MCP_DEV", "").strip() == "1":
+
+        @server.tool(
+            name="creo_toolkit_raw",
+            description="[DEV ONLY] Raw v2 daemon command passthrough (enabled only when CREO_MCP_DEV=1).",
+            annotations=types.ToolAnnotations(destructive_hint=True),
+        )
+        def creo_toolkit_raw(
+            cmd: str, params: dict[str, Any] | None = None, timeout_s: float = 30.0
+        ) -> types.CallToolResult:
+            try:
+                return _ok_result({"ok": True, "cmd": cmd, "data": app.engine.raw_command(cmd, params or {}, timeout_s=timeout_s)})
+            except Exception as exc:
+                return _err_result(exc)
 
     return server

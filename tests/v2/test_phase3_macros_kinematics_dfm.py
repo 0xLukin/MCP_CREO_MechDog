@@ -80,7 +80,7 @@ def test_macro_hinge_joint_and_replace_surface() -> None:
         [{"op": "macro:hinge_joint", "label": "clip_h", "joint_type": "c_clip", "shaft_dia_mm": 2.5, "add_hard_stop": False}],
         part_profile="raw",
     )
-    assert len(h_clip.ops) == 1 and h_clip.ops[0].params["profile"]["type"] == "polygon"
+    assert len(h_clip.ops) == 2 and h_clip.ops[0].params["profile"]["type"] == "polygon" and h_clip.ops[1].op == "round"
 
     # Tight moving clearance (<0.08mm) or tight axial gap (<0.10mm) blocked
     with pytest.raises(CreoV2Error):
@@ -155,6 +155,7 @@ def test_assemble_pin_joint_snapshots_and_kinematic_sweep_collision(tmp_path: Pa
 
 def test_dfm_service_and_native_pipe_v2_dfm_audit(tmp_path: Path) -> None:
     engine = FakeCreoEngine()
+    engine.force_dfm_fail = True
     store = LocalWorkspaceStore(tmp_path)
     dfm_ok = DfmService(engine, store, FakeDfmHeatmapRenderer())
     dfm_no_hm = DfmService(engine, store, None)
@@ -196,6 +197,10 @@ def test_dfm_service_and_native_pipe_v2_dfm_audit(tmp_path: Path) -> None:
             return base_hm.render_heatmap(request)
 
     class _FloodDfmEngine(FakeCreoEngine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.force_dfm_fail = True
+
         def dfm_audit(self, target: ModelRef, **kwargs):  # type: ignore[no-untyped-def]
             base = super().dfm_audit(target, **kwargs)
             flood = [

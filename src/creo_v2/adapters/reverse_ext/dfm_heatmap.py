@@ -136,8 +136,8 @@ def _camera_matrix(np: Any, pull_basis: Any, azim_deg: float, elev_deg: float) -
     return cam_local @ pull_basis
 
 
-def _compute_face_colors(deps: _HeatmapDeps, req: DfmHeatmapRequest, n_tri: int, mode: str) -> Any:
-    """Compute (n_tri, 3) float32 RGB base colors for composite / thickness / draft views."""
+def _compute_face_colors(deps: _HeatmapDeps, req: DfmHeatmapRequest, n_tri: int, mode: str) -> tuple[Any, Any]:
+    """Compute (n_tri, 3) float32 RGB base colors and derived per-triangle DFM flags."""
     np = deps.np
     mesh = req.mesh
     flags = (
@@ -181,7 +181,7 @@ def _compute_face_colors(deps: _HeatmapDeps, req: DfmHeatmapRequest, n_tri: int,
         colors[(flags & DFM_FLAG_SOLID_CORE) != 0] = _COL_SOLID_CORE
         colors[(flags & DFM_FLAG_HOTSPOT) != 0] = _COL_HOTSPOT
         colors[(flags & DFM_FLAG_THIN_WALL) != 0] = _COL_THIN_WALL
-        return colors
+        return colors, flags
 
     if mode == "draft":
         if draft is not None:
@@ -191,7 +191,7 @@ def _compute_face_colors(deps: _HeatmapDeps, req: DfmHeatmapRequest, n_tri: int,
         colors[(flags & DFM_FLAG_THIN_STEEL) != 0] = _COL_THIN_STEEL
         colors[(flags & DFM_FLAG_DRAFT_FAIL) != 0] = _COL_DRAFT_FAIL
         colors[(flags & DFM_FLAG_SHUTOFF_FAIL) != 0] = _COL_SHUTOFF
-        return colors
+        return colors, flags
 
     # Composite severity overlay (priority: solid_core < thin_steel < hotspot < thin_wall < draft_fail < shutoff)
     colors[(flags & DFM_FLAG_SOLID_CORE) != 0] = _COL_SOLID_CORE
@@ -200,7 +200,7 @@ def _compute_face_colors(deps: _HeatmapDeps, req: DfmHeatmapRequest, n_tri: int,
     colors[(flags & DFM_FLAG_THIN_WALL) != 0] = _COL_THIN_WALL
     colors[(flags & DFM_FLAG_DRAFT_FAIL) != 0] = _COL_DRAFT_FAIL
     colors[(flags & DFM_FLAG_SHUTOFF_FAIL) != 0] = _COL_SHUTOFF
-    return colors
+    return colors, flags
 
 
 def _finding_badge_color(finding: DfmFinding) -> tuple[int, int, int]:
@@ -218,6 +218,51 @@ def _finding_badge_color(finding: DfmFinding) -> tuple[int, int, int]:
     return _COL_DRAFT_FAIL if finding.severity == DfmSeverity.FAIL else _COL_WARN_YELLOW
 
 
+def _select_stratified_indices(
+    np: Any, visible_idx: Any, tri_flags: Any, normals: Any, areas: Any, *, max_tris: int = 28000
+) -> Any:
+    """Preserve 100% of defect/warning triangles and stratify safe faces by normal octant & area (zero holes)."""
+    if len(visible_idx) <= max_tris:
+        return visible_idx
+    v_flags = tri_flags[visible_idx]
+    is_defect = (v_flags & ~DFM_FLAG_SOLID_CORE) != 0
+    defect_idx = visible_idx[is_defect]
+    safe_idx = visible_idx[~is_defect]
+
+    if len(defect_idx) >= max_tris:
+        top_def = np.argsort(areas[defect_idx])[-max_tris:]
+        return defect_idx[top_def]
+
+    rem = max_tris - len(defect_idx)
+    if len(safe_idx) <= rem:
+        return np.concatenate([defect_idx, safe_idx])
+
+    sn = normals[safe_idx]
+    octants = ((sn[:, 0] >= 0.0).astype(np.int64) << 2) | ((sn[:, 1] >= 0.0).astype(np.int64) << 1) | (sn[:, 2] >= 0.0).astype(np.int64)
+    kept_parts: list[Any] = [defect_idx] if len(defect_idx) else []
+    total_safe = float(len(safe_idx))
+    for oct_id in range(8):
+        bucket = safe_idx[octants == oct_id]
+        if len(bucket) == 0:
+            continue
+        quota = max(1, int(round(rem * (len(bucket) / total_safe))))
+        if len(bucket) <= quota:
+            kept_parts.append(bucket)
+            continue
+        b_areas = areas[bucket]
+        area_order = np.argsort(b_areas)
+        top_k = max(1, int(quota * 0.7))
+        large = bucket[area_order[-top_k:]]
+        rest = bucket[area_order[:-top_k]]
+        rem_q = quota - len(large)
+        if rem_q > 0 and len(rest) > 0:
+            pick = np.linspace(0, len(rest) - 1, num=min(rem_q, len(rest)), dtype=np.int64)
+            kept_parts.append(np.concatenate([large, rest[pick]]))
+        else:
+            kept_parts.append(large)
+    return np.concatenate(kept_parts) if kept_parts else visible_idx[:max_tris]
+
+
 def _render_view_panel(
     deps: _HeatmapDeps,
     draw_ctx: Any,
@@ -226,13 +271,15 @@ def _render_view_panel(
     verts: Any,
     tris: Any,
     normals: Any,
+    areas: Any,
+    tri_flags: Any,
     base_colors: Any,
     cam_mat: Any,
     anchored_findings: list[tuple[int, DfmFinding]],
     title_font: Any,
     badge_font: Any,
 ) -> None:
-    """Render one orthographic 3D viewport via vectorized Painter's algorithm + Lambert shading."""
+    """Render one orthographic 3D viewport via stratified Painter's algorithm + Lambert shading."""
     np = deps.np
     x0, y0, x1, y1 = box
     draw_ctx.rounded_rectangle(box, radius=8, fill=_BG_PANEL, outline=_BORDER_PANEL, width=1)
@@ -269,9 +316,12 @@ def _render_view_panel(
     if len(visible_idx) < max(1, len(tris) // 10):
         visible_idx = np.arange(len(tris), dtype=np.int64)
 
-    # Painter's algorithm: sort visible triangles back-to-front by mean camera Z
-    tri_depth = v_cam[tris[visible_idx], 2].mean(axis=1)
-    order = visible_idx[np.argsort(tri_depth)]
+    # Defect-preserving stratified sampling on huge meshes (>28k visible tris) BEFORE depth sort
+    selected_idx = _select_stratified_indices(np, visible_idx, tri_flags, normals, areas, max_tris=28000)
+
+    # Painter's algorithm: sort selected visible triangles back-to-front by mean camera Z
+    tri_depth = v_cam[tris[selected_idx], 2].mean(axis=1)
+    order = selected_idx[np.argsort(tri_depth)]
 
     # Directional key + fill Lambertian shading gives crisp 3D depth separation between faces
     light = np.array([0.38, 0.52, 0.77], dtype=np.float64)
@@ -280,11 +330,6 @@ def _render_view_panel(
     fill = np.clip(n_cam[:, 2], 0.0, 1.0)
     shade = (0.38 + 0.44 * ndotl + 0.18 * fill).astype(np.float32)
     shaded = np.clip(base_colors * shade[:, None], 0.0, 255.0).astype(np.uint8)
-
-    # Subsample deterministically only for huge meshes (>30k tris) to preserve <500ms budget
-    if len(order) > 30000:
-        stride = max(2, len(order) // 25000)
-        order = order[::stride]
 
     px_list = px.tolist()
     py_list = py.tolist()
@@ -386,19 +431,25 @@ class SoftwareDfmHeatmapRenderer(DfmHeatmapPort):
         )
         n_tri = len(tris)
         if n_tri > 0:
+            v0, v1, v2 = verts[tris[:, 0]], verts[tris[:, 1]], verts[tris[:, 2]]
+            cross = np.cross(v1 - v0, v2 - v0)
+            lens = np.linalg.norm(cross, axis=1)
+            areas = 0.5 * lens
             if len(request.mesh.tri_normals) == n_tri:
                 normals = np.asarray(request.mesh.tri_normals, dtype=np.float64).reshape(-1, 3)
             else:
-                v0, v1, v2 = verts[tris[:, 0]], verts[tris[:, 1]], verts[tris[:, 2]]
-                cross = np.cross(v1 - v0, v2 - v0)
-                lens = np.linalg.norm(cross, axis=1, keepdims=True)
-                normals = np.divide(cross, np.maximum(lens, 1e-9))
+                normals = np.divide(cross, np.maximum(lens[:, None], 1e-9))
         else:
             normals = np.zeros((0, 3), dtype=np.float64)
+            areas = np.zeros((0,), dtype=np.float64)
 
-        col_composite = _compute_face_colors(deps, request, n_tri, "composite") if n_tri else np.zeros((0, 3), dtype=np.float32)
-        col_thickness = _compute_face_colors(deps, request, n_tri, "thickness") if n_tri else np.zeros((0, 3), dtype=np.float32)
-        col_draft = _compute_face_colors(deps, request, n_tri, "draft") if n_tri else np.zeros((0, 3), dtype=np.float32)
+        if n_tri:
+            col_composite, derived_flags = _compute_face_colors(deps, request, n_tri, "composite")
+            col_thickness, _ = _compute_face_colors(deps, request, n_tri, "thickness")
+            col_draft, _ = _compute_face_colors(deps, request, n_tri, "draft")
+        else:
+            col_composite = col_thickness = col_draft = np.zeros((0, 3), dtype=np.float32)
+            derived_flags = np.zeros((0,), dtype=np.int64)
 
         # Prioritize FAIL findings first for numbered anchor markers (up to 8 clear pins)
         sorted_findings = sorted(
@@ -417,7 +468,7 @@ class SoftwareDfmHeatmapRenderer(DfmHeatmapPort):
         ]
         for box, title, colors, cam_mat in view_specs:
             _render_view_panel(
-                deps, draw, box, title, verts, tris, normals, colors, cam_mat, numbered, font_title, font_badge
+                deps, draw, box, title, verts, tris, normals, areas, derived_flags, colors, cam_mat, numbered, font_title, font_badge
             )
 
         # 4. Bottom Legend & Numbered Findings Strip
