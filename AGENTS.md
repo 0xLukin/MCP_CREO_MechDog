@@ -2,7 +2,7 @@
 
 ## 项目结构与模块职责
 
-- **主线架构（Creo-MCP v2，推荐默认入口 `python -m creo_v2`）**：全部新业务放在 `src/creo_v2/`，严格遵守单向 5 层 Clean Architecture DIP（`domain ← compiler ← ports ← application ← adapters & mcp`，仅 `mcp/bootstrap.py` 注入 adapters）；暴露 11 个正交生产工具 + 2 个 MCP Resources（常驻 Schema ≤ 12,800 chars，单工具 ≤ 1,800 chars，常规信封 ≤ 1,536 bytes；`CREO_MCP_DEV=1` 按需注册 `creo_toolkit_raw`）。详见 [docs/CREO_V2_QUICKSTART.md](docs/CREO_V2_QUICKSTART.md)。
+- **主线架构（Creo-MCP v2，推荐默认入口 `python -m creo_v2`）**：全部新业务放在 `src/creo_v2/`，聚焦塑料/变形玩具实物逆向建模与对标 Q 战车成品图标准的工厂开模交付，严格遵守单向 5 层 Clean Architecture DIP（`domain ← compiler ← ports ← application ← adapters & mcp`，仅 `mcp/bootstrap.py` 注入 adapters）；暴露极简 11 个正交生产工具 + 2 个 MCP Resources（常驻 Schema ≤ 12,800 chars，单工具 ≤ 1,800 chars，常规信封 ≤ 1,536 bytes；`CREO_MCP_DEV=1` 按需注册 `creo_toolkit_raw`）。详见 [docs/CREO_V2_QUICKSTART.md](docs/CREO_V2_QUICKSTART.md)。
 - **历史兼容层（v1）**：`src/creo_mechdog/` 仅做历史兼容维护，不新增业务耦合。根级 Python 入口只转发或启动 CLI。服务 stdout 仅承载 MCP 协议。原生执行器采用 C++17 双协议常驻 Daemon（`native/worker_daemon.cpp` + `native/v2_*.cpp`）；模块分工与进程链见[架构](docs/development/ARCHITECTURE.md)。
 
 `.venv/`、`build/`、`jobs/`、`models/`、根 `seed_registry.json`、`toolkit.lock` 及下文列出的本机配置与生成物不得进入源码包或发布附件。

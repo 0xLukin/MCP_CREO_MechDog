@@ -12,6 +12,10 @@
 #include "panel_run.h"
 #include "planar_wall.h"
 
+extern void generic_traj_rib(const J &op);
+extern J generic_helical_sweep(const J &op);
+extern J generic_var_section_sweep(const J &op);
+
 static void execute_operation_body(const J &op) {
     std::string kind = op.at("op");
     J details = J::object();
@@ -23,12 +27,15 @@ static void execute_operation_body(const J &op) {
     // BUG-153/183: a cut publishes the same before/after/delta triple as an
     // additive feature (its material_removed_mm3 already came from those two
     // volume probes) so a through_all cut is auditable from the receipt alone.
+    const std::string default_sweep_mode = (kind == "var_section_sweep") ? "surface" : "add";
     const bool additive_op =
-        (kind == "extrude" || kind == "revolve" || kind == "sweep" || kind == "loft") &&
-        op.value("mode", "add") == "add";
+        (kind == "extrude" || kind == "revolve" || kind == "sweep" || kind == "loft" ||
+         kind == "helical_sweep" || kind == "var_section_sweep") &&
+        op.value("mode", default_sweep_mode) == "add";
     const bool cut_op =
-        (kind == "extrude" || kind == "revolve" || kind == "sweep" || kind == "loft") &&
-        op.value("mode", "add") == "cut";
+        (kind == "extrude" || kind == "revolve" || kind == "sweep" || kind == "loft" ||
+         kind == "helical_sweep" || kind == "var_section_sweep") &&
+        op.value("mode", default_sweep_mode) == "cut";
     const bool round_dry_run = (kind == "round" || kind == "chamfer") && op.value("dry_run", false);
     const bool material_op =
         !round_dry_run && (additive_op || cut_op || kind == "round" || kind == "chamfer" ||
@@ -83,6 +90,10 @@ static void execute_operation_body(const J &op) {
         details = generic_draft(op);
     else if (kind == "sweep")
         details = generic_sweep(op);
+    else if (kind == "helical_sweep")
+        details = generic_helical_sweep(op);
+    else if (kind == "var_section_sweep")
+        details = generic_var_section_sweep(op);
     else if (kind == "loft")
         details = generic_loft(op);
     else if (kind == "udf_inspect" || kind == "udf_create")
@@ -93,7 +104,7 @@ static void execute_operation_body(const J &op) {
         generic_points(op);
     else if (kind == "surface_fill")
         generic_fill(op);
-    else if (kind == "thicken" || kind == "solidify")
+    else if (kind == "thicken" || kind == "surface_thicken" || kind == "solidify")
         generic_surface_solid(op);
     else if (kind == "redefine_solidify_body")
         // FEAT-070: rebuild an invalid body reference on an existing
@@ -103,7 +114,7 @@ static void execute_operation_body(const J &op) {
         generic_surface_offset(op);
     else if (kind == "surface_trim")
         generic_surface_trim(op);
-    else if (kind == "surface_loft") {
+    else if (kind == "surface_loft" || kind == "boundary_blend") {
         // BUG-120/D1: creation_route names the backend. An explicit panel request
         // never falls back to the element tree, because only the panel route is
         // expected to complete on a host whose kernel refuses the tree readback.
@@ -149,6 +160,8 @@ static void execute_operation_body(const J &op) {
         generic_boolean(op);
     else if (kind == "rib")
         generic_rib(op);
+    else if (kind == "traj_rib")
+        generic_traj_rib(op);
     else if (kind == "sheetmetal_wall")
         generic_sheetmetal_wall(op);
     else if (kind == "sheetmetal_planar_wall")

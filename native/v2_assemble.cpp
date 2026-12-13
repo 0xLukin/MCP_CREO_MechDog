@@ -5,8 +5,16 @@
 //   - Three-tier interference engine (FAIL / PASS_WITH_INTENT / PASS) + ProFitClearanceCompute
 //   - Full world transform_4x4 & world_bbox_mm export for mating_pairs coaxiality verification (<0.01mm).
 #include "pch.h"
+#include "v2_phase3_api.h"
 #include "v2_asm_internal.h"
 #include <ProCsys.h>
+#include <ProDimension.h>
+#include <ProFaminstance.h>
+#include <ProFamtable.h>
+#include <ProParameter.h>
+#include <ProParamval.h>
+#include <ProSimprep.h>
+#include <ProSimprepdata.h>
 
 #include <cmath>
 #include <filesystem>
@@ -1273,14 +1281,15 @@ J handle_v2_assemble(JobContext &ctx, const J &req) {
                 inst_name = utf8(cmn) + "#" + std::to_string(comp.id);
             }
 
-            // Apply placement constraints OR Phase 3 Kinematic Joint (Pin / Slider)
+            // Apply placement constraints OR Phase 3 Kinematic Joint (Pin/Slider/Cylinder/Ball/Planar)
             J joint_spec;
             if (act.contains("joint") && act["joint"].is_object()) {
                 joint_spec = act["joint"];
             } else if (act.contains("constraints") && act["constraints"].is_array() &&
                        !act["constraints"].empty() && act["constraints"][0].is_object()) {
                 std::string t0 = to_upper_ascii(act["constraints"][0].value("type", ""));
-                if (t0 == "PIN" || t0 == "SLIDER")
+                if (t0 == "PIN" || t0 == "SLIDER" || t0 == "CYLINDER" || t0 == "CYLINDRICAL" ||
+                    t0 == "BALL" || t0 == "PLANAR")
                     joint_spec = act["constraints"][0];
             }
 
@@ -1518,6 +1527,8 @@ J handle_v2_assemble(JobContext &ctx, const J &req) {
     // Optional Phase 3 Discrete Kinematic Envelope Sweep
     J sweep_report = nullptr;
     bool has_sweep = false;
+    J seq_report = nullptr;
+    bool has_seq = false;
     const std::vector<AllowlistRule> allow_rules = parse_allowlist(req);
     if (req.contains("kinematic_sweep") && req["kinematic_sweep"].is_object()) {
         ctx.set_stage("asm_kinematic_sweep");
@@ -1535,6 +1546,16 @@ J handle_v2_assemble(JobContext &ctx, const J &req) {
                 snapshots_json.push_back(sn);
             has_snapshots = true;
         }
+    }
+    if (req.contains("transform_sequence") && req["transform_sequence"].is_object()) {
+        ctx.set_stage("asm_transform_sequence");
+        std::string serr;
+        if (!execute_transform_sequence(ctx.session, asm_mdl, mm_scale, req["transform_sequence"],
+                                        allow_rules, live_alias_paths, seq_report, serr)) {
+            abort_cleanup();
+            return ctx.err("REGEN_FAILED", serr, "asm_transform_sequence");
+        }
+        has_seq = true;
     }
 
     // Save + Reload verification (uses ScopedWorkDir for assembly sub-component resolution)
@@ -1687,9 +1708,835 @@ J handle_v2_assemble(JobContext &ctx, const J &req) {
     };
     if (has_sweep)
         resp["kinematic_sweep"] = std::move(sweep_report);
+    if (has_seq)
+        resp["transform_sequence"] = std::move(seq_report);
     if (has_snapshots)
         resp["snapshots"] = std::move(snapshots_json);
     return ctx.ok(std::move(resp));
+}
+
+// ============================================================================
+// Phase 3 Large-Assembly Simplified Representations (v2_simprep)
+// ============================================================================
+namespace {
+
+bool wildcard_match_upper(const std::string &pattern_up, const std::string &text_up) {
+    size_t p = 0, t = 0, star_p = std::string::npos, star_t = 0;
+    while (t < text_up.size()) {
+        if (p < pattern_up.size() && (pattern_up[p] == '?' || pattern_up[p] == text_up[t])) {
+            ++p;
+            ++t;
+        } else if (p < pattern_up.size() && pattern_up[p] == '*') {
+            star_p = p++;
+            star_t = t;
+        } else if (star_p != std::string::npos) {
+            p = star_p + 1;
+            t = ++star_t;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern_up.size() && pattern_up[p] == '*')
+        ++p;
+    return p == pattern_up.size();
+}
+
+std::string simprep_type_str(ProSimprepType t) {
+    switch (t) {
+    case PRO_SIMPREP_MASTER_REP:
+        return "master";
+    case PRO_SIMPREP_USER_DEFINED:
+        return "user_defined";
+    case PRO_SIMPREP_GRAPH_REP:
+        return "graphics";
+    case PRO_SIMPREP_GEOM_REP:
+        return "geometry";
+    case PRO_SIMPREP_SYMB_REP:
+        return "symbolic";
+    case PRO_SIMPREP_DEFENV_REP:
+        return "envelope";
+    case PRO_SIMPREP_LIGHT_GRAPH_REP:
+        return "light_graphics";
+    case PRO_SIMPREP_AUTO_REP:
+        return "automatic";
+    default:
+        return "other";
+    }
+}
+
+ProSimprepActionType parse_simprep_action(const std::string &rep_str) {
+    std::string u = asm_detail::to_upper_ascii(rep_str);
+    if (u == "EXCLUDE" || u == "EXCLUDED")
+        return PRO_SIMPREP_EXCLUDE;
+    if (u == "GRAPHICS" || u == "GRAPH")
+        return PRO_SIMPREP_GRAPHICS;
+    if (u == "LIGHT_GRAPHICS" || u == "LIGHT_GRAPH" || u == "LWG")
+        return PRO_SIMPREP_LIGHT_GRAPH;
+    if (u == "GEOMETRY" || u == "GEOM")
+        return PRO_SIMPREP_GEOM;
+    if (u == "SYMBOLIC" || u == "SYMB")
+        return PRO_SIMPREP_SYMB;
+    if (u == "AUTO" || u == "AUTOMATIC")
+        return PRO_SIMPREP_AUTO;
+    return PRO_SIMPREP_INCLUDE; // master / include
+}
+
+std::string get_simprep_name_utf8(ProSimprep *rep) {
+    if (!rep)
+        return "";
+    ProName nm = {};
+    if (ProModelitemNameGet(rep, nm) == PRO_TK_NO_ERROR && nm[0])
+        return utf8(nm);
+    ProSimprepdata *pdata = nullptr;
+    if (ProSimprepdataGet(rep, &pdata) == PRO_TK_NO_ERROR && pdata) {
+        ProName dn = {};
+        if (ProSimprepdataNameGet(pdata, dn) == PRO_TK_NO_ERROR && dn[0]) {
+            std::string s = utf8(dn);
+            ProSimprepdataFree(&pdata);
+            return s;
+        }
+        ProSimprepdataFree(&pdata);
+    }
+    ProSimprepType st = PRO_SIMPREP_USER_DEFINED;
+    if (ProSimprepTypeGet(rep, &st) == PRO_TK_NO_ERROR && st == PRO_SIMPREP_MASTER_REP)
+        return "Master Rep";
+    return "";
+}
+
+J list_assembly_simpreps(ProSolid asm_solid, std::string &out_active_name) {
+    out_active_name = "Master Rep";
+    ProSimprep active_rep = {};
+    if (ProSimprepActiveGet(asm_solid, &active_rep) == PRO_TK_NO_ERROR) {
+        std::string an = get_simprep_name_utf8(&active_rep);
+        if (!an.empty())
+            out_active_name = an;
+    }
+
+    J reps = J::array();
+    reps.push_back({{"name", "Master Rep"}, {"type", "master"}, {"is_default", true}});
+
+    struct VisitCtx {
+        J *arr;
+        std::set<std::string> seen;
+    } vctx{&reps, {"MASTER REP"}};
+
+    auto cb = [](ProGeomitem *item, ProError st, ProAppData d) -> ProError {
+        if (st != PRO_TK_NO_ERROR || !item)
+            return PRO_TK_NO_ERROR;
+        auto *vc = static_cast<VisitCtx *>(d);
+        ProSimprep *sr = static_cast<ProSimprep *>(item);
+        std::string nm = get_simprep_name_utf8(sr);
+        if (nm.empty())
+            return PRO_TK_NO_ERROR;
+        std::string up = asm_detail::to_upper_ascii(nm);
+        if (!vc->seen.insert(up).second)
+            return PRO_TK_NO_ERROR;
+        ProSimprepType rtype = PRO_SIMPREP_USER_DEFINED;
+        ProSimprepTypeGet(sr, &rtype);
+        ProBoolean is_def = PRO_B_FALSE;
+        ProSimprepIsDefault(sr, &is_def);
+        vc->arr->push_back({
+            {"name", nm},
+            {"type", simprep_type_str(rtype)},
+            {"is_default", is_def == PRO_B_TRUE},
+        });
+        return PRO_TK_NO_ERROR;
+    };
+    ProSolidSimprepVisit(asm_solid, nullptr, cb, &vctx);
+    return reps;
+}
+
+struct CompNodeInfo {
+    std::string qual_name;
+    std::string inst_name;
+    std::string model_name;
+    std::vector<int> path;
+};
+
+void collect_all_comp_nodes(ProMdl cur_asm, std::vector<int> &cur_path, const std::string &prefix,
+                            std::vector<CompNodeInfo> &out) {
+    struct Ctx {
+        std::vector<int> *cur;
+        std::string prefix;
+        std::vector<CompNodeInfo> *out;
+    } ctx{&cur_path, prefix, &out};
+
+    auto cb = [](ProFeature *f, ProError st, ProAppData d) -> ProError {
+        if (st != PRO_TK_NO_ERROR || !f)
+            return PRO_TK_NO_ERROR;
+        ProFeattype ft = PRO_FEAT_FIRST_FEAT;
+        ProFeatStatus fs = PRO_FEAT_INVALID;
+        if (ProFeatureTypeGet(f, &ft) != PRO_TK_NO_ERROR || ft != PRO_FEAT_COMPONENT)
+            return PRO_TK_NO_ERROR;
+        if (ProFeatureStatusGet(f, &fs) != PRO_TK_NO_ERROR || fs != PRO_FEAT_ACTIVE)
+            return PRO_TK_NO_ERROR;
+        ProAsmcomp comp = *f;
+        ProMdl child = nullptr;
+        if (ProAsmcompMdlGet(&comp, &child) != PRO_TK_NO_ERROR || !child)
+            return PRO_TK_NO_ERROR;
+        auto *c = static_cast<Ctx *>(d);
+        if (c->cur->size() >= PRO_MAX_ASSEM_LEVEL)
+            return PRO_TK_NO_ERROR;
+        c->cur->push_back(f->id);
+
+        ProMdlName cmn = {};
+        std::string mname;
+        if (ProMdlMdlnameGet(child, cmn) == PRO_TK_NO_ERROR)
+            mname = utf8(cmn);
+        ProName fn = {};
+        std::string iname;
+        if (ProModelitemNameGet(f, fn) == PRO_TK_NO_ERROR && fn[0])
+            iname = utf8(fn);
+        if (iname.empty())
+            iname = mname + "#" + std::to_string(f->id);
+        std::string qname = c->prefix + iname;
+
+        c->out->push_back(CompNodeInfo{qname, iname, mname, *c->cur});
+
+        ProMdlType ctype = PRO_MDL_PART;
+        if (ProMdlTypeGet(child, &ctype) == PRO_TK_NO_ERROR && ctype == PRO_MDL_ASSEMBLY)
+            collect_all_comp_nodes(child, *c->cur, qname + "/", *c->out);
+
+        c->cur->pop_back();
+        return PRO_TK_NO_ERROR;
+    };
+    ProSolidFeatVisit(static_cast<ProSolid>(cur_asm), cb, nullptr, &ctx);
+}
+
+ProError resolve_model_for_asm_tools(DaemonSessionState &session, const std::string &target,
+                                     const std::string &work_dir, ProMdl &out_mdl,
+                                     std::string &out_err) {
+    bool loaded = false;
+    ProError err = session.resolve_or_load_model(target, out_mdl, loaded, out_err);
+    if (err == PRO_TK_NO_ERROR && out_mdl)
+        return PRO_TK_NO_ERROR;
+    if (!work_dir.empty()) {
+        std::filesystem::path wp(wide(work_dir));
+        std::filesystem::path tp(wide(target));
+        if (!tp.is_absolute()) {
+            std::wstring cand = DaemonSessionState::resolve_disk_file((wp / tp).wstring());
+            if (cand.empty() && !tp.has_extension()) {
+                cand = DaemonSessionState::resolve_disk_file((wp / (tp.wstring() + L".asm")).wstring());
+                if (cand.empty())
+                    cand = DaemonSessionState::resolve_disk_file(
+                        (wp / (tp.wstring() + L".prt")).wstring());
+            }
+            if (!cand.empty()) {
+                ScopedWorkDir wd(std::filesystem::path(cand).parent_path().wstring());
+                return session.resolve_or_load_model(utf8(cand), out_mdl, loaded, out_err);
+            }
+        }
+    }
+    return err;
+}
+
+} // namespace
+
+J handle_v2_simprep(JobContext &ctx, const J &req) {
+    using namespace asm_detail;
+    namespace fs = std::filesystem;
+    ctx.set_stage("simprep_load");
+    const std::string target = req.value("target", req.value("assembly", ""));
+    const std::string work_dir = req.value("work_dir", "");
+    const std::string action = to_upper_ascii(req.value("action", "list"));
+    const std::string rep_name = req.value("name", "");
+    const bool do_save = req.value("save", action == "CREATE" || action == "DELETE");
+
+    if (target.empty())
+        return ctx.err("VALIDATION_ERROR", "target (or assembly) is required for v2_simprep");
+
+    ProMdl asm_mdl = nullptr;
+    std::string lmsg;
+    ProError lerr = resolve_model_for_asm_tools(ctx.session, target, work_dir, asm_mdl, lmsg);
+    if (lerr != PRO_TK_NO_ERROR || !asm_mdl)
+        return ctx.err("VALIDATION_ERROR", lmsg, "simprep_load", static_cast<int>(lerr));
+
+    ProMdlType mt = PRO_MDL_PART;
+    ProMdlTypeGet(asm_mdl, &mt);
+    if (mt != PRO_MDL_ASSEMBLY)
+        return ctx.err("VALIDATION_ERROR", "v2_simprep operates on assembly (.asm) models only.");
+
+    ProSolid asm_solid = static_cast<ProSolid>(asm_mdl);
+    int items_configured = 0;
+
+    if (action == "CREATE") {
+        if (rep_name.empty())
+            return ctx.err("VALIDATION_ERROR", "name is required for v2_simprep action='create'");
+        std::wstring wn = wide(rep_name);
+        if (wn.size() >= PRO_NAME_SIZE)
+            wn = wn.substr(0, PRO_NAME_SIZE - 1);
+        ProName pn = {};
+        wcscpy_s(pn, PRO_NAME_SIZE, wn.c_str());
+
+        // Replace existing rep with the same name for idempotency
+        ProSimprep existing = {};
+        if (ProSimprepInit(pn, PRO_VALUE_UNUSED, asm_solid, &existing) == PRO_TK_NO_ERROR) {
+            ProSimprep master_sr = {};
+            if (ProSimprepInit(const_cast<wchar_t *>(L"Master Rep"), PRO_VALUE_UNUSED, asm_solid,
+                               &master_sr) == PRO_TK_NO_ERROR)
+                ProSimprepActivate(asm_solid, &master_sr);
+            ProSimprepDelete(&existing);
+        }
+
+        const std::string def_rule = to_upper_ascii(req.value("default_rule", "include"));
+        const ProSimprepActionType def_act =
+            (def_rule == "EXCLUDE") ? PRO_SIMPREP_EXCLUDE : PRO_SIMPREP_INCLUDE;
+
+        ProSimprepdata *sdata = nullptr;
+        ProError aerr = ProSimprepdataAlloc(pn, PRO_B_FALSE, def_act, &sdata);
+        if (aerr != PRO_TK_NO_ERROR || !sdata)
+            return ctx.err("REGEN_FAILED", "ProSimprepdataAlloc failed", "simprep_create",
+                           static_cast<int>(aerr));
+
+        // Gather rule table from `rules` plus convenience arrays (`exclude_parts`, `graphics_parts`, etc.)
+        std::vector<std::pair<std::string, ProSimprepActionType>> rep_rules;
+        if (req.contains("rules") && req["rules"].is_array()) {
+            for (const auto &r : req["rules"]) {
+                if (r.is_object() && r.contains("match") && r["match"].is_string()) {
+                    rep_rules.push_back({to_upper_ascii(r["match"].get<std::string>()),
+                                         parse_simprep_action(r.value("rep", "exclude"))});
+                }
+            }
+        }
+        const std::pair<const char *, ProSimprepActionType> buckets[] = {
+            {"exclude_parts", PRO_SIMPREP_EXCLUDE},
+            {"graphics_parts", PRO_SIMPREP_GRAPHICS},
+            {"light_graphics_parts", PRO_SIMPREP_LIGHT_GRAPH},
+            {"geometry_parts", PRO_SIMPREP_GEOM},
+            {"master_parts", PRO_SIMPREP_INCLUDE},
+        };
+        for (const auto &bk : buckets) {
+            if (req.contains(bk.first) && req[bk.first].is_array()) {
+                for (const auto &v : req[bk.first]) {
+                    if (v.is_string() && !v.get<std::string>().empty())
+                        rep_rules.push_back({to_upper_ascii(v.get<std::string>()), bk.second});
+                }
+            }
+        }
+
+        std::vector<CompNodeInfo> nodes;
+        std::vector<int> cur_p;
+        collect_all_comp_nodes(asm_mdl, cur_p, "", nodes);
+
+        for (const auto &nd : nodes) {
+            std::string q_up = to_upper_ascii(nd.qual_name);
+            std::string i_up = to_upper_ascii(nd.inst_name);
+            std::string m_up = to_upper_ascii(nd.model_name);
+            bool matched = false;
+            ProSimprepActionType chosen = PRO_SIMPREP_NONE;
+            for (const auto &rl : rep_rules) {
+                if (wildcard_match_upper(rl.first, q_up) || wildcard_match_upper(rl.first, i_up) ||
+                    wildcard_match_upper(rl.first, m_up)) {
+                    matched = true;
+                    chosen = rl.second;
+                }
+            }
+            if (!matched)
+                continue;
+            ProSimprepAction sact = {};
+            if (ProSimprepActionInit(chosen, nullptr, &sact) != PRO_TK_NO_ERROR)
+                continue;
+            ProIdTable id_tab = {};
+            int depth = static_cast<int>(std::min<size_t>(nd.path.size(), PRO_MAX_ASSEM_LEVEL));
+            for (int k = 0; k < depth; ++k)
+                id_tab[k] = nd.path[static_cast<size_t>(k)];
+            ProSimprepitem item = {};
+            if (ProSimprepdataitemInit(id_tab, depth, PRO_VALUE_UNUSED, &sact, &item) ==
+                PRO_TK_NO_ERROR) {
+                if (ProSimprepdataitemAdd(sdata, &item) == PRO_TK_NO_ERROR)
+                    items_configured++;
+            }
+        }
+
+        ctx.set_stage("simprep_create");
+        ProSimprep new_rep = {};
+        ProError cerr = ProSimprepCreate(asm_solid, sdata, &new_rep);
+        ProSimprepdataFree(&sdata);
+        if (cerr != PRO_TK_NO_ERROR) {
+            return ctx.err("REGEN_FAILED",
+                           "ProSimprepCreate failed for '" + rep_name + "' (ProError=" +
+                               std::to_string(static_cast<int>(cerr)) + ").",
+                           "simprep_create", static_cast<int>(cerr));
+        }
+        if (req.value("activate", false)) {
+            ProSimprepActivate(asm_solid, &new_rep);
+            ProSolidDisplay(asm_solid);
+        }
+    } else if (action == "ACTIVATE") {
+        if (rep_name.empty())
+            return ctx.err("VALIDATION_ERROR", "name is required for v2_simprep action='activate'");
+        ProSimprep rep = {};
+        ProError ierr = PRO_TK_E_NOT_FOUND;
+        std::string r_up = to_upper_ascii(rep_name);
+        if (r_up == "MASTER" || r_up == "MASTER REP" || r_up == "MASTER_REP") {
+            ierr = ProSimprepInit(const_cast<wchar_t *>(L"Master Rep"), PRO_VALUE_UNUSED, asm_solid,
+                                  &rep);
+            if (ierr != PRO_TK_NO_ERROR)
+                ierr = ProSimprepInit(nullptr, -1, asm_solid, &rep);
+        } else {
+            ProName pn = {};
+            wcscpy_s(pn, PRO_NAME_SIZE, wide(rep_name).c_str());
+            ierr = ProSimprepInit(pn, PRO_VALUE_UNUSED, asm_solid, &rep);
+        }
+        if (ierr != PRO_TK_NO_ERROR)
+            return ctx.err("VALIDATION_ERROR", "Simplified rep not found: " + rep_name,
+                           "simprep_activate", static_cast<int>(ierr));
+        ProError aerr = ProSimprepActivate(asm_solid, &rep);
+        if (aerr != PRO_TK_NO_ERROR)
+            return ctx.err("REGEN_FAILED",
+                           "ProSimprepActivate failed for '" + rep_name + "' (ProError=" +
+                               std::to_string(static_cast<int>(aerr)) + ").",
+                           "simprep_activate", static_cast<int>(aerr));
+        ProSolidDisplay(asm_solid);
+    } else if (action == "DELETE") {
+        if (rep_name.empty())
+            return ctx.err("VALIDATION_ERROR", "name is required for v2_simprep action='delete'");
+        ProName pn = {};
+        wcscpy_s(pn, PRO_NAME_SIZE, wide(rep_name).c_str());
+        ProSimprep rep = {};
+        ProError ierr = ProSimprepInit(pn, PRO_VALUE_UNUSED, asm_solid, &rep);
+        if (ierr != PRO_TK_NO_ERROR)
+            return ctx.err("VALIDATION_ERROR", "Simplified rep not found: " + rep_name,
+                           "simprep_delete", static_cast<int>(ierr));
+        ProError derr = ProSimprepDelete(&rep);
+        if (derr != PRO_TK_NO_ERROR)
+            return ctx.err("REGEN_FAILED", "ProSimprepDelete failed", "simprep_delete",
+                           static_cast<int>(derr));
+    } else if (action != "LIST") {
+        return ctx.err("VALIDATION_ERROR", "Unsupported v2_simprep action: " + action);
+    }
+
+    if (do_save && (action == "CREATE" || action == "DELETE")) {
+        fs::path out_dir;
+        if (!work_dir.empty()) {
+            out_dir = fs::path(wide(work_dir));
+        } else {
+            ProPath orig = {};
+            if (ProMdlOriginGet(asm_mdl, orig) == PRO_TK_NO_ERROR && orig[0])
+                out_dir = fs::path(orig).parent_path();
+        }
+        if (!out_dir.empty()) {
+            ScopedWorkDir wd(out_dir.wstring());
+            ProPath dest = {};
+            wcscpy_s(dest, PRO_PATH_SIZE, out_dir.wstring().c_str());
+            ProMdlnameBackup(asm_mdl, dest);
+        }
+    }
+
+    std::string active_name;
+    J reps = list_assembly_simpreps(asm_solid, active_name);
+    FastSummaryResult fsum = compute_fast_summary(asm_mdl, &ctx.session, false, false);
+
+    J out = {
+        {"target", fsum.model_name},
+        {"action", req.value("action", "list")},
+        {"active_rep", active_name},
+        {"representations", std::move(reps)},
+        {"state_hash", fsum.state_hash},
+    };
+    if (action == "CREATE") {
+        out["created_name"] = rep_name;
+        out["items_configured"] = items_configured;
+    }
+    return ctx.ok(std::move(out));
+}
+
+// ============================================================================
+// Phase 3 Family Table Engine (v2_famtable: list / add_instance / remove_instance / retrieve)
+// ============================================================================
+namespace {
+
+std::string fam_item_type_str(ProFamtabType t) {
+    switch (t) {
+    case PRO_FAM_DIMENSION:
+        return "dimension";
+    case PRO_FAM_USER_PARAM:
+        return "user_param";
+    case PRO_FAM_FEATURE:
+        return "feature";
+    case PRO_FAM_ASMCOMP:
+        return "asmcomp";
+    case PRO_FAM_SYSTEM_PARAM:
+        return "system_param";
+    default:
+        return "other";
+    }
+}
+
+J paramvalue_to_json(const ProParamvalue &pv) {
+    switch (pv.type) {
+    case PRO_PARAM_DOUBLE:
+        return std::round(pv.value.d_val * 10000.0) / 10000.0;
+    case PRO_PARAM_INTEGER:
+        return pv.value.i_val;
+    case PRO_PARAM_BOOLEAN:
+        return pv.value.l_val != 0;
+    case PRO_PARAM_STRING:
+        return utf8(pv.value.s_val);
+    default:
+        return nullptr;
+    }
+}
+
+bool json_to_paramvalue(const J &val, ProFamtabType col_type, double mm_scale,
+                        ProParamvalue &out_pv) {
+    if (val.is_boolean()) {
+        short b = val.get<bool>() ? 1 : 0;
+        return ProParamvalueSet(&out_pv, &b, PRO_PARAM_BOOLEAN) == PRO_TK_NO_ERROR;
+    }
+    if (val.is_number_integer() && col_type != PRO_FAM_DIMENSION) {
+        int iv = val.get<int>();
+        return ProParamvalueSet(&out_pv, &iv, PRO_PARAM_INTEGER) == PRO_TK_NO_ERROR;
+    }
+    if (val.is_number()) {
+        double dv = val.get<double>();
+        if (col_type == PRO_FAM_DIMENSION && mm_scale > 0.0)
+            dv /= mm_scale;
+        return ProParamvalueSet(&out_pv, &dv, PRO_PARAM_DOUBLE) == PRO_TK_NO_ERROR;
+    }
+    if (val.is_string()) {
+        std::wstring ws = wide(val.get<std::string>());
+        if (ws.size() >= PRO_LINE_SIZE)
+            ws = ws.substr(0, PRO_LINE_SIZE - 1);
+        ProLine pl = {};
+        wcscpy_s(pl, PRO_LINE_SIZE, ws.c_str());
+        return ProParamvalueSet(&out_pv, pl, PRO_PARAM_STRING) == PRO_TK_NO_ERROR;
+    }
+    return false;
+}
+
+bool find_solid_dim_by_symbol(ProSolid solid, const std::string &want_up, ProDimension &out_dim) {
+    struct DimCtx {
+        std::string want_up;
+        bool found = false;
+        ProDimension dim = {};
+    } dctx{want_up, false, {}};
+
+    auto cb = [](ProDimension *dim, ProError st, ProAppData d) -> ProError {
+        if (st != PRO_TK_NO_ERROR || !dim)
+            return PRO_TK_NO_ERROR;
+        auto *c = static_cast<DimCtx *>(d);
+        ProName sym = {};
+        if (ProDimensionSymbolGet(dim, sym) == PRO_TK_NO_ERROR && sym[0]) {
+            if (asm_detail::to_upper_ascii(utf8(sym)) == c->want_up) {
+                c->dim = *dim;
+                c->found = true;
+                return PRO_TK_USER_ABORT;
+            }
+        }
+        std::string fallback = "D" + std::to_string(dim->id);
+        if (fallback == c->want_up) {
+            c->dim = *dim;
+            c->found = true;
+            return PRO_TK_USER_ABORT;
+        }
+        return PRO_TK_NO_ERROR;
+    };
+    ProSolidDimensionVisit(solid, PRO_B_FALSE, cb, nullptr, &dctx);
+    if (dctx.found)
+        out_dim = dctx.dim;
+    return dctx.found;
+}
+
+void collect_famtable_state(ProFamtable *famtab, double mm_scale,
+                            std::vector<ProFamtableItem> &out_items, J &out_cols_json,
+                            J &out_insts_json) {
+    out_items.clear();
+    out_cols_json = J::array();
+    out_insts_json = J::array();
+
+    if (ProFamtableCheck(famtab) != PRO_TK_NO_ERROR)
+        return;
+
+    auto item_cb = [](ProFamtableItem *it, ProError st, ProAppData d) -> ProError {
+        if (st == PRO_TK_NO_ERROR && it)
+            static_cast<std::vector<ProFamtableItem> *>(d)->push_back(*it);
+        return PRO_TK_NO_ERROR;
+    };
+    ProFamtableItemVisit(famtab, item_cb, nullptr, &out_items);
+
+    for (const auto &it : out_items) {
+        out_cols_json.push_back({{"name", utf8(it.string)}, {"type", fam_item_type_str(it.type)}});
+    }
+
+    struct InstCtx {
+        const std::vector<ProFamtableItem> *items;
+        double mm_scale;
+        J *out_arr;
+    } ictx{&out_items, mm_scale, &out_insts_json};
+
+    auto inst_cb = [](ProFaminstance *inst, ProError st, ProAppData d) -> ProError {
+        if (st != PRO_TK_NO_ERROR || !inst)
+            return PRO_TK_NO_ERROR;
+        auto *c = static_cast<InstCtx *>(d);
+        J vals = J::object();
+        for (const auto &it : *c->items) {
+            ProFamtableItem item_copy = it;
+            ProParamvalue pv = {};
+            if (ProFaminstanceValueGet(inst, &item_copy, &pv) == PRO_TK_NO_ERROR) {
+                J jv = paramvalue_to_json(pv);
+                if (it.type == PRO_FAM_DIMENSION && jv.is_number() && c->mm_scale > 0.0)
+                    jv = std::round(jv.get<double>() * c->mm_scale * 10000.0) / 10000.0;
+                vals[utf8(it.string)] = std::move(jv);
+            }
+        }
+        ProFaminstanceVerifyStatus vst = PRO_INST_NOT_VERIFIED;
+        ProFaminstanceIsVerified(inst, &vst);
+        std::string vstr = (vst == PRO_INST_SUCCESS_VERIFIED)  ? "verified"
+                           : (vst == PRO_INST_FAILED_VERIFIED) ? "failed"
+                                                               : "not_verified";
+        c->out_arr->push_back({
+            {"name", utf8(inst->name)},
+            {"values", std::move(vals)},
+            {"verified_status", vstr},
+        });
+        return PRO_TK_NO_ERROR;
+    };
+    ProFamtableInstanceVisit(famtab, inst_cb, nullptr, &ictx);
+}
+
+} // namespace
+
+J handle_v2_famtable(JobContext &ctx, const J &req) {
+    using namespace asm_detail;
+    namespace fs = std::filesystem;
+    ctx.set_stage("famtable_load");
+    const std::string target = req.value("target", "");
+    const std::string work_dir = req.value("work_dir", "");
+    const std::string action = to_upper_ascii(req.value("action", "list"));
+    const std::string inst_name = req.value("instance_name", "");
+    const bool do_save = req.value("save", action == "ADD_INSTANCE" || action == "REMOVE_INSTANCE");
+
+    if (target.empty())
+        return ctx.err("VALIDATION_ERROR", "target is required for v2_famtable");
+
+    ProMdl gen_mdl = nullptr;
+    std::string lmsg;
+    ProError lerr = resolve_model_for_asm_tools(ctx.session, target, work_dir, gen_mdl, lmsg);
+    if (lerr != PRO_TK_NO_ERROR || !gen_mdl)
+        return ctx.err("VALIDATION_ERROR", lmsg, "famtable_load", static_cast<int>(lerr));
+
+    const double mm_scale = get_asm_mm_scale(ctx.session, gen_mdl);
+    ProFamtable famtab = {};
+    ProError ferr = ProFamtableInit(gen_mdl, &famtab);
+    if (ferr != PRO_TK_NO_ERROR)
+        return ctx.err("VALIDATION_ERROR",
+                       "ProFamtableInit failed (ProError=" +
+                           std::to_string(static_cast<int>(ferr)) + ").",
+                       "famtable_init", static_cast<int>(ferr));
+
+    std::vector<ProFamtableItem> cols_raw;
+    J cols_json, insts_json;
+    collect_famtable_state(&famtab, mm_scale, cols_raw, cols_json, insts_json);
+
+    J retrieved_json = nullptr;
+    std::string saved_inst_path;
+
+    if (action == "ADD_INSTANCE") {
+        ctx.set_stage("famtable_add_instance");
+        if (inst_name.empty() || inst_name.size() >= PRO_NAME_SIZE)
+            return ctx.err("VALIDATION_ERROR",
+                           "instance_name is required (<=31 chars) for add_instance.");
+
+        // Build lookup map of existing columns
+        std::map<std::string, ProFamtableItem> col_map;
+        for (const auto &c : cols_raw)
+            col_map[to_upper_ascii(utf8(c.string))] = c;
+
+        // Ensure every requested value key exists as a column in the family table
+        if (req.contains("values") && req["values"].is_object()) {
+            ProModelitem owner_mi = {};
+            ProMdlToModelitem(gen_mdl, &owner_mi);
+            for (auto it = req["values"].begin(); it != req["values"].end(); ++it) {
+                std::string k_up = to_upper_ascii(it.key());
+                if (col_map.find(k_up) != col_map.end())
+                    continue;
+
+                ProFamtableItem new_col = {};
+                bool resolved_col = false;
+
+                // 1) Try matching a driving dimension symbol (e.g. "d1" or custom dim name)
+                ProDimension dim = {};
+                if (find_solid_dim_by_symbol(static_cast<ProSolid>(gen_mdl), k_up, dim)) {
+                    if (ProModelitemToFamtableItem(&dim, &new_col) == PRO_TK_NO_ERROR)
+                        resolved_col = true;
+                }
+
+                // 2) Otherwise resolve or auto-create a user parameter on the generic model
+                if (!resolved_col) {
+                    ProName pn = {};
+                    wcscpy_s(pn, PRO_NAME_SIZE, wide(k_up).c_str());
+                    ProParameter param = {};
+                    if (ProParameterInit(&owner_mi, pn, &param) != PRO_TK_NO_ERROR) {
+                        ProParamvalue init_pv = {};
+                        if (json_to_paramvalue(it.value(), PRO_FAM_USER_PARAM, mm_scale, init_pv))
+                            ProParameterWithUnitsCreate(&owner_mi, pn, &init_pv, nullptr, &param);
+                    }
+                    if (ProParameterInit(&owner_mi, pn, &param) == PRO_TK_NO_ERROR &&
+                        ProParameterToFamtableItem(&param, &new_col) == PRO_TK_NO_ERROR) {
+                        resolved_col = true;
+                    }
+                }
+
+                if (!resolved_col) {
+                    return ctx.err("VALIDATION_ERROR",
+                                   "Cannot resolve or create family table column '" + it.key() +
+                                       "'.",
+                                   "famtable_add_col");
+                }
+                ProError aerr = ProFamtableItemAdd(&famtab, &new_col);
+                if (aerr != PRO_TK_NO_ERROR && aerr != PRO_TK_NO_CHANGE) {
+                    return ctx.err("REGEN_FAILED",
+                                   "ProFamtableItemAdd failed for column '" + it.key() +
+                                       "' (ProError=" + std::to_string(static_cast<int>(aerr)) +
+                                       ").",
+                                   "famtable_add_col", static_cast<int>(aerr));
+                }
+                col_map[k_up] = new_col;
+                col_map[to_upper_ascii(utf8(new_col.string))] = new_col;
+            }
+        }
+
+        ProName in_w = {};
+        wcscpy_s(in_w, PRO_NAME_SIZE, wide(inst_name).c_str());
+        ProFaminstance inst = {};
+        ProError ierr = ProFaminstanceInit(in_w, &famtab, &inst);
+        if (ierr != PRO_TK_NO_ERROR)
+            return ctx.err("VALIDATION_ERROR", "ProFaminstanceInit failed for " + inst_name,
+                           "famtable_add_instance", static_cast<int>(ierr));
+
+        ProError add_err = ProFaminstanceAdd(&inst);
+        if (add_err != PRO_TK_NO_ERROR && add_err != PRO_TK_E_FOUND) {
+            return ctx.err("REGEN_FAILED",
+                           "ProFaminstanceAdd failed for '" + inst_name + "' (ProError=" +
+                               std::to_string(static_cast<int>(add_err)) + ").",
+                           "famtable_add_instance", static_cast<int>(add_err));
+        }
+
+        if (req.contains("values") && req["values"].is_object()) {
+            for (auto it = req["values"].begin(); it != req["values"].end(); ++it) {
+                std::string k_up = to_upper_ascii(it.key());
+                auto cit = col_map.find(k_up);
+                if (cit == col_map.end())
+                    continue;
+                ProFamtableItem col = cit->second;
+                ProParamvalue pv = {};
+                if (!json_to_paramvalue(it.value(), col.type, mm_scale, pv)) {
+                    return ctx.err("VALIDATION_ERROR",
+                                   "Invalid value type for family table column '" + it.key() + "'.");
+                }
+                ProError verr = ProFaminstanceValueSet(&inst, &col, &pv);
+                if (verr != PRO_TK_NO_ERROR) {
+                    return ctx.err("REGEN_FAILED",
+                                   "ProFaminstanceValueSet failed for '" + inst_name + "." +
+                                       it.key() + "' (ProError=" +
+                                       std::to_string(static_cast<int>(verr)) + ").",
+                                   "famtable_set_val", static_cast<int>(verr));
+                }
+            }
+        }
+        ProSolidRegenerate(static_cast<ProSolid>(gen_mdl), PRO_REGEN_NO_FLAGS);
+    } else if (action == "REMOVE_INSTANCE") {
+        if (inst_name.empty())
+            return ctx.err("VALIDATION_ERROR", "instance_name is required for remove_instance.");
+        ProName in_w = {};
+        wcscpy_s(in_w, PRO_NAME_SIZE, wide(inst_name).c_str());
+        ProFaminstance inst = {};
+        ProFaminstanceInit(in_w, &famtab, &inst);
+        ProError rerr = ProFaminstanceRemove(&inst);
+        if (rerr != PRO_TK_NO_ERROR && rerr != PRO_TK_E_NOT_FOUND)
+            return ctx.err("REGEN_FAILED", "ProFaminstanceRemove failed", "famtable_remove",
+                           static_cast<int>(rerr));
+    } else if (action == "RETRIEVE") {
+        ctx.set_stage("famtable_retrieve");
+        if (inst_name.empty())
+            return ctx.err("VALIDATION_ERROR", "instance_name is required for retrieve.");
+        ProName in_w = {};
+        wcscpy_s(in_w, PRO_NAME_SIZE, wide(inst_name).c_str());
+        ProFaminstance inst = {};
+        ProFaminstanceInit(in_w, &famtab, &inst);
+
+        ProMdl inst_mdl = nullptr;
+        ProError rerr = ProFaminstanceMdlGet(&inst, &inst_mdl);
+        if (rerr != PRO_TK_NO_ERROR || !inst_mdl)
+            rerr = ProFaminstanceRetrieve(&inst, &inst_mdl);
+        if (rerr != PRO_TK_NO_ERROR || !inst_mdl) {
+            return ctx.err("REGEN_FAILED",
+                           "ProFaminstanceRetrieve failed for '" + inst_name + "' (ProError=" +
+                               std::to_string(static_cast<int>(rerr)) + ").",
+                           "famtable_retrieve", static_cast<int>(rerr));
+        }
+        ProSolidRegenerate(static_cast<ProSolid>(inst_mdl), PRO_REGEN_NO_FLAGS);
+        FastSummaryResult isum = compute_fast_summary(inst_mdl, &ctx.session, false, false);
+
+        if (req.value("save_instance", false)) {
+            fs::path out_dir;
+            std::string od = req.value("output_dir", work_dir);
+            if (!od.empty()) {
+                out_dir = fs::path(wide(od));
+            } else {
+                ProPath orig = {};
+                if (ProMdlOriginGet(gen_mdl, orig) == PRO_TK_NO_ERROR && orig[0])
+                    out_dir = fs::path(orig).parent_path();
+            }
+            if (!out_dir.empty()) {
+                std::error_code ec;
+                fs::create_directories(out_dir, ec);
+                ScopedWorkDir wd(out_dir.wstring());
+                ProPath dest = {};
+                wcscpy_s(dest, PRO_PATH_SIZE, out_dir.wstring().c_str());
+                if (ProMdlnameBackup(inst_mdl, dest) == PRO_TK_NO_ERROR) {
+                    ProMdlType imt = PRO_MDL_PART;
+                    ProMdlTypeGet(inst_mdl, &imt);
+                    std::wstring ext = (imt == PRO_MDL_ASSEMBLY) ? L".asm" : L".prt";
+                    std::wstring disk = DaemonSessionState::resolve_disk_file(
+                        (out_dir / (wide(isum.model_name) + ext)).wstring());
+                    saved_inst_path = utf8(disk);
+                }
+            }
+        }
+        retrieved_json = {
+            {"name", isum.model_name},
+            {"type", isum.model_type},
+            {"summary", isum.to_summary_json()},
+            {"state_hash", isum.state_hash},
+        };
+    } else if (action != "LIST") {
+        return ctx.err("VALIDATION_ERROR", "Unsupported v2_famtable action: " + action);
+    }
+
+    if (do_save && (action == "ADD_INSTANCE" || action == "REMOVE_INSTANCE")) {
+        fs::path out_dir;
+        if (!work_dir.empty()) {
+            out_dir = fs::path(wide(work_dir));
+        } else {
+            ProPath orig = {};
+            if (ProMdlOriginGet(gen_mdl, orig) == PRO_TK_NO_ERROR && orig[0])
+                out_dir = fs::path(orig).parent_path();
+        }
+        if (!out_dir.empty()) {
+            ScopedWorkDir wd(out_dir.wstring());
+            ProPath dest = {};
+            wcscpy_s(dest, PRO_PATH_SIZE, out_dir.wstring().c_str());
+            ProMdlnameBackup(gen_mdl, dest);
+        }
+    }
+
+    collect_famtable_state(&famtab, mm_scale, cols_raw, cols_json, insts_json);
+    FastSummaryResult fsum = compute_fast_summary(gen_mdl, &ctx.session, false, false);
+
+    J out = {
+        {"target", fsum.model_name},
+        {"action", req.value("action", "list")},
+        {"columns", std::move(cols_json)},
+        {"instances", std::move(insts_json)},
+        {"state_hash", fsum.state_hash},
+    };
+    if (!retrieved_json.is_null())
+        out["retrieved_model"] = std::move(retrieved_json);
+    if (!saved_inst_path.empty())
+        out["saved_path"] = saved_inst_path;
+    return ctx.ok(std::move(out));
 }
 
 } // namespace creov2

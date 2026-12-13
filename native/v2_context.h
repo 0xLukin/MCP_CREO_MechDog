@@ -920,7 +920,8 @@ struct JobContext {
 
     J err(const std::string &code, const std::string &message, const std::string &stage = "",
           J tk_code = nullptr, int op_index = -1, const std::string &op_label = "",
-          J candidates = nullptr, const std::string &fix_hint = "") const {
+          J candidates = nullptr, const std::string &fix_hint = "",
+          J details = nullptr, const std::string &error_category = "") const {
         J e = {
             {"code", code},
             {"message", message},
@@ -937,6 +938,10 @@ struct JobContext {
             e["candidates"] = std::move(candidates);
         if (!fix_hint.empty())
             e["fix_hint"] = fix_hint;
+        if (!error_category.empty())
+            e["error_category"] = error_category;
+        if (!details.is_null())
+            e["details"] = std::move(details);
         return J{
             {"ok", false},
             {"req_id", req_id},
@@ -1071,6 +1076,7 @@ J handle_v2_mirror_part(JobContext &ctx, const J &req);
 J handle_v2_split_bodies(JobContext &ctx, const J &req);
 J handle_v2_assemble(JobContext &ctx, const J &req);
 J handle_v2_dfm_audit(JobContext &ctx, const J &req);
+J handle_v2_dfm_optimize_pull(JobContext &ctx, const J &req);
 J handle_v2_import(JobContext &ctx, const J &req);
 
 // Shared Phase 2 helpers (implemented in v2_phase2_part.cpp / v2_exec.cpp)

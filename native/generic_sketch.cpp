@@ -304,7 +304,7 @@ static std::array<double, 2> sketch_entity_centroid(const J &op) {
         for (const auto &e : op["entities"]) {
             if (!e.is_object())
                 continue;
-            for (const char *key : {"start", "end", "min", "max", "center"})
+            for (const char *key : {"start", "end", "min", "max", "center", "origin"})
                 if (e.contains(key))
                     push_pt(e[key]);
             for (const char *list_key : {"points", "control_points"})
@@ -608,7 +608,8 @@ J section_profile_summary(ProSection section, const char *phase) {
     std::vector<SectionEdge> edges;
     std::vector<std::pair<std::vector<std::array<double, 2>>, double>> closed_geom;
     bool area_available = true;
-    int curves = 0, standalone = 0, construction = 0, references = 0, unsupported = 0, bsplines = 0;
+    int curves = 0, standalone = 0, construction = 0, references = 0, unsupported = 0, bsplines = 0,
+        text_entities = 0;
     auto node = [&](const std::array<double, 2> &point, int entity) {
         for (size_t index = 0; index < representatives.size(); index++) {
             if (hypot(point[0] - representatives[index][0], point[1] - representatives[index][1]) <=
@@ -737,13 +738,17 @@ J section_profile_summary(ProSection section, const char *phase) {
             else {
                 std::vector<std::array<double, 2>> samples;
                 samples.reserve((size_t)polyline->n_points);
-                for (int k = 0; k < polyline->n_points; k++)
+                for (unsigned int k = 0; k < polyline->n_points; k++)
                     samples.push_back({polyline->point_arr[k][0], polyline->point_arr[k][1]});
                 edge(entity, {polyline->point_arr[0][0], polyline->point_arr[0][1]},
                      {polyline->point_arr[polyline->n_points - 1][0],
                       polyline->point_arr[polyline->n_points - 1][1]},
                      std::move(samples));
             }
+        } else if (def->type == PRO_2D_TEXT) {
+            standalone++;
+            text_entities++;
+            area_available = false;
         }
     }
     std::vector<int> degrees(representatives.size(), 0);
@@ -939,6 +944,7 @@ J section_profile_summary(ProSection section, const char *phase) {
         {"contours", contours},
         {"closed_contours", closed},
         {"b_spline_entities", bsplines},
+        {"text_entities", text_entities},
         {"solved_section_area_mm2", has_solved_area ? J(solved_section_area_mm2) : J(nullptr)},
         {"open_ends", open_ends},
         {"branched_points", branched},
@@ -1087,6 +1093,289 @@ void delete_feature_quiet(int feat_id);
 struct SketchAutodimSolveFailed : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+
+// Extract closed, non-self-intersecting 2D TrueType glyph contours (outer loops + inner holes)
+// via Windows GDI GetGlyphOutlineW(GGO_NATIVE). Avoids Creo 12.4 async ProSectionEntityAdd
+// (PRO_2D_TEXT) internal ORDER_DEBUG / PRO_TK_BAD_INPUTS faults while producing true 3D-extrudable
+// solid emboss/engrave contours for ASCII, symbols, and CJK text.
+static std::vector<std::vector<std::array<double, 2>>> vectorize_truetype_text_loops(
+    const std::string &text_utf8, double ox, double oy, double height_mm, double angle_deg,
+    const std::string &font_req, bool bold) {
+    std::wstring wtext = wide(text_utf8);
+    if (wtext.empty())
+        return {};
+
+    bool has_non_ascii = false;
+    for (wchar_t ch : wtext) {
+        if (ch > 0x7F) {
+            has_non_ascii = true;
+            break;
+        }
+    }
+
+    auto normalize_font_face = [&](const std::string &req) -> std::wstring {
+        std::string lo = req;
+        std::transform(lo.begin(), lo.end(), lo.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lo.empty() || lo == "font" || lo == "font3d" || lo == "default" || lo == "filled")
+            return has_non_ascii ? L"Microsoft YaHei" : L"Arial";
+        if (lo == "arial")
+            return L"Arial";
+        return wide(req);
+    };
+
+    HDC hdc = CreateCompatibleDC(nullptr);
+    if (!hdc)
+        throw std::runtime_error("Failed to create Win32 GDI device context for text vectorization");
+
+    struct GdiGuard {
+        HDC dc = nullptr;
+        HFONT font = nullptr;
+        HGDIOBJ old_obj = nullptr;
+        ~GdiGuard() {
+            if (dc && old_obj)
+                SelectObject(dc, old_obj);
+            if (font)
+                DeleteObject(font);
+            if (dc)
+                DeleteDC(dc);
+        }
+    } guard;
+    guard.dc = hdc;
+
+    constexpr int kEmHeight = 1000;
+    auto select_tt_font = [&](const std::wstring &face) -> bool {
+        LOGFONTW lf = {};
+        lf.lfHeight = -kEmHeight;
+        lf.lfWeight = bold ? FW_BOLD : FW_NORMAL;
+        lf.lfCharSet = DEFAULT_CHARSET;
+        lf.lfOutPrecision = OUT_TT_ONLY_PRECIS;
+        lf.lfClipPrecision = CLIP_DEFAULT_PRECIS;
+        lf.lfQuality = ANTIALIASED_QUALITY;
+        lf.lfPitchAndFamily = DEFAULT_PITCH | FF_DONTCARE;
+        wcsncpy_s(lf.lfFaceName, LF_FACESIZE, face.c_str(), _TRUNCATE);
+        HFONT hf = CreateFontIndirectW(&lf);
+        if (!hf)
+            return false;
+        HGDIOBJ prev = SelectObject(hdc, hf);
+        TEXTMETRICW tm = {};
+        bool is_tt = GetTextMetricsW(hdc, &tm) && ((tm.tmPitchAndFamily & TMPF_TRUETYPE) != 0);
+        if (!is_tt) {
+            SelectObject(hdc, prev);
+            DeleteObject(hf);
+            return false;
+        }
+        if (guard.font) {
+            SelectObject(hdc, guard.old_obj);
+            DeleteObject(guard.font);
+            guard.old_obj = SelectObject(hdc, hf);
+        } else {
+            guard.old_obj = prev;
+        }
+        guard.font = hf;
+        return true;
+    };
+
+    std::wstring primary_face = normalize_font_face(font_req);
+    if (!select_tt_font(primary_face)) {
+        const wchar_t *fallbacks[] = {has_non_ascii ? L"Microsoft YaHei" : L"Arial", L"Arial",
+                                      L"Segoe UI", L"Verdana", L"Tahoma"};
+        bool ok = false;
+        for (const wchar_t *fb : fallbacks) {
+            if (select_tt_font(fb)) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok)
+            throw std::runtime_error("No TrueType font available for sketch text vectorization");
+    }
+
+    MAT2 mat = {};
+    mat.eM11.value = 1;
+    mat.eM22.value = 1;
+
+    // Calibrate exact scale so nominal capital letter height matches height_mm.
+    double cap_height = 716.0;
+    {
+        GLYPHMETRICS hgm = {};
+        DWORD hres = GetGlyphOutlineW(hdc, static_cast<UINT>(L'H'), GGO_METRICS, &hgm, 0, nullptr,
+                                      &mat);
+        if (hres != GDI_ERROR && hgm.gmBlackBoxY > 100) {
+            cap_height = static_cast<double>(hgm.gmBlackBoxY);
+        } else {
+            TEXTMETRICW tm = {};
+            if (GetTextMetricsW(hdc, &tm) && tm.tmAscent > tm.tmInternalLeading)
+                cap_height = static_cast<double>(tm.tmAscent - tm.tmInternalLeading);
+        }
+    }
+    const double scale = height_mm / cap_height;
+    const double min_font_seg = std::max(8.0, 0.02 / scale);
+    const double rad = angle_deg * acos(-1.0) / 180.0;
+    const double ca = cos(rad);
+    const double sa = sin(rad);
+
+    auto fx_to_dbl = [](const FIXED &fx) -> double {
+        return static_cast<double>(fx.value) + static_cast<double>(fx.fract) / 65536.0;
+    };
+
+    std::vector<std::vector<std::array<double, 2>>> out_loops;
+    double pen_x = 0.0;
+    bool have_prev_right = false;
+    double prev_right_x = 0.0;
+
+    for (wchar_t wch : wtext) {
+        if (wch == L'\r' || wch == L'\n')
+            continue;
+        GLYPHMETRICS gm = {};
+        DWORD cb = GetGlyphOutlineW(hdc, static_cast<UINT>(wch), GGO_NATIVE, &gm, 0, nullptr, &mat);
+        if (cb == GDI_ERROR)
+            continue;
+        if (cb == 0) {
+            const double sp = (gm.gmCellIncX > 0) ? static_cast<double>(gm.gmCellIncX)
+                                                  : cap_height * 0.35;
+            pen_x += sp;
+            continue;
+        }
+        std::vector<BYTE> buf(static_cast<size_t>(cb));
+        DWORD cb2 = GetGlyphOutlineW(hdc, static_cast<UINT>(wch), GGO_NATIVE, &gm, cb, buf.data(),
+                                     &mat);
+        if (cb2 == GDI_ERROR || cb2 == 0)
+            continue;
+
+        std::vector<std::vector<std::array<double, 2>>> glyph_loops;
+        double glyph_min_x = 1e18;
+        double glyph_max_x = -1e18;
+        bool has_glyph_pts = false;
+
+        const size_t buf_size = static_cast<size_t>(cb2);
+        size_t offset = 0;
+        while (offset + sizeof(TTPOLYGONHEADER) <= buf_size) {
+            const auto *hdr = reinterpret_cast<const TTPOLYGONHEADER *>(buf.data() + offset);
+            const size_t hdr_cb = static_cast<size_t>(hdr->cb);
+            if (hdr->dwType != TT_POLYGON_TYPE || hdr_cb < sizeof(TTPOLYGONHEADER) ||
+                offset + hdr_cb > buf_size)
+                break;
+
+            std::vector<std::array<double, 2>> raw_pts;
+            std::array<double, 2> cur = {fx_to_dbl(hdr->pfxStart.x), fx_to_dbl(hdr->pfxStart.y)};
+            raw_pts.push_back(cur);
+
+            size_t curve_off = sizeof(TTPOLYGONHEADER);
+            while (curve_off + offsetof(TTPOLYCURVE, apfx) <= hdr_cb) {
+                const auto *crv =
+                    reinterpret_cast<const TTPOLYCURVE *>(buf.data() + offset + curve_off);
+                const size_t cp = static_cast<size_t>(crv->cpfx);
+                const size_t step = offsetof(TTPOLYCURVE, apfx) + cp * sizeof(POINTFX);
+                if (cp == 0 || curve_off + step > hdr_cb)
+                    break;
+                if (crv->wType == TT_PRIM_LINE) {
+                    for (size_t k = 0; k < cp; ++k) {
+                        cur = {fx_to_dbl(crv->apfx[k].x), fx_to_dbl(crv->apfx[k].y)};
+                        raw_pts.push_back(cur);
+                    }
+                } else if (crv->wType == TT_PRIM_QSPLINE) {
+                    std::array<double, 2> p0 = cur;
+                    for (size_t j = 0; j + 1 < cp; ++j) {
+                        std::array<double, 2> p1 = {fx_to_dbl(crv->apfx[j].x),
+                                                    fx_to_dbl(crv->apfx[j].y)};
+                        std::array<double, 2> p2;
+                        if (j + 2 == cp) {
+                            p2 = {fx_to_dbl(crv->apfx[j + 1].x), fx_to_dbl(crv->apfx[j + 1].y)};
+                        } else {
+                            p2 = {0.5 * (p1[0] + fx_to_dbl(crv->apfx[j + 1].x)),
+                                  0.5 * (p1[1] + fx_to_dbl(crv->apfx[j + 1].y))};
+                        }
+                        constexpr int kSteps = 3;
+                        for (int s = 1; s <= kSteps; ++s) {
+                            const double t = static_cast<double>(s) / static_cast<double>(kSteps);
+                            const double u = 1.0 - t;
+                            raw_pts.push_back(
+                                {u * u * p0[0] + 2.0 * u * t * p1[0] + t * t * p2[0],
+                                 u * u * p0[1] + 2.0 * u * t * p1[1] + t * t * p2[1]});
+                        }
+                        p0 = p2;
+                    }
+                    cur = p0;
+                } else if (crv->wType == TT_PRIM_CSPLINE) {
+                    std::array<double, 2> p0 = cur;
+                    for (size_t j = 0; j + 2 < cp; j += 3) {
+                        std::array<double, 2> p1 = {fx_to_dbl(crv->apfx[j].x),
+                                                    fx_to_dbl(crv->apfx[j].y)};
+                        std::array<double, 2> p2 = {fx_to_dbl(crv->apfx[j + 1].x),
+                                                    fx_to_dbl(crv->apfx[j + 1].y)};
+                        std::array<double, 2> p3 = {fx_to_dbl(crv->apfx[j + 2].x),
+                                                    fx_to_dbl(crv->apfx[j + 2].y)};
+                        constexpr int kSteps = 4;
+                        for (int s = 1; s <= kSteps; ++s) {
+                            const double t = static_cast<double>(s) / static_cast<double>(kSteps);
+                            const double u = 1.0 - t;
+                            raw_pts.push_back(
+                                {u * u * u * p0[0] + 3.0 * u * u * t * p1[0] +
+                                     3.0 * u * t * t * p2[0] + t * t * t * p3[0],
+                                 u * u * u * p0[1] + 3.0 * u * u * t * p1[1] +
+                                     3.0 * u * t * t * p2[1] + t * t * t * p3[1]});
+                        }
+                        p0 = p3;
+                    }
+                    cur = p0;
+                }
+                curve_off += step;
+            }
+
+            std::vector<std::array<double, 2>> clean;
+            if (!raw_pts.empty()) {
+                clean.push_back(raw_pts[0]);
+                for (size_t k = 1; k < raw_pts.size(); ++k) {
+                    if (hypot(raw_pts[k][0] - clean.back()[0], raw_pts[k][1] - clean.back()[1]) >=
+                        min_font_seg)
+                        clean.push_back(raw_pts[k]);
+                }
+                while (clean.size() > 2 &&
+                       hypot(clean.back()[0] - clean.front()[0],
+                             clean.back()[1] - clean.front()[1]) < min_font_seg) {
+                    clean.pop_back();
+                }
+            }
+            if (clean.size() >= 3) {
+                for (const auto &pt : clean) {
+                    glyph_min_x = std::min(glyph_min_x, pt[0]);
+                    glyph_max_x = std::max(glyph_max_x, pt[0]);
+                    has_glyph_pts = true;
+                }
+                glyph_loops.push_back(std::move(clean));
+            }
+            offset += hdr_cb;
+        }
+
+        if (has_glyph_pts) {
+            double shift_x = pen_x;
+            const double min_gap = cap_height * 0.05;
+            if (have_prev_right && (shift_x + glyph_min_x) < prev_right_x + min_gap)
+                shift_x = (prev_right_x + min_gap) - glyph_min_x;
+
+            for (const auto &gl : glyph_loops) {
+                std::vector<std::array<double, 2>> mm_loop;
+                mm_loop.reserve(gl.size());
+                for (const auto &pt : gl) {
+                    const double lx = (pt[0] + shift_x) * scale;
+                    const double ly = pt[1] * scale;
+                    mm_loop.push_back({ox + lx * ca - ly * sa, oy + lx * sa + ly * ca});
+                }
+                if (mm_loop.size() >= 3 && fabs(polygon_signed_area_2d(mm_loop)) >= 1e-4)
+                    out_loops.push_back(std::move(mm_loop));
+            }
+            prev_right_x = shift_x + glyph_max_x;
+            have_prev_right = true;
+            const double cell_adv =
+                (gm.gmCellIncX > 0) ? static_cast<double>(gm.gmCellIncX) : (glyph_max_x + min_gap);
+            pen_x = std::max(shift_x + cell_adv, prev_right_x + cap_height * 0.06);
+        } else {
+            pen_x += (gm.gmCellIncX > 0) ? static_cast<double>(gm.gmCellIncX) : cap_height * 0.35;
+        }
+    }
+    return out_loops;
+}
 
 static J sketch_attempt(const J &op, const J &approximations, const char *force_mode,
                         const std::string &fallback_from, const std::string &autodim_error) {
@@ -1321,12 +1610,15 @@ static J sketch_attempt(const J &op, const J &approximations, const char *force_
         // before anything is written, so the move is bounded by construction.
         J spec = op.at("entities");
         J weld_report = apply_endpoint_weld(op, spec);
+        bool has_text_entity = false;
+        std::map<std::string, int> measurable_entities;
         for (auto e : spec) {
             std::string type = e.at("type"), name = e.at("name");
             bool construction = e.value("construction", false);
             int id = -1;
             if (type == "line" || type == "centerline") {
                 add_line(name, e["start"], e["end"], type == "centerline", construction);
+                measurable_entities[name] = entities[name];
                 continue;
             }
             if (type == "rectangle" || type == "polyline") {
@@ -1339,9 +1631,11 @@ static J sketch_attempt(const J &op, const J &approximations, const char *force_
                 int count = (int)points.size(),
                     segments =
                         count - 1 + ((type == "rectangle" || e.value("closed", false)) ? 1 : 0);
-                for (int i = 0; i < segments; i++)
-                    add_line(name + "_" + std::to_string(i), points[i], points[(i + 1) % count],
-                             false, construction);
+                for (int i = 0; i < segments; i++) {
+                    std::string seg_name = name + "_" + std::to_string(i);
+                    add_line(seg_name, points[i], points[(i + 1) % count], false, construction);
+                    measurable_entities[seg_name] = entities[seg_name];
+                }
                 continue;
             }
             if (type == "circle") {
@@ -1405,10 +1699,58 @@ static J sketch_attempt(const J &op, const J &approximations, const char *force_
                 } else
                     throw std::runtime_error("Ellipse axes must align with the section axes");
                 CK(ProSectionEntityAdd(section, (Pro2dEntdef *)&ell, &id));
+            } else if (type == "text") {
+                std::string text_str = e.value("text", e.value("string", e.value("value", std::string())));
+                if (text_str.empty())
+                    throw std::runtime_error("Sketch text entity requires a non-empty 'text' string");
+                double h_mm = e.contains("height_mm") && e["height_mm"].is_number()
+                                  ? e["height_mm"].get<double>()
+                                  : e.value("height", 5.0);
+                if (!(h_mm > 0.0) || !std::isfinite(h_mm))
+                    throw std::runtime_error("Sketch text entity requires positive height_mm");
+                double ang_deg = e.contains("angle_deg") && e["angle_deg"].is_number()
+                                     ? e["angle_deg"].get<double>()
+                                     : e.value("angle", 0.0);
+                double ox = 0.0, oy = 0.0;
+                if (e.contains("origin") && e["origin"].is_array() && e["origin"].size() >= 2) {
+                    ox = e["origin"][0].get<double>();
+                    oy = e["origin"][1].get<double>();
+                } else if (e.contains("position") && e["position"].is_array() &&
+                           e["position"].size() >= 2) {
+                    ox = e["position"][0].get<double>();
+                    oy = e["position"][1].get<double>();
+                }
+                std::string font_str = e.value("font", e.value("font_name", std::string()));
+                bool bold = e.value("bold", true);
+                auto loops =
+                    vectorize_truetype_text_loops(text_str, ox, oy, h_mm, ang_deg, font_str, bold);
+                if (loops.empty())
+                    throw std::runtime_error(
+                        "Sketch text entity produced no closed TrueType glyph contours for '" +
+                        text_str + "'");
+                size_t loop_idx = 0;
+                for (const auto &loop : loops) {
+                    const size_t npts = loop.size();
+                    for (size_t k = 0; k < npts; ++k) {
+                        const auto &a = loop[k];
+                        const auto &b = loop[(k + 1) % npts];
+                        std::string seg_name =
+                            name + "_L" + std::to_string(loop_idx) + "_" + std::to_string(k);
+                        add_line(seg_name, J::array({a[0], a[1]}), J::array({b[0], b[1]}), false,
+                                 construction);
+                        measurable_entities[seg_name] = entities[seg_name];
+                    }
+                    ++loop_idx;
+                }
+                has_text_entity = true;
+                continue;
             } else
                 throw std::runtime_error("Unknown sketch entity type");
-            CK(ProSectionEntityConstructionSet(section, id,
-                                               construction ? PRO_B_TRUE : PRO_B_FALSE));
+            if (type != "text") {
+                CK(ProSectionEntityConstructionSet(section, id,
+                                                   construction ? PRO_B_TRUE : PRO_B_FALSE));
+                measurable_entities[name] = id;
+            }
             entities[name] = id;
         }
         if (!op.value("constraints", J::array()).empty()) {
@@ -1456,7 +1798,12 @@ static J sketch_attempt(const J &op, const J &approximations, const char *force_
         J dims = J::object();
         J coordinate_plan;
         J solving_op = op;
-        if (force_mode != nullptr) {
+        if (has_text_entity) {
+            last_sketch_solver_info = {
+                {"requested", op.value("dimensioning", "auto")},
+                {"used", "coordinates"},
+                {"selection_reason", "truetype_text_rigid_solve"}};
+        } else if (force_mode != nullptr) {
             last_sketch_solver_info = {
                 {"requested", op.value("dimensioning", "auto")},
                 {"used", force_mode},
@@ -1465,7 +1812,8 @@ static J sketch_attempt(const J &op, const J &approximations, const char *force_
             last_sketch_solver_info = profile_dimensioning_choice(op);
         }
         solving_op["dimensioning"] = last_sketch_solver_info["used"];
-        fallback_eligible = (force_mode == nullptr && op.value("dimensioning", "auto") == "auto" &&
+        fallback_eligible = (!has_text_entity && force_mode == nullptr &&
+                             op.value("dimensioning", "auto") == "auto" &&
                              last_sketch_solver_info["used"] == "autodim" &&
                              op.value("dimensions", J::array()).empty() &&
                              op.value("constraints", J::array()).empty());
@@ -1529,7 +1877,7 @@ static J sketch_attempt(const J &op, const J &approximations, const char *force_
                     has_arc = true;
             bool rigid_solved = false;
             J pre_rigid_targets = nullptr;
-            if (has_arc) {
+            if (has_arc || has_text_entity) {
                 pre_rigid_targets = section_target_snapshot(section, entities);
                 ProWSecerror rigid_error = nullptr;
                 if (ProSecerrorAlloc(&rigid_error) == PRO_TK_NO_ERROR) {
@@ -1568,8 +1916,8 @@ static J sketch_attempt(const J &op, const J &approximations, const char *force_
         }
         // Non-coordinates modes snapshot the pre-solve section so the solved
         // geometry can be measured against the same named entities afterwards.
-        if (deviation_targets.is_null())
-            deviation_targets = section_target_snapshot(section, entities);
+        if (deviation_targets.is_null() && !measurable_entities.empty())
+            deviation_targets = section_target_snapshot(section, measurable_entities);
         in_solve = true;
         J solver_info = solve_profile(section, solving_op);
         in_solve = false;
@@ -1580,7 +1928,9 @@ static J sketch_attempt(const J &op, const J &approximations, const char *force_
             solver_info["selection_reason"] = "autodim_failed_fallback_to_coordinates";
         }
         J deviation_regenerate =
-            geometry_deviation_stage(section, deviation_targets, deviation_policy);
+            deviation_targets.is_null()
+                ? skipped_geometry_deviation("text_entities_use_font_outlines")
+                : geometry_deviation_stage(section, deviation_targets, deviation_policy);
         // FEAT-039/W01: the weld residual is read back while the solved section is
         // still the one the entities were written into.
         double weld_residual = -1.0;
@@ -1615,7 +1965,9 @@ static J sketch_attempt(const J &op, const J &approximations, const char *force_
                         verify_coordinate_plan(saved, coordinate_plan["targets"],
                                                coordinate_plan["origin_id"], deviation_policy);
                 deviation_feature =
-                    geometry_deviation_stage(saved, deviation_targets, deviation_policy);
+                    deviation_targets.is_null()
+                        ? skipped_geometry_deviation("text_entities_use_font_outlines")
+                        : geometry_deviation_stage(saved, deviation_targets, deviation_policy);
             } catch (...) {
                 ProSectionFree(&saved);
                 throw;
@@ -1668,7 +2020,8 @@ static J sketch_attempt(const J &op, const J &approximations, const char *force_
             // Only a measured coordinates solve can prove a rigid translation.
             geometry_deviation["accepted_rigid"] = false;
         }
-        enforce_geometry_deviation(geometry_deviation, deviation_policy, deviation_context);
+        if (!has_text_entity || !measurable_entities.empty())
+            enforce_geometry_deviation(geometry_deviation, deviation_policy, deviation_context);
         solver_info["geometry_deviation"] = geometry_deviation;
         solver_info["sketch_shifted"] = sketch_shifted;
         J ids = J::object();

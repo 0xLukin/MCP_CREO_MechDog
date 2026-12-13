@@ -11,6 +11,10 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
+from creo_v2.compiler.sketch_preflight import (
+    validate_polygon_points,
+    weld_and_validate_sketch_entities,
+)
 from creo_v2.domain.errors import CreoV2Error, ErrorCode
 from creo_v2.domain.selector import parse_selector, verify_selector_revision
 
@@ -22,19 +26,23 @@ KNOWN_OPS: frozenset[str] = frozenset(
         "mirror_feature", "split_body", "split_bodies", "remove_body", "mirror_part",
         "replace_surface", "import_geometry", "set_accuracy", "set_parameter",
         "suppress", "resume", "delete_feature", "modify_dim",
+        "surface_offset", "surface_thicken", "thicken", "solidify",
+        "surface_loft", "boundary_blend", "traj_rib", "helical_sweep", "var_section_sweep",
         "macro:boss", "macro:snap_fit", "macro:lip_groove", "macro:rib_network",
         "macro:pin_hole_pair", "macro:mating_half", "macro:hinge_joint",
+        "macro:vent_array", "macro:clearance_pocket", "macro:panel_line",
+        "macro:gear", "macro:ratchet_joint", "macro:dovetail_slider", "macro:magnet_pocket",
     }
 )
-OP_ALIASES: dict[str, str] = {"fillet": "round", "cut": "extrude_cut"}
+OP_ALIASES: dict[str, str] = {"fillet": "round", "cut": "extrude_cut", "boundary_blend": "surface_loft"}
 SELECTOR_PARAM_KEYS: frozenset[str] = frozenset(
     {
         "selector", "target_selector", "faces", "edges", "open_faces", "hinge_face",
         "pull_ref", "split_plane", "splitting_object", "surface", "plane", "plane_ref",
-        "mirror_plane", "neutral_plane", "to_surface_ref", "depth2_surface_ref",
-        "replace_face", "target_face", "replaced_face", "face",
+        "mirror_plane", "neutral_plane", "neutral_plane2", "to_surface_ref", "depth2_surface_ref",
+        "replace_face", "target_face", "replaced_face", "face", "reference",
         "with_quilt", "replacement", "replacement_surface", "replacement_quilt", "quilt",
-        "references",
+        "quilt_ref", "split_by", "split_surface", "split_geom", "neutral_surface", "references",
     }
 )
 _AXIS_TO_PLANE: dict[str, str] = {"z": "XY", "x": "YZ", "y": "XZ"}
@@ -84,6 +92,25 @@ def normalize_sketch_entities(entities: list[Any], *, prefix: str = "e") -> list
                     ent["radius"] = round(float(ent["radius_mm"]), 4)
                 elif isinstance(ent.get("diameter_mm"), (int, float)):
                     ent["radius"] = round(float(ent["diameter_mm"]) * 0.5, 4)
+        elif etype == "text":
+            txt = str(ent.get("text") or ent.get("content") or ent.get("string") or ent.get("value") or "").strip()
+            if not txt:
+                raise CreoV2Error(
+                    ErrorCode.VALIDATION_ERROR,
+                    f"Sketch text entity '{name}' requires non-empty 'text'.",
+                    stage="offline_compile", guide_topic="dsl_ops",
+                )
+            ent["text"] = txt
+            orig = ent.get("origin") or ent.get("position") or [0.0, 0.0]
+            if isinstance(orig, (list, tuple)) and len(orig) == 2:
+                ent["origin"] = [round(float(orig[0]), 4), round(float(orig[1]), 4)]
+            h_raw = ent.get("height_mm", ent.get("height", 3.0))
+            if isinstance(h_raw, (int, float)) and not isinstance(h_raw, bool) and float(h_raw) > 0:
+                ent["height_mm"] = round(float(h_raw), 3)
+            else:
+                raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Sketch text '{name}' height_mm must be positive.", stage="offline_compile")
+            if "angle_deg" in ent and isinstance(ent["angle_deg"], (int, float)):
+                ent["angle_deg"] = round(float(ent["angle_deg"]), 3)
         out.append(ent)
     return out
 
@@ -247,18 +274,80 @@ def _check_string_label_refs(
                 )
 
 
-def _validate_op_specifics(canonical_op: str, params: dict[str, Any], idx: int, op_label: str | None) -> None:
+def _run_sketch_preflight_on_entities(
+    entities: list[dict[str, Any]], *, idx: int, op_label: str | None, warnings_out: list[str] | None
+) -> list[dict[str, Any]]:
+    pre = weld_and_validate_sketch_entities(entities, auto_weld=True)
+    if pre.degenerate_entities:
+        raise CreoV2Error(
+            ErrorCode.VALIDATION_ERROR,
+            f"Degenerate sketch geometry at op[{idx}]: {'; '.join(pre.degenerate_entities[:3])}",
+            stage="sketch_preflight", op_index=idx, op_label=op_label,
+            fix_hint="Remove zero-length lines or zero-radius arcs before submitting to Creo.",
+        )
+    if pre.self_intersections:
+        hit = pre.self_intersections[0]
+        raise CreoV2Error(
+            ErrorCode.VALIDATION_ERROR,
+            f"Self-intersecting sketch contour between '{hit['entity_a']}' and '{hit['entity_b']}' at {hit['point_mm']}.",
+            stage="sketch_preflight", op_index=idx, op_label=op_label,
+            fix_hint="Split or reorder crossing segments so the sketch loop is simple and non-self-intersecting.",
+        )
+    if warnings_out is not None and pre.warnings:
+        tag = op_label or f"op[{idx}]"
+        warnings_out.extend(f"{tag}: {w}" for w in pre.warnings)
+    return pre.entities
+
+
+def _validate_op_specifics(
+    canonical_op: str,
+    params: dict[str, Any],
+    idx: int,
+    op_label: str | None,
+    *,
+    current_revision: int | None = None,
+    defined_labels: set[str] | None = None,
+    existing_features: set[str] | None = None,
+    preflight_warnings: list[str] | None = None,
+) -> None:
     if canonical_op == "sketch":
         if "offset_mm" in params and "offset" not in params:
             params["offset"] = params["offset_mm"]
         if isinstance(params.get("entities"), list):
-            params["entities"] = normalize_sketch_entities(params["entities"], prefix=op_label or f"sk{idx + 1}")
+            norm = normalize_sketch_entities(params["entities"], prefix=op_label or f"sk{idx + 1}")
+            params["entities"] = _run_sketch_preflight_on_entities(
+                norm, idx=idx, op_label=op_label, warnings_out=preflight_warnings
+            )
     if canonical_op in ("extrude", "extrude_cut", "revolve", "revolve_cut"):
         prof = params.get("profile")
-        if isinstance(prof, dict) and isinstance(prof.get("entities"), list):
-            prof = dict(prof)
-            prof["entities"] = normalize_sketch_entities(prof["entities"], prefix=op_label or f"p{idx + 1}")
-            params["profile"] = prof
+        if isinstance(prof, dict):
+            if isinstance(prof.get("entities"), list):
+                prof = dict(prof)
+                norm = normalize_sketch_entities(prof["entities"], prefix=op_label or f"p{idx + 1}")
+                prof["entities"] = _run_sketch_preflight_on_entities(
+                    norm, idx=idx, op_label=op_label, warnings_out=preflight_warnings
+                )
+                params["profile"] = prof
+            elif str(prof.get("type", "")).lower() == "text":
+                txt = str(prof.get("text") or prof.get("content") or prof.get("string") or "").strip()
+                if not txt:
+                    raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Inline profile type='text' requires non-empty 'text'.", stage="offline_compile", op_index=idx, op_label=op_label)
+                prof = dict(prof)
+                prof["text"] = txt
+                h_raw = prof.get("height_mm", prof.get("height", 3.0))
+                if isinstance(h_raw, bool) or not isinstance(h_raw, (int, float)) or float(h_raw) <= 0:
+                    raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Inline profile type='text' requires positive 'height_mm'.", stage="offline_compile", op_index=idx, op_label=op_label)
+                prof["height_mm"] = round(float(h_raw), 3)
+                params["profile"] = prof
+            elif str(prof.get("type", "")).lower() == "polygon" and isinstance(prof.get("points"), list):
+                poly_issues = validate_polygon_points(prof["points"], label=op_label or f"op[{idx}]")
+                if poly_issues:
+                    raise CreoV2Error(
+                        ErrorCode.VALIDATION_ERROR,
+                        f"Invalid polygon profile: {poly_issues[0]}",
+                        stage="sketch_preflight", op_index=idx, op_label=op_label,
+                        fix_hint="Ensure polygon vertices are distinct and edges do not cross.",
+                    )
     if canonical_op == "macro:snap_fit" and params.get("molding_strategy") not in ("pass_through_hole", "lifter"):
         raise CreoV2Error(
             ErrorCode.VALIDATION_ERROR, "macro:snap_fit requires molding_strategy='pass_through_hole' or 'lifter'.",
@@ -268,6 +357,49 @@ def _validate_op_specifics(canonical_op: str, params: dict[str, Any], idx: int, 
         thickness = params.get("thickness_mm")
         if thickness is None or isinstance(thickness, bool) or not isinstance(thickness, (int, float)) or thickness <= 0:
             raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Op 'shell' requires positive 'thickness_mm'.", stage="offline_compile", op_index=idx, op_label=op_label, guide_topic="plastic_process")
+        spec_list = params.get("spec_thicknesses")
+        if isinstance(spec_list, list):
+            for s_idx, item in enumerate(spec_list):
+                if not isinstance(item, dict):
+                    raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"shell.spec_thicknesses[{s_idx}] must be an object.", stage="offline_compile", op_index=idx, op_label=op_label)
+                st = item.get("thickness_mm")
+                if isinstance(st, bool) or not isinstance(st, (int, float)) or float(st) <= 0:
+                    raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"shell.spec_thicknesses[{s_idx}] requires positive 'thickness_mm'.", stage="offline_compile", op_index=idx, op_label=op_label)
+                if "face" in item:
+                    _validate_selectors_in_value(
+                        item["face"], op_index=idx, op_label=op_label, current_revision=current_revision,
+                        defined_labels=defined_labels or set(), existing_features=existing_features or set(),
+                    )
+    if canonical_op == "round":
+        var_radii = params.get("variable_radii")
+        if isinstance(var_radii, list):
+            if len(var_radii) < 2:
+                raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "round.variable_radii requires at least 2 control points.", stage="offline_compile", op_index=idx, op_label=op_label)
+            for v_idx, pt in enumerate(var_radii):
+                if not isinstance(pt, dict):
+                    raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"round.variable_radii[{v_idx}] must be an object.", stage="offline_compile", op_index=idx, op_label=op_label)
+                t_val = pt.get("t", pt.get("param"))
+                r_val = pt.get("radius_mm")
+                if isinstance(t_val, bool) or not isinstance(t_val, (int, float)) or not (0.0 <= float(t_val) <= 1.0):
+                    raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"round.variable_radii[{v_idx}] requires 't' in [0.0, 1.0].", stage="offline_compile", op_index=idx, op_label=op_label)
+                if isinstance(r_val, bool) or not isinstance(r_val, (int, float)) or float(r_val) <= 0.0:
+                    raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"round.variable_radii[{v_idx}] requires positive 'radius_mm'.", stage="offline_compile", op_index=idx, op_label=op_label)
+    if canonical_op == "surface_offset":
+        off_v = params.get("offset_mm", params.get("distance_mm", params.get("distance")))
+        if off_v is not None and (isinstance(off_v, bool) or not isinstance(off_v, (int, float)) or float(off_v) <= 0.0):
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Op 'surface_offset' requires positive 'offset_mm'/'distance_mm'.", stage="offline_compile", op_index=idx, op_label=op_label)
+    if canonical_op in ("surface_thicken", "thicken"):
+        thk = params.get("thickness_mm", params.get("thickness"))
+        if thk is not None and (isinstance(thk, bool) or not isinstance(thk, (int, float)) or float(thk) <= 0.0):
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Op '{canonical_op}' requires positive 'thickness_mm'.", stage="offline_compile", op_index=idx, op_label=op_label)
+    if canonical_op == "traj_rib":
+        thk = params.get("thickness_mm", params.get("width_mm"))
+        if thk is not None and (isinstance(thk, bool) or not isinstance(thk, (int, float)) or float(thk) <= 0.0):
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Op 'traj_rib' requires positive 'thickness_mm'.", stage="offline_compile", op_index=idx, op_label=op_label)
+    if canonical_op == "helical_sweep":
+        pitch = params.get("pitch_mm", params.get("pitch"))
+        if pitch is not None and (isinstance(pitch, bool) or not isinstance(pitch, (int, float)) or float(pitch) <= 0.0):
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Op 'helical_sweep' requires positive 'pitch_mm'.", stage="offline_compile", op_index=idx, op_label=op_label)
     if canonical_op == "set_accuracy":
         acc = params.get("accuracy_mm", 0.001)
         if isinstance(acc, bool) or not isinstance(acc, (int, float)) or not (1e-5 <= float(acc) <= 0.1):
@@ -322,7 +454,11 @@ def _validate_op_specifics(canonical_op: str, params: dict[str, Any], idx: int, 
 
 
 def validate_and_normalize_ops(
-    ops_input: list[dict[str, Any]] | str, *, current_revision: int | None = None, existing_features: set[str] | None = None
+    ops_input: list[dict[str, Any]] | str,
+    *,
+    current_revision: int | None = None,
+    existing_features: set[str] | None = None,
+    preflight_warnings: list[str] | None = None,
 ) -> list[CompiledOp]:
     """Parse DSL, check op names with difflib suggestions, validate selectors & forward labels."""
     raw_ops = parse_raw_ops(ops_input)
@@ -367,7 +503,16 @@ def validate_and_normalize_ops(
             params, op_index=idx, op_label=op_label, defined_labels=defined_labels,
             all_batch_labels=all_batch_labels, existing_features=existing,
         )
-        _validate_op_specifics(canonical_op, params, idx, op_label)
+        _validate_op_specifics(
+            canonical_op,
+            params,
+            idx,
+            op_label,
+            current_revision=current_revision,
+            defined_labels=defined_labels,
+            existing_features=existing,
+            preflight_warnings=preflight_warnings,
+        )
 
         compiled.append(CompiledOp(index=idx, op=canonical_op, label=op_label, params=params))
         if op_label:

@@ -35,12 +35,29 @@ from creo_v2.ports.creo_engine import (
     CreoEnginePort,
     InterferenceItem,
     InterferenceSummary,
+    TransformSequenceResult,
 )
 from creo_v2.ports.media import ProgressCallback
 from creo_v2.ports.workspace_store import ModelIndexEntry, WorkspaceStorePort
 
-VALID_ACTIONS = frozenset({"place", "remove", "snapshot"})
-VALID_CONSTRAINT_TYPES = frozenset({"default", "csys", "mate", "align", "pin", "slider"})
+CORE_ASM_ACTIONS = frozenset({"place", "remove", "snapshot"})
+EXT_ASM_ACTIONS = frozenset(
+    {
+        "create_skeleton",
+        "skeleton_create",
+        "publish_geom",
+        "copy_geom",
+        "simprep",
+        "famtable",
+        "exploded_view",
+        "transform_sequence",
+    }
+)
+VALID_ACTIONS = CORE_ASM_ACTIONS | EXT_ASM_ACTIONS
+VALID_CONSTRAINT_TYPES = frozenset(
+    {"default", "csys", "mate", "align", "pin", "slider", "cylinder", "cylindrical", "ball", "planar"}
+)
+VALID_JOINT_TYPES = frozenset({"pin", "slider", "cylinder", "cylindrical", "ball", "planar"})
 VALID_SNAPSHOT_OPS = frozenset({"create", "apply", "update", "delete", "list"})
 COAXIAL_TOL_MM = 0.01
 AXIS_COS_TOL = math.cos(math.radians(0.5))
@@ -105,13 +122,21 @@ def _coaxial_distance_mm(
 
 def _validate_actions(actions: list[dict[str, Any]], *, has_sweep: bool = False) -> None:
     if not isinstance(actions, list) or (not actions and not has_sweep):
-        raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "'actions' must be a non-empty list (unless kinematic_sweep is set).", stage="offline_compile")
+        raise CreoV2Error(
+            ErrorCode.VALIDATION_ERROR,
+            "'actions' must be a non-empty list (unless kinematic_sweep or transform_sequence is set).",
+            stage="offline_compile",
+        )
     for idx, act in enumerate(actions):
         if not isinstance(act, dict):
             raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Action[{idx}] must be an object.", stage="offline_compile", op_index=idx)
         kind = act.get("action")
         if kind not in VALID_ACTIONS:
-            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Action[{idx}] invalid action '{kind}'. Allowed: place, remove, snapshot.", stage="offline_compile", op_index=idx)
+            raise CreoV2Error(
+                ErrorCode.VALIDATION_ERROR,
+                f"Action[{idx}] invalid action '{kind}'. Allowed: {', '.join(sorted(VALID_ACTIONS))}.",
+                stage="offline_compile", op_index=idx,
+            )
         if kind == "place":
             if not isinstance(act.get("component"), str) or not str(act["component"]).strip():
                 raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Action[{idx}] 'place' requires 'component'.", stage="offline_compile", op_index=idx)
@@ -124,8 +149,12 @@ def _validate_actions(actions: list[dict[str, Any]], *, has_sweep: bool = False)
                     )
             joint = act.get("joint")
             if joint is not None:
-                if not isinstance(joint, dict) or joint.get("type") not in ("pin", "slider"):
-                    raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Action[{idx}].joint requires type='pin' or 'slider'.", stage="offline_compile", op_index=idx)
+                if not isinstance(joint, dict) or joint.get("type") not in VALID_JOINT_TYPES:
+                    raise CreoV2Error(
+                        ErrorCode.VALIDATION_ERROR,
+                        f"Action[{idx}].joint requires type in {', '.join(sorted(VALID_JOINT_TYPES))}.",
+                        stage="offline_compile", op_index=idx,
+                    )
                 lo, hi = joint.get("min_limit"), joint.get("max_limit")
                 if isinstance(lo, (int, float)) and isinstance(hi, (int, float)) and float(lo) > float(hi):
                     raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Action[{idx}].joint min_limit ({lo}) > max_limit ({hi}).", stage="offline_compile", op_index=idx)
@@ -135,6 +164,71 @@ def _validate_actions(actions: list[dict[str, Any]], *, has_sweep: bool = False)
                 raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Action[{idx}] invalid snapshot op '{sop}'. Allowed: {', '.join(sorted(VALID_SNAPSHOT_OPS))}.", stage="offline_compile", op_index=idx)
             if sop != "list" and (not isinstance(act.get("name"), str) or not str(act["name"]).strip()):
                 raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Action[{idx}] snapshot op '{sop}' requires 'name'.", stage="offline_compile", op_index=idx)
+        elif kind == "copy_geom":
+            if not isinstance(act.get("source"), str) or not str(act["source"]).strip():
+                raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Action[{idx}] 'copy_geom' requires 'source'.", stage="offline_compile", op_index=idx)
+        elif kind == "transform_sequence":
+            _validate_transform_sequence(act)
+
+
+def _validate_transform_sequence(seq: dict[str, Any]) -> None:
+    if not isinstance(seq, dict):
+        raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "'transform_sequence' must be an object.", stage="offline_compile")
+    stages = seq.get("stages")
+    if not isinstance(stages, list) or not stages:
+        raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "transform_sequence requires non-empty 'stages' list.", stage="offline_compile")
+    for s_idx, st in enumerate(stages):
+        if not isinstance(st, dict) or not isinstance(st.get("joints"), list) or not st["joints"]:
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"transform_sequence.stages[{s_idx}] requires non-empty 'joints'.", stage="offline_compile")
+        for j_idx, jt in enumerate(st["joints"]):
+            if not isinstance(jt, dict):
+                raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"stages[{s_idx}].joints[{j_idx}] must be an object.", stage="offline_compile")
+            has_tgt = bool(str(jt.get("instance_name") or "").strip()) or (isinstance(jt.get("comp_path"), list) and len(jt["comp_path"]) > 0)
+            if not has_tgt:
+                raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"stages[{s_idx}].joints[{j_idx}] requires 'instance_name' or 'comp_path'.", stage="offline_compile")
+            step = jt.get("step", 15.0)
+            if isinstance(step, bool) or not isinstance(step, (int, float)) or float(step) <= 0:
+                raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"stages[{s_idx}].joints[{j_idx}] 'step' must be > 0.", stage="offline_compile")
+
+
+def _suggest_clearance_pockets(seq_res: TransformSequenceResult) -> list[dict[str, Any]]:
+    """Convert transform_sequence collision centroids into ready-to-use macro:clearance_pocket params."""
+    suggestions: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for col in seq_res.collisions:
+        if str(col.get("status", "FAIL")).upper() == "PASS":
+            continue
+        p1 = str(col.get("part_1") or col.get("instance_1") or "part_a")
+        p2 = str(col.get("part_2") or col.get("instance_2") or "part_b")
+        pk = _pair_key(p1, p2)
+        if pk in seen_pairs:
+            continue
+        seen_pairs.add(pk)
+        vol = max(0.2, float(col.get("volume_mm3", 1.0) or 1.0))
+        span = round(min(25.0, max(3.0, (vol ** (1.0 / 3.0)) * 2.2 + 1.0)), 2)
+        depth = round(min(6.0, max(0.6, (vol ** (1.0 / 3.0)) * 0.8 + 0.3)), 2)
+        cent = col.get("centroid_mm")
+        center = (
+            [round(float(cent[0]), 2), round(float(cent[1]), 2), round(float(cent[2]), 2)]
+            if isinstance(cent, (list, tuple)) and len(cent) == 3
+            else [0.0, 0.0, 0.0]
+        )
+        suggestions.append({
+            "target_part": p1,
+            "colliding_part": p2,
+            "stage": str(col.get("stage") or ""),
+            "macro": {
+                "op": "macro:clearance_pocket",
+                "label": f"clr_{_norm_part(p2)[:12]}",
+                "collision_point": center,
+                "width_mm": span,
+                "height_mm": span,
+                "depth_mm": depth,
+                "fillet_mm": 0.5,
+                "clearance_margin_mm": 0.3,
+            },
+        })
+    return suggestions
 
 
 def _validate_kinematic_sweep(sweep: dict[str, Any]) -> None:
@@ -398,6 +492,7 @@ class AssembleService:
         create: bool = False, expected_revision: int | None = None, idempotency_key: str | None = None,
         check_interference: bool = True, interference_allowlist: list[dict[str, Any]] | None = None,
         verify_mating_pairs: list[str] | None = None, kinematic_sweep: dict[str, Any] | None = None,
+        transform_sequence: dict[str, Any] | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         started = time.monotonic()
@@ -407,16 +502,36 @@ class AssembleService:
             except Exception:
                 pass
         ref = ModelRef.parse(target, default_type="assembly")
-        act_list = actions or []
+        act_list = list(actions or [])
         if kinematic_sweep is not None:
             _validate_kinematic_sweep(kinematic_sweep)
-        _validate_actions(act_list, has_sweep=kinematic_sweep is not None)
+        if transform_sequence is not None:
+            _validate_transform_sequence(transform_sequence)
+        _validate_actions(act_list, has_sweep=(kinematic_sweep is not None or transform_sequence is not None))
+
+        core_actions = [a for a in act_list if a.get("action") in CORE_ASM_ACTIONS]
+        ext_actions = [a for a in act_list if a.get("action") in EXT_ASM_ACTIONS]
+        if transform_sequence is not None:
+            ext_actions.append({"action": "transform_sequence", **transform_sequence})
+
+        # Pure extension / kinematic-sequence mode (no place/remove/snapshot/create) runs directly without v2_assemble rewrite
+        if not core_actions and kinematic_sweep is None and not create and ext_actions:
+            return self._jobs.run_with_progress(
+                "creo_assemble_ext",
+                lambda report, cancel_ev: self._run_extension_only(
+                    ref=ref, ext_actions=ext_actions, allowlist=interference_allowlist,
+                    started=started, report=report, cancel_event=cancel_ev,
+                ),
+                sync_budget_s=self._sync_budget_s,
+                progress_cb=progress_cb,
+            )
+
         entry = self._store.get_model_entry(ref)
         req_sha = request_digest({
             "ref": ref.normalized_key, "create": create, "expected_revision": expected_revision,
             "actions": act_list, "check_interference": check_interference,
             "allowlist": interference_allowlist or [], "verify_mating_pairs": verify_mating_pairs or [],
-            "kinematic_sweep": kinematic_sweep or {},
+            "kinematic_sweep": kinematic_sweep or {}, "transform_sequence": transform_sequence or {},
         })
         if (cached := check_idempotency_only(entry=entry, idempotency_key=idempotency_key, req_sha=req_sha)) is not None:
             return cached
@@ -429,7 +544,8 @@ class AssembleService:
         return self._jobs.run_with_progress(
             "creo_assemble",
             lambda report, cancel_ev: self._run_locked(
-                ref=ref, entry=entry, create=create, actions=act_list, check_interference=check_interference,
+                ref=ref, entry=entry, create=create, actions=core_actions, ext_actions=ext_actions,
+                check_interference=check_interference,
                 allowlist=interference_allowlist, verify_mating_pairs=verify_mating_pairs,
                 kinematic_sweep=kinematic_sweep, idempotency_key=idempotency_key,
                 request_sha256=req_sha, started=started, report=report, cancel_event=cancel_ev,
@@ -438,8 +554,203 @@ class AssembleService:
             progress_cb=progress_cb,
         )
 
+    def _dispatch_ext_actions(
+        self,
+        *,
+        ref: ModelRef,
+        ext_actions: list[dict[str, Any]],
+        allowlist: list[dict[str, Any]] | None,
+        report: ProgressCallback,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, list[dict[str, Any]]]:
+        """Dispatch Phase 2/3 skeleton, simprep, famtable, exploded_view, and transform_sequence actions."""
+        wdir = str(self._store.root_dir())
+        ext_summaries: list[dict[str, Any]] = []
+        seq_summary: dict[str, Any] | None = None
+        full_details: list[dict[str, Any]] = []
+
+        for idx, act in enumerate(ext_actions):
+            kind = str(act.get("action"))
+            report(f"ext_{kind}", min(0.90, 0.55 + 0.30 * ((idx + 1) / max(1, len(ext_actions)))))
+            if kind in ("create_skeleton", "skeleton_create"):
+                res_sk = self._engine.skeleton_create(
+                    ref,
+                    skeleton_name=str(act["skeleton_name"]) if act.get("skeleton_name") else None,
+                    datums=act.get("datums"),
+                    parameters=act.get("parameters"),
+                    template_path=str(act["template_path"]) if act.get("template_path") else None,
+                    overwrite=bool(act.get("overwrite", False)),
+                    save=bool(act.get("save", True)),
+                    work_dir=wdir,
+                )
+                ext_summaries.append({
+                    "action": "create_skeleton", "skeleton": res_sk.skeleton_model,
+                    "track": res_sk.track, "is_creo_skeleton": res_sk.is_creo_skeleton,
+                })
+                full_details.append(res_sk.model_dump(mode="json"))
+            elif kind == "publish_geom":
+                src_ref = ModelRef.parse(str(act.get("target") or act.get("source") or ref.ref), default_type="part")
+                res_pg = self._engine.publish_geom(
+                    src_ref, name=str(act.get("name", "PUB_GEOM_1")),
+                    refs=act.get("refs") or [], save=bool(act.get("save", True)), work_dir=wdir,
+                )
+                ext_summaries.append({
+                    "action": "publish_geom", "target": src_ref.ref,
+                    "feature": res_pg.feature_name, "refs": res_pg.refs_published,
+                })
+                full_details.append(res_pg.model_dump(mode="json"))
+            elif kind == "copy_geom":
+                dst_ref = ModelRef.parse(str(act.get("target") or ref.ref), default_type="part")
+                res_cg = self._engine.copy_geom(
+                    dst_ref,
+                    source=str(act["source"]),
+                    assembly=str(act.get("assembly") or ref.ref),
+                    publish_geom=str(act["publish_geom"]) if act.get("publish_geom") else None,
+                    refs=act.get("refs"),
+                    name=str(act.get("name", "COPY_GEOM_1")),
+                    dependency=str(act.get("dependency", "automatic")),
+                    enforce_skeleton_dag=bool(act.get("enforce_skeleton_dag", True)),
+                    save=bool(act.get("save", True)),
+                    work_dir=wdir,
+                )
+                ext_summaries.append({
+                    "action": "copy_geom", "target": dst_ref.ref,
+                    "feature": res_cg.feature_name, "dag": res_cg.dag_audit,
+                })
+                full_details.append(res_cg.model_dump(mode="json"))
+            elif kind == "simprep":
+                res_sr = self._engine.simprep(
+                    ref,
+                    action=str(act.get("op") or act.get("simprep_action") or "list"),
+                    name=str(act["name"]) if act.get("name") else None,
+                    default_rule=str(act.get("default_rule", "include")),
+                    rules=act.get("rules"),
+                    exclude_parts=act.get("exclude_parts"),
+                    graphics_parts=act.get("graphics_parts"),
+                    geometry_parts=act.get("geometry_parts"),
+                    master_parts=act.get("master_parts"),
+                    activate=bool(act.get("activate", False)),
+                    save=bool(act.get("save", True)),
+                    work_dir=wdir,
+                )
+                ext_summaries.append({
+                    "action": "simprep", "op": res_sr.action,
+                    "active_rep": res_sr.active_rep, "reps_count": len(res_sr.representations),
+                })
+                full_details.append(res_sr.model_dump(mode="json"))
+            elif kind == "famtable":
+                ft_ref = ModelRef.parse(str(act.get("target") or ref.ref))
+                res_ft = self._engine.famtable(
+                    ft_ref,
+                    action=str(act.get("op") or act.get("famtable_action") or "list"),
+                    instance_name=str(act["instance_name"]) if act.get("instance_name") else None,
+                    values=act.get("values"),
+                    output_dir=str(act["output_dir"]) if act.get("output_dir") else None,
+                    save_instance=bool(act.get("save_instance", False)),
+                    save=bool(act.get("save", True)),
+                    work_dir=wdir,
+                )
+                ext_summaries.append({
+                    "action": "famtable", "op": res_ft.action,
+                    "instances_count": len(res_ft.instances), "retrieved": res_ft.retrieved_model,
+                })
+                full_details.append(res_ft.model_dump(mode="json"))
+            elif kind == "exploded_view":
+                res_ex = self._engine.exploded_view(
+                    ref,
+                    action=str(act.get("op") or act.get("explode_action") or "render"),
+                    state_name=str(act.get("state_name", "EXPLODED_V2")),
+                    explode_factor=float(act.get("explode_factor", 1.5)),
+                    axis_bias=act.get("axis_bias"),
+                    custom_offsets=act.get("custom_offsets"),
+                    output_dir=str(act["output_dir"]) if act.get("output_dir") else None,
+                    view=str(act.get("view", "iso")),
+                    views=act.get("views"),
+                    save=bool(act.get("save", True)),
+                    work_dir=wdir,
+                )
+                ext_summaries.append({
+                    "action": "exploded_view", "state": res_ex.state_name,
+                    "image": res_ex.image_path, "offsets": len(res_ex.offsets_mm),
+                    "contaminated": res_ex.model_contaminated,
+                })
+                full_details.append(res_ex.model_dump(mode="json"))
+            elif kind == "transform_sequence":
+                res_ts = self._engine.transform_sequence(
+                    ref,
+                    stages=list(act.get("stages") or []),
+                    interference_allowlist=act.get("interference_allowlist") or allowlist,
+                    compute_clearance=bool(act.get("compute_clearance", True)),
+                    stop_on_first_collision=bool(act.get("stop_on_first_collision", False)),
+                    restore_initial=bool(act.get("restore_initial", True)),
+                    swept_envelope_stl=act.get("swept_envelope_stl"),
+                    work_dir=wdir,
+                    timeout_s=self._native_timeout_s,
+                )
+                pockets = _suggest_clearance_pockets(res_ts)
+                stl_path = (
+                    res_ts.swept_envelope_stl.get("path")
+                    if isinstance(res_ts.swept_envelope_stl, dict)
+                    else None
+                )
+                seq_summary = {
+                    "verdict": res_ts.verdict,
+                    "stages": res_ts.total_stages,
+                    "frames": res_ts.total_frames,
+                    "collisions": res_ts.collisions_count,
+                    "min_clearance_mm": res_ts.min_clearance_mm,
+                    "restored": res_ts.restored,
+                }
+                if stl_path:
+                    seq_summary["swept_envelope_stl"] = stl_path
+                if pockets:
+                    seq_summary["clearance_pocket_suggestions"] = pockets[:2]
+                full_details.append({
+                    "action": "transform_sequence",
+                    "result": res_ts.model_dump(mode="json"),
+                    "clearance_pocket_suggestions": pockets,
+                })
+        return ext_summaries, seq_summary, full_details
+
+    def _run_extension_only(
+        self,
+        *,
+        ref: ModelRef,
+        ext_actions: list[dict[str, Any]],
+        allowlist: list[dict[str, Any]] | None,
+        started: float,
+        report: ProgressCallback,
+        cancel_event: threading.Event,
+    ) -> dict[str, Any]:
+        if cancel_event.is_set():
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Assembly action cancelled before start.", stage="cancelled")
+        ext_summaries, seq_summary, full_details = self._dispatch_ext_actions(
+            ref=ref, ext_actions=ext_actions, allowlist=allowlist, report=report,
+        )
+        rpath = self._store.save_report(f"asm_ext_{ref.model_name}", {"target": ref.ref, "details": full_details})
+        try:
+            rel_rp = rpath.resolve().relative_to(self._store.root_dir().resolve()).as_posix()
+        except ValueError:
+            rel_rp = str(rpath)
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "model": {"ref": ref.ref},
+            "extensions": ext_summaries[:4],
+            "report_path": rel_rp,
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+        }
+        if seq_summary is not None:
+            payload["transform_sequence"] = seq_summary
+        while _json_bytes(payload) > MAX_ASM_ENVELOPE_BYTES and payload["extensions"]:
+            payload["extensions"].pop()
+        if _json_bytes(payload) > MAX_ASM_ENVELOPE_BYTES and isinstance(payload.get("transform_sequence"), dict):
+            payload["transform_sequence"].pop("clearance_pocket_suggestions", None)
+        report("done", 1.0)
+        return payload
+
     def _run_locked(
         self, *, ref: ModelRef, entry: ModelIndexEntry, create: bool, actions: list[dict[str, Any]],
+        ext_actions: list[dict[str, Any]],
         check_interference: bool, allowlist: list[dict[str, Any]] | None,
         verify_mating_pairs: list[str] | None, kinematic_sweep: dict[str, Any] | None,
         idempotency_key: str | None, request_sha256: str, started: float,
@@ -509,10 +820,27 @@ class AssembleService:
                 ks_summary["restored_to"] = ks.restored_value
             compact["kinematic_sweep"] = ks_summary
 
+        ext_summaries: list[dict[str, Any]] = []
+        seq_summary: dict[str, Any] | None = None
+        ext_full: list[dict[str, Any]] = []
+        if ext_actions:
+            ext_summaries, seq_summary, ext_full = self._dispatch_ext_actions(
+                ref=ref, ext_actions=ext_actions, allowlist=allowlist, report=report,
+            )
+
         compact, was_truncated = _fit_assemble_envelope(
             compact, all_intf_rows, all_mp_checks, res.placed, res.removed, res.snapshots
         )
-        if was_truncated or failed_cnt > 0:
+        if seq_summary is not None:
+            compact["transform_sequence"] = {
+                k: v for k, v in seq_summary.items() if k != "clearance_pocket_suggestions"
+            }
+            if _json_bytes(compact) > MAX_ASM_ENVELOPE_BYTES:
+                compact.pop("transform_sequence", None)
+                was_truncated = True
+        if ext_summaries:
+            compact["extensions_count"] = len(ext_summaries)
+        if was_truncated or failed_cnt > 0 or ext_full:
             full_report: dict[str, Any] = {
                 "target": ref.ref,
                 "revision": new_rev,
@@ -523,6 +851,7 @@ class AssembleService:
                 "placed": res.placed,
                 "removed": res.removed,
                 "snapshots": res.snapshots,
+                "extensions": ext_full,
             }
             rpath = self._store.save_report(f"asm_{ref.model_name}_r{new_rev}", full_report)
             try:

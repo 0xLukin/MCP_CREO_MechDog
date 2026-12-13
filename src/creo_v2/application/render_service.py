@@ -11,10 +11,11 @@ from typing import Any
 
 from creo_v2.domain.errors import CreoV2Error, ErrorCode
 from creo_v2.domain.models import ModelRef
-from creo_v2.ports.creo_engine import CreoEnginePort
+from creo_v2.ports.creo_engine import CreoEnginePort, ExplodedViewResult
+from creo_v2.ports.visual_diff import VisualDiffPort
 from creo_v2.ports.workspace_store import WorkspaceStorePort
 
-VALID_RENDER_MODES = frozenset({"single", "six_views", "section", "compare"})
+VALID_RENDER_MODES = frozenset({"single", "six_views", "section", "compare", "exploded"})
 MAX_INLINE_IMAGE_BYTES = 150 * 1024  # 150 KB ceiling for native ImageContent
 
 
@@ -162,11 +163,17 @@ def encode_preview_jpeg(src_path: str) -> bytes | None:
 
 
 class RenderService:
-    """Renders CAD snapshots/collages/3D sections without contaminating model state."""
+    """Renders CAD snapshots/collages/3D sections/exploded views & quantitative compare without mutating model state."""
 
-    def __init__(self, engine: CreoEnginePort, store: WorkspaceStorePort) -> None:
+    def __init__(
+        self,
+        engine: CreoEnginePort,
+        store: WorkspaceStorePort,
+        visual_diff: VisualDiffPort | None = None,
+    ) -> None:
         self._engine = engine
         self._store = store
+        self._visual_diff = visual_diff
 
     def render(
         self,
@@ -178,6 +185,8 @@ class RenderService:
         reference_image: str | None = None,
         inline_image: bool = True,
         output_dir: str | None = None,
+        explode_factor: float = 1.5,
+        state_name: str = "EXPLODED_V2",
     ) -> RenderOutput:
         if mode not in VALID_RENDER_MODES:
             raise CreoV2Error(
@@ -202,43 +211,95 @@ class RenderService:
         )
         out_root.mkdir(parents=True, exist_ok=True)
 
-        native_mode = "single" if mode == "compare" else mode
-        res = self._engine.render(
-            ref,
-            mode=native_mode,
-            output_dir=str(out_root),
-            section_planes=section_planes,
-            exclude_parts=exclude_parts,
-        )
-
+        extra_meta: dict[str, Any] = {}
         final_path: Path | None = None
         image_bytes: bytes | None = None
 
-        if mode == "six_views" and len(res.image_paths) > 1:
-            final_path = out_root / f"{ref.model_name}_six_views.jpg"
-            image_bytes = _stitch_six_views(res.image_paths, res.views, final_path)
-        elif mode == "compare" and reference_image and res.image_paths:
-            final_path = out_root / f"{ref.model_name}_compare.jpg"
-            image_bytes = _stitch_compare(res.image_paths[0], reference_image, final_path)
-        elif res.image_paths:
-            if len(res.image_paths) > 1:
-                final_path = out_root / f"{ref.model_name}_{mode}.jpg"
-                image_bytes = _stitch_six_views(res.image_paths, res.views, final_path)
-            else:
-                src_p = Path(res.image_paths[0])
-                final_path = out_root / f"{ref.model_name}_{mode}.jpg"
-                if src_p.is_file():
-                    image_bytes = _encode_single_file(str(src_p), final_path)
+        used_native_exploded = False
+        if mode == "exploded" and hasattr(self._engine, "exploded_view"):
+            exp_res = self._engine.exploded_view(
+                ref,
+                action="render",
+                state_name=state_name,
+                explode_factor=explode_factor,
+                output_dir=str(out_root),
+                work_dir=str(self._store.root_dir()),
+            )
+            if isinstance(exp_res, ExplodedViewResult):
+                used_native_exploded = True
+                img_paths = [str(i["path"]) for i in exp_res.images if isinstance(i.get("path"), str)]
+                if not img_paths and exp_res.image_path:
+                    img_paths = [exp_res.image_path]
+                views = [str(i.get("name", "exploded")) for i in exp_res.images] or ["exploded"]
+                elapsed_ms = exp_res.elapsed_ms
+                contaminated = exp_res.model_contaminated
+                extra_meta["state_name"] = exp_res.state_name
+                extra_meta["offsets_count"] = len(exp_res.offsets_mm)
+                if img_paths:
+                    src_p = Path(img_paths[0])
+                    final_path = out_root / f"{ref.model_name}_exploded.jpg"
+                    if src_p.is_file():
+                        image_bytes = _encode_single_file(str(src_p), final_path)
+        if not used_native_exploded:
+            native_mode = "single" if mode == "compare" else mode
+            res = self._engine.render(
+                ref,
+                mode=native_mode,
+                output_dir=str(out_root),
+                section_planes=section_planes,
+                exclude_parts=exclude_parts,
+            )
+            views = res.views
+            elapsed_ms = res.elapsed_ms
+            contaminated = res.model_mutated
+            img_paths = res.image_paths
+
+            if mode == "six_views" and len(img_paths) > 1:
+                final_path = out_root / f"{ref.model_name}_six_views.jpg"
+                image_bytes = _stitch_six_views(img_paths, views, final_path)
+            elif mode == "compare" and reference_image and img_paths:
+                final_path = out_root / f"{ref.model_name}_compare.jpg"
+                if self._visual_diff is not None:
+                    vd = self._visual_diff.compare(
+                        reference_image, img_paths[0], str(final_path), max_overlay_kb=148
+                    )
+                    if vd.overlay_bytes:
+                        image_bytes = vd.overlay_bytes
+                    elif vd.overlay_path and Path(vd.overlay_path).is_file():
+                        image_bytes = _encode_single_file(vd.overlay_path, final_path)
+                    else:
+                        image_bytes = _stitch_compare(img_paths[0], reference_image, final_path)
+                    extra_meta["visual_diff"] = {
+                        "iou": round(vd.iou, 4),
+                        "chamfer_px": round(vd.chamfer_px, 2),
+                        "chamfer_norm_pct": round(vd.chamfer_norm_pct, 2),
+                        "aspect_ratio_diff_pct": round(vd.aspect_ratio_diff_pct, 2),
+                        "verdict": vd.verdict,
+                        "quadrants": vd.quadrant_diff_pct,
+                        "suggestions": [s[:96] for s in vd.suggestions[:2]],
+                    }
+                else:
+                    image_bytes = _stitch_compare(img_paths[0], reference_image, final_path)
+            elif img_paths:
+                if len(img_paths) > 1:
+                    final_path = out_root / f"{ref.model_name}_{mode}.jpg"
+                    image_bytes = _stitch_six_views(img_paths, views, final_path)
+                else:
+                    src_p = Path(img_paths[0])
+                    final_path = out_root / f"{ref.model_name}_{mode}.jpg"
+                    if src_p.is_file():
+                        image_bytes = _encode_single_file(str(src_p), final_path)
 
         payload: dict[str, Any] = {
             "ok": True,
             "model": {"ref": ref.ref},
             "mode": mode,
-            "views": res.views,
-            "image_path": str(final_path) if final_path else (res.image_paths[0] if res.image_paths else None),
+            "views": views,
+            "image_path": str(final_path) if final_path else (img_paths[0] if img_paths else None),
             "image_bytes": len(image_bytes) if image_bytes is not None else 0,
-            "model_contaminated": res.model_mutated,
-            "elapsed_ms": res.elapsed_ms,
+            "model_contaminated": contaminated,
+            "elapsed_ms": elapsed_ms,
+            **extra_meta,
         }
         return RenderOutput(
             payload=payload,

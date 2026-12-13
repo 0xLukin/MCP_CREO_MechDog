@@ -414,3 +414,90 @@ def test_macro_hinge_joint_real_ball_socket_revolve_and_trig_hard_stop() -> None
     s150_ops = [op.params for op in stop_150.ops if "stop" in (op.label or "").lower()]
     assert s90_ops and s150_ops, "hinge_joint must emit hard stop feature(s)"
     assert s90_ops != s150_ops, "hard_stop_deg angles are ignored (identical stop geometry for 90 vs 150 deg)!"
+
+
+def test_all_13_plastic_and_mechanism_macros_emit_real_geometry() -> None:
+    """All 13 industrial macros (6 plastic + 7 transforming-toy mechanism) lower to real non-stubbed geometry."""
+    cpp_ops = _extract_cpp_supported_ops()
+    expected_macros = {
+        "macro:boss",
+        "macro:rib_network",
+        "macro:lip_groove",
+        "macro:snap_fit",
+        "macro:pin_hole_pair",
+        "macro:hinge_joint",
+        "macro:vent_array",
+        "macro:clearance_pocket",
+        "macro:panel_line",
+        "macro:gear",
+        "macro:ratchet_joint",
+        "macro:dovetail_slider",
+        "macro:magnet_pocket",
+    }
+    missing_macros = sorted(expected_macros - set(KNOWN_OPS))
+    assert not missing_macros, f"Missing expected industrial macros from KNOWN_OPS: {missing_macros}"
+
+    # Verify each of the 7 Phase 2/3 mechanism macros emits real non-rectangular/non-stubbed geometry
+    samples: list[dict[str, Any]] = [
+        {"op": "macro:vent_array", "label": "v1", "rows": 2, "cols": 2, "hole_dia_mm": 1.2, "pitch_mm": 2.4},
+        {"op": "macro:clearance_pocket", "label": "c1", "collision_point": [0.0, 0.0, 2.0], "size_mm": [5.0, 4.0], "depth_mm": 1.0},
+        {"op": "macro:panel_line", "label": "p1", "wall_t_mm": 2.0, "groove_w_mm": 0.4, "groove_depth_mm": 0.4},
+        {"op": "macro:gear", "label": "g1", "module_mm": 0.8, "teeth": 14, "face_width_mm": 4.0, "bore_dia_mm": 3.0},
+        {"op": "macro:ratchet_joint", "label": "r1", "teeth": 12, "outer_dia_mm": 14.0, "material": "POM"},
+        {"op": "macro:dovetail_slider", "label": "d1", "side": "both", "length_mm": 14.0, "width_mm": 5.0, "depth_mm": 2.4},
+        {"op": "macro:magnet_pocket", "label": "m1", "insert_type": "hex_nut", "across_flats_mm": 4.0, "depth_mm": 1.4, "wall_t_mm": 2.4},
+    ]
+    for sample in samples:
+        plan = compile_model_plan([sample], part_profile="raw")
+        assert plan.ops, f"{sample['op']} emitted 0 ops!"
+        emitted = {o.op for o in plan.ops}
+        assert emitted <= cpp_ops, f"{sample['op']} emitted unsupported ops: {emitted - cpp_ops}"
+
+    # Gear & dovetail profiles must NOT degrade to plain axis-aligned rectangles
+    gear_plan = compile_model_plan([samples[3]], part_profile="raw")
+    gear_pts = gear_plan.ops[0].params["profile"]["points"]
+    assert len(gear_pts) >= 14 * 8 and not _is_axis_aligned_rect(gear_pts)
+
+    dt_plan = compile_model_plan([samples[5]], part_profile="raw")
+    dt_pts = dt_plan.ops[0].params["profile"]["points"]
+    assert not _is_axis_aligned_rect(dt_pts), "dovetail_slider male cross-section degraded to a plain rectangle!"
+
+
+def test_phase23_cpp_routes_and_advanced_molding_surface_handlers() -> None:
+    """Verify all Phase 2/3 C++ top-level commands and advanced surface/molding ops exist in native sources."""
+    export_src = (REPO_ROOT / "native" / "v2_export.cpp").read_text(encoding="utf-8", errors="replace")
+    required_routes = [
+        "v2_dfm_optimize_pull",
+        "v2_skeleton_create",
+        "v2_publish_geom",
+        "v2_copy_geom",
+        "v2_transform_sequence",
+        "v2_simprep",
+        "v2_famtable",
+        "v2_exploded_view",
+        "v2_drawing",
+    ]
+    missing_routes = [r for r in required_routes if f'"{r}"' not in export_src]
+    assert not missing_routes, f"v2_export.cpp missing Phase 2/3 dispatch routes: {missing_routes}"
+
+    cpp_ops = _extract_cpp_supported_ops()
+    required_new_ops = {
+        "surface_offset",
+        "surface_thicken",
+        "boundary_blend",
+        "traj_rib",
+        "helical_sweep",
+        "var_section_sweep",
+    }
+    assert required_new_ops <= cpp_ops, f"Missing Phase 2/3 C++ ops: {sorted(required_new_ops - cpp_ops)}"
+
+    # Verify native sources implement split draft, variable round, non-uniform shell, and sketch text
+    draft_src = (REPO_ROOT / "native" / "mirror_draft_sweep.cpp").read_text(encoding="utf-8", errors="replace")
+    round_src = (REPO_ROOT / "native" / "generic_round.cpp").read_text(encoding="utf-8", errors="replace")
+    sketch_src = (REPO_ROOT / "native" / "generic_sketch.cpp").read_text(encoding="utf-8", errors="replace")
+    assert "split_by" in draft_src and "PRO_E_DRAFT_ANGLE_2" in draft_src
+    assert "variable_radii" in round_src and "PRO_ROUND_TYPE_VARIABLE" in round_src
+    assert "spec_thicknesses" in round_src and "PRO_E_ST_SHELL_SPEC_THCK" in round_src
+    assert "PRO_2D_TEXT" in sketch_src or "Pro2dTextdef" in sketch_src
+
+

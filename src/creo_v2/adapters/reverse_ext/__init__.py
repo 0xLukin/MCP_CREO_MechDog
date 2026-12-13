@@ -41,6 +41,10 @@ from creo_v2.adapters.reverse_ext.video_ingest import (
     resolve_codex_invocation,
     validate_media_path,
 )
+from creo_v2.adapters.reverse_ext.visual_diff import (
+    VisualDiffResult,
+    compute_visual_diff,
+)
 
 __all__ = [
     "CodexCliConfig",
@@ -52,6 +56,7 @@ __all__ = [
     "ReadOnlyStagingArea",
     "ReverseExtEngine",
     "SoftwareDfmHeatmapRenderer",
+    "VisualDiffResult",
     "align_mesh_to_skeleton",
     "apply_caliper_blueprint",
     "apply_fit_feedback",
@@ -59,6 +64,7 @@ __all__ = [
     "build_minimal_env",
     "build_review_checklist",
     "compute_mating_guidance",
+    "compute_visual_diff",
     "create_dfm_heatmap_renderer",
     "create_reverse_engine",
     "load_skeleton_yaml",

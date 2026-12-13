@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,14 @@ from creo_v2.application import (
     RenderService,
     ReverseService,
 )
-from creo_v2.ports import CreoEnginePort, DfmHeatmapPort, ReverseEnginePort, WorkspaceStorePort
+from creo_v2.ports import (
+    CreoEnginePort,
+    DfmHeatmapPort,
+    ReverseEnginePort,
+    VisualDiffPort,
+    VisualDiffResult,
+    WorkspaceStorePort,
+)
 
 
 @dataclass
@@ -35,6 +43,7 @@ class AppContainer:
     engine: CreoEnginePort
     reverse_engine: ReverseEnginePort | None
     heatmap_renderer: DfmHeatmapPort | None
+    visual_diff: VisualDiffPort | None
     jobs: JobManager
     inspect_svc: InspectService
     render_svc: RenderService
@@ -44,6 +53,60 @@ class AppContainer:
     export_svc: ExportService
     recover_svc: RecoverService
     reverse_svc: ReverseService
+
+
+class _VisualDiffAdapter(VisualDiffPort):
+    """Thin DIP bridge adapting adapters.reverse_ext.visual_diff.compute_visual_diff to VisualDiffPort."""
+
+    def __init__(self, fn: Any) -> None:
+        self._fn = fn
+
+    def compare(
+        self,
+        ref_img_path: str,
+        rendered_img_path: str,
+        out_overlay_path: str,
+        *,
+        max_overlay_kb: int = 150,
+    ) -> VisualDiffResult:
+        t0 = time.monotonic()
+        raw = self._fn(ref_img_path, rendered_img_path, out_overlay_path, max_overlay_kb=max_overlay_kb)
+        data: dict[str, Any] = (
+            raw.model_dump(mode="python")
+            if hasattr(raw, "model_dump")
+            else (dict(raw) if isinstance(raw, dict) else {})
+        )
+        overlay_path = data.get("overlay_path") or out_overlay_path
+        overlay_bytes: bytes | None = None
+        if isinstance(overlay_path, str) and Path(overlay_path).is_file():
+            try:
+                overlay_bytes = Path(overlay_path).read_bytes()
+            except OSError:
+                overlay_bytes = None
+        raw_shift = data.get("registration_shift_px")
+        shift_xy = (
+            (float(raw_shift[0]), float(raw_shift[1]))
+            if isinstance(raw_shift, (list, tuple)) and len(raw_shift) == 2
+            else (0.0, 0.0)
+        )
+        return VisualDiffResult(
+            iou=float(data.get("iou", 0.0)),
+            chamfer_px=float(data.get("chamfer_px", 0.0)),
+            chamfer_norm_pct=float(data.get("chamfer_norm_pct", 0.0)),
+            aspect_ratio_ref=float(data.get("aspect_ratio_ref", 1.0)),
+            aspect_ratio_rendered=float(data.get("aspect_ratio_rendered", 1.0)),
+            aspect_ratio_diff_pct=float(data.get("aspect_ratio_diff_pct", 0.0)),
+            registration_shift_px=shift_xy,
+            registration_scale=float(data.get("registration_scale", 1.0)),
+            quadrant_diff_pct=dict(data.get("quadrant_diff_pct") or {}),
+            verdict=str(data.get("verdict", "PASS")),
+            suggestions=list(data.get("suggestions") or []),
+            overlay_path=str(overlay_path) if overlay_path else None,
+            overlay_size_bytes=int(data.get("overlay_size_bytes", len(overlay_bytes or b""))),
+            overlay_bytes=overlay_bytes,
+            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            raw_metrics=data,
+        )
 
 
 def _try_load_reverse_engine(store: WorkspaceStorePort) -> ReverseEnginePort | None:
@@ -78,6 +141,16 @@ def _try_load_heatmap_renderer() -> DfmHeatmapPort | None:
     return None
 
 
+def _try_load_visual_diff() -> VisualDiffPort | None:
+    """Lazily load optional CPU OpenCV+NumPy visual_diff engine from adapters.reverse_ext."""
+    try:
+        mod: Any = importlib.import_module("creo_v2.adapters.reverse_ext.visual_diff")
+    except ImportError:
+        return None
+    fn = getattr(mod, "compute_visual_diff", None)
+    return _VisualDiffAdapter(fn) if callable(fn) else None
+
+
 def _default_repo_root() -> Path:
     env_root = os.environ.get("CREO_V2_WORKSPACE")
     if env_root:
@@ -96,6 +169,7 @@ def build_container(
     store: WorkspaceStorePort | None = None,
     reverse_engine: ReverseEnginePort | None = None,
     heatmap_renderer: DfmHeatmapPort | None = None,
+    visual_diff: VisualDiffPort | None = None,
     sync_budget_s: float = DEFAULT_SYNC_BUDGET_SECONDS,
     native_timeout_s: float = DEFAULT_BACKGROUND_TIMEOUT_SECONDS,
     load_reverse_ext: bool = True,
@@ -114,11 +188,16 @@ def build_container(
         if heatmap_renderer is not None
         else (_try_load_heatmap_renderer() if load_reverse_ext else None)
     )
+    wired_vdiff: VisualDiffPort | None = (
+        visual_diff
+        if visual_diff is not None
+        else (_try_load_visual_diff() if load_reverse_ext else None)
+    )
     jobs = JobManager(
         default_sync_budget_s=sync_budget_s,
         default_background_timeout_s=native_timeout_s,
     )
-    render_svc = RenderService(wired_engine, wired_store)
+    render_svc = RenderService(wired_engine, wired_store, wired_vdiff)
     dfm_svc = DfmService(wired_engine, wired_store, wired_heatmap)
     return AppContainer(
         workspace_root=root,
@@ -126,6 +205,7 @@ def build_container(
         engine=wired_engine,
         reverse_engine=wired_reverse,
         heatmap_renderer=wired_heatmap,
+        visual_diff=wired_vdiff,
         jobs=jobs,
         inspect_svc=InspectService(wired_engine, wired_store),
         render_svc=render_svc,

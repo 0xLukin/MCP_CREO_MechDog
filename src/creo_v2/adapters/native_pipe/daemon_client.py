@@ -42,18 +42,26 @@ from creo_v2.ports.creo_engine import (
     BomPartInfo,
     ClearanceItem,
     CreoEnginePort,
+    DrawingResult,
     EngineAssembleResult,
     EngineDfmResult,
     EngineExecResult,
     EngineExportResult,
     EngineInspectResult,
     EngineRenderResult,
+    ExplodedViewResult,
     FactoryArchiveResult,
+    FamtableResult,
     InterferenceItem,
     InterferenceSummary,
     KinematicSweepResult,
+    PullDirCandidate,
+    PullDirOptimizeResult,
     RoundtripRecord,
     SessionSnapshot,
+    SimprepResult,
+    SkeletonActionResult,
+    TransformSequenceResult,
 )
 from creo_v2.ports.dfm_heatmap import DFM_FLAG_SOLID_CORE, DfmMeshScalars
 
@@ -67,7 +75,46 @@ _CODE_MAP: dict[str, ErrorCode] = {e.value: e for e in ErrorCode}
 
 
 def _str_list(v: Any) -> list[str]:
-    return [str(x) for x in v] if isinstance(v, list) else []
+    if not isinstance(v, list):
+        return []
+    out: list[str] = []
+    for x in v:
+        if isinstance(x, dict):
+            lbl = x.get("name") or x.get("label") or x.get("id")
+            out.append(str(lbl) if lbl is not None else str(x))
+        else:
+            out.append(str(x))
+    return out
+
+
+def _safe_int(v: Any, default: int = 0) -> int:
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        return int(v)
+    if isinstance(v, (int, float)):
+        return int(v)
+    if isinstance(v, (list, tuple, dict, set)):
+        return len(v)
+    if isinstance(v, str):
+        try:
+            return int(float(v.strip()))
+        except ValueError:
+            return default
+    return default
+
+
+def _safe_float(v: Any, default: float = 0.0) -> float:
+    if v is None or isinstance(v, bool):
+        return default
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        try:
+            return float(v.strip())
+        except ValueError:
+            return default
+    return default
 
 
 def _default_transport(
@@ -135,15 +182,32 @@ def _map_native_error(resp: dict[str, Any], default_stage: str = "native_exec") 
         tk_code = err_obj.get("tk_code")
         code = ErrorCode.CAPABILITY_UNAVAILABLE if tk_code == -40 else _CODE_MAP.get(raw_code, ErrorCode.REGEN_FAILED)
         cands = err_obj.get("candidates")
+        details: dict[str, Any] = {}
+        raw_details = err_obj.get("details")
+        if isinstance(raw_details, dict):
+            details.update(raw_details)
+        for diag_key in (
+            "failed_op_index", "failed_op", "failed_label", "failed_feature_id",
+            "failed_feature_name", "failed_feature_type", "error_category",
+            "parent_ids", "child_ids", "tk_status", "raw_message", "failure_class",
+        ):
+            if diag_key in err_obj and diag_key not in details and err_obj[diag_key] is not None:
+                details[diag_key] = err_obj[diag_key]
+        if tk_code is not None:
+            details.setdefault("tk_code", tk_code)
+        op_idx = err_obj.get("op_index")
+        if not isinstance(op_idx, int) and isinstance(details.get("failed_op_index"), int):
+            op_idx = details["failed_op_index"]
+        op_lbl = err_obj.get("op_label") or details.get("failed_label")
         return CreoV2Error(
             code,
             str(err_obj.get("message") or resp.get("reason") or "Creo native command failed."),
             stage=str(err_obj.get("stage") or default_stage),
-            op_index=err_obj.get("op_index") if isinstance(err_obj.get("op_index"), int) else None,
-            op_label=str(err_obj["op_label"]) if err_obj.get("op_label") else None,
+            op_index=op_idx if isinstance(op_idx, int) else None,
+            op_label=str(op_lbl) if op_lbl else None,
             candidates=cands if isinstance(cands, list) else [],
             fix_hint=str(err_obj["fix_hint"]) if err_obj.get("fix_hint") else None,
-            details={"tk_code": tk_code} if tk_code is not None else {},
+            details=details,
         )
     return CreoV2Error(ErrorCode.DAEMON_UNAVAILABLE, str(resp.get("reason") or "Unknown native daemon error"), stage=default_stage)
 
@@ -373,13 +437,16 @@ class NativePipeCreoEngine(CreoEnginePort):
     def render(
         self, target: ModelRef, *, mode: str = "single", output_dir: str,
         section_planes: list[dict[str, Any]] | None = None, exclude_parts: list[str] | None = None,
+        explode_options: dict[str, Any] | None = None,
     ) -> EngineRenderResult:
         params: dict[str, Any] = {"target": target.ref, "mode": mode, "output_dir": output_dir, "hide_datums": True}
         if section_planes:
             params["section_planes"] = section_planes
         if exclude_parts:
             params["exclude_parts"] = exclude_parts
-        data = self._call_v2("v2_render", params, timeout_s=25.0)
+        if explode_options:
+            params.update(explode_options)
+        data = self._call_v2("v2_render", params, timeout_s=35.0 if mode == "exploded" else 25.0)
         paths: list[str] = []
         views: list[str] = []
         for entry in data.get("images", []) if isinstance(data.get("images"), list) else []:
@@ -654,7 +721,9 @@ class NativePipeCreoEngine(CreoEnginePort):
         return EngineDfmResult(
             model=ModelIdentity(ref=target.ref, revision=0, state_hash=str(m_raw.get("state_hash") or "")),
             verdict=verdict_v, stats=_as_dict(data.get("stats")), complexity=complexity,
-            findings=findings, mesh_scalars=mesh_scalars, elapsed_ms=int(data.get("elapsed_ms", 0)),
+            findings=findings, mesh_scalars=mesh_scalars,
+            allowed_interference_count=int(data.get("allowed_interference_count", 0)),
+            elapsed_ms=int(data.get("elapsed_ms", 0)),
         )
 
     def restore_from_checkpoint(self, target: ModelRef, checkpoint_file: str) -> EngineInspectResult:
@@ -760,6 +829,372 @@ class NativePipeCreoEngine(CreoEnginePort):
             bom_items=bom_items, exported_files=_str_list(data.get("exported_files")),
             roundtrip_verified=bool(data.get("roundtrip_verified", univ.get("all_roundtrip_verified", True))),
             warnings=_str_list(data.get("warnings")), elapsed_ms=int(data.get("elapsed_ms", 0)),
+        )
+
+    def dfm_optimize_pull(
+        self, target: ModelRef, *, candidate_dirs: list[tuple[float, float, float]] | None = None,
+        allow_sliders: bool = True, material: str = "ABS", surface_finish: str = "spark_erode",
+        work_dir: str | None = None, timeout_s: float = 60.0,
+    ) -> PullDirOptimizeResult:
+        params: dict[str, Any] = {
+            "target": target.ref,
+            "evaluate_sliders": allow_sliders,
+            "max_sliders": 2 if allow_sliders else 0,
+            "material": material,
+            "surface_finish": surface_finish,
+        }
+        if candidate_dirs:
+            params["candidate_dirs"] = [list(d) for d in candidate_dirs]
+        if work_dir:
+            params["work_dir"] = work_dir
+        data = self._call_v2("v2_dfm_optimize_pull", params, timeout_s=timeout_s)
+        cands: list[PullDirCandidate] = []
+        raw_cands = data.get("candidates") or data.get("ranking") or data.get("evaluations") or []
+        if isinstance(raw_cands, list):
+            for item in raw_cands:
+                if not isinstance(item, dict):
+                    continue
+                d_vec = _to_float3(item.get("pull_dir") or item.get("direction") or item.get("dir"))
+                uf = item.get("undercut_faces")
+                if uf is None:
+                    uf = item.get("undercut_face_count")
+                es = item.get("estimated_sliders")
+                if es is None:
+                    es = item.get("sliders")
+                el = item.get("estimated_lifters")
+                if el is None:
+                    el = item.get("lifters")
+                sc = item.get("score")
+                if sc is None:
+                    sc = item.get("moldability_score")
+                cands.append(PullDirCandidate(
+                    direction=d_vec,
+                    label=str(item.get("name") or item.get("label") or ""),
+                    undercut_area_mm2=_safe_float(item.get("undercut_area_mm2"), 0.0),
+                    undercut_faces=_safe_int(uf, 0),
+                    estimated_sliders=_safe_int(es, 0),
+                    estimated_lifters=_safe_int(el, 0),
+                    score=_safe_float(sc, 0.0),
+                ))
+        rec_dir = _to_float3(data.get("recommended_pull_dir") or (cands[0].direction if cands else (0.0, 0.0, 1.0)))
+        raw_sliders = data.get("recommended_slider_dirs") or []
+        rec_sliders = [_to_float3(v) for v in raw_sliders if isinstance(v, (list, tuple)) and len(v) == 3]
+        return PullDirOptimizeResult(
+            target=str(data.get("target") or target.ref),
+            recommended_pull_dir=rec_dir,
+            recommended_slider_dirs=rec_sliders,
+            candidates=cands,
+            elapsed_ms=_safe_int(data.get("elapsed_ms"), 0),
+            raw=data,
+        )
+
+    def skeleton_create(
+        self, target: ModelRef, *, skeleton_name: str | None = None,
+        datums: list[dict[str, Any]] | None = None, parameters: dict[str, Any] | None = None,
+        template_path: str | None = None, overwrite: bool = False, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> SkeletonActionResult:
+        params: dict[str, Any] = {"assembly": target.ref, "target": target.ref, "overwrite": overwrite, "save": save}
+        if skeleton_name:
+            params["skeleton_name"] = skeleton_name
+        if datums:
+            params["datums"] = datums
+        if parameters:
+            params["parameters"] = parameters
+        if template_path:
+            params["template_path"] = template_path
+        if work_dir:
+            params["work_dir"] = work_dir
+        data = self._call_v2("v2_skeleton_create", params, timeout_s=timeout_s, kill_on_timeout=True)
+        return SkeletonActionResult(
+            ok=True, action="skeleton_create", target=target.ref,
+            assembly=str(data.get("assembly") or target.ref),
+            skeleton_model=str(data.get("skeleton_model") or skeleton_name or ""),
+            skeleton_path=str(data.get("skeleton_path") or ""),
+            track=str(data.get("track") or ""),
+            is_creo_skeleton=bool(data.get("is_creo_skeleton", False)),
+            datums_created=_str_list(data.get("datums_created")),
+            parameters_set=_str_list(data.get("parameters_set")),
+            state_hash=str(data.get("state_hash") or ""),
+            assembly_state_hash=str(data.get("assembly_state_hash") or ""),
+            elapsed_ms=_safe_int(data.get("elapsed_ms"), 0), raw=data,
+        )
+
+    def publish_geom(
+        self, target: ModelRef, *, name: str = "PUB_GEOM_1",
+        refs: list[dict[str, Any] | str] | None = None, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> SkeletonActionResult:
+        params: dict[str, Any] = {"target": target.ref, "name": name, "refs": refs or [], "save": save}
+        if work_dir:
+            params["work_dir"] = work_dir
+        data = self._call_v2("v2_publish_geom", params, timeout_s=timeout_s, kill_on_timeout=True)
+        fid = data.get("feature_id")
+        raw_refs_pub = data.get("refs_published")
+        refs_cnt = (
+            _safe_int(data.get("refs_count"), len(refs or []))
+            if data.get("refs_count") is not None
+            else _safe_int(raw_refs_pub, len(refs or []))
+        )
+        return SkeletonActionResult(
+            ok=True, action="publish_geom", target=str(data.get("target") or target.ref),
+            feature_id=_safe_int(fid) if isinstance(fid, (int, float)) and not isinstance(fid, bool) else None,
+            feature_name=str(data.get("feature_name") or name),
+            refs_published=refs_cnt,
+            state_hash=str(data.get("state_hash") or ""),
+            elapsed_ms=_safe_int(data.get("elapsed_ms"), 0), raw=data,
+        )
+
+    def copy_geom(
+        self, target: ModelRef, *, source: str, assembly: str | None = None,
+        publish_geom: str | None = None, refs: list[dict[str, Any] | str] | None = None,
+        name: str = "COPY_GEOM_1", dependency: str = "automatic",
+        enforce_skeleton_dag: bool = True, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> SkeletonActionResult:
+        params: dict[str, Any] = {
+            "target": target.ref, "source": source, "name": name,
+            "dependency": dependency, "enforce_skeleton_dag": enforce_skeleton_dag, "save": save,
+        }
+        if assembly:
+            params["assembly"] = assembly
+        if publish_geom:
+            params["publish_geom"] = publish_geom
+        if refs:
+            params["refs"] = refs
+        if work_dir:
+            params["work_dir"] = work_dir
+        data = self._call_v2("v2_copy_geom", params, timeout_s=timeout_s, kill_on_timeout=True)
+        fid = data.get("feature_id")
+        return SkeletonActionResult(
+            ok=True, action="copy_geom", target=str(data.get("target") or target.ref),
+            assembly=assembly or "", skeleton_model=str(data.get("source") or source),
+            mode=str(data.get("mode") or ""), refs_mode=str(data.get("refs_mode") or ""),
+            feature_id=_safe_int(fid) if isinstance(fid, (int, float)) and not isinstance(fid, bool) else None,
+            feature_name=str(data.get("feature_name") or name),
+            dag_audit=_as_dict(data.get("dag_audit")),
+            state_hash=str(data.get("state_hash") or ""),
+            elapsed_ms=_safe_int(data.get("elapsed_ms"), 0), raw=data,
+        )
+
+    def transform_sequence(
+        self, target: ModelRef, *, stages: list[dict[str, Any]],
+        interference_allowlist: list[dict[str, Any]] | None = None,
+        compute_clearance: bool = True, stop_on_first_collision: bool = False,
+        restore_initial: bool = True,
+        swept_envelope_stl: dict[str, Any] | str | None = None,
+        work_dir: str | None = None, timeout_s: float = DEFAULT_LONG_OP_TIMEOUT_SECONDS,
+    ) -> TransformSequenceResult:
+        params: dict[str, Any] = {
+            "target": target.ref, "stages": stages,
+            "compute_clearance": compute_clearance,
+            "stop_on_first_collision": stop_on_first_collision,
+            "restore_initial": restore_initial,
+        }
+        if interference_allowlist:
+            params["interference_allowlist"] = interference_allowlist
+        if isinstance(swept_envelope_stl, str) and swept_envelope_stl.strip():
+            params["swept_envelope_stl"] = {"output_path": swept_envelope_stl.strip()}
+        elif isinstance(swept_envelope_stl, dict):
+            params["swept_envelope_stl"] = swept_envelope_stl
+        if work_dir:
+            params["work_dir"] = work_dir
+        data = self._call_v2("v2_transform_sequence", params, timeout_s=timeout_s, kill_on_timeout=True)
+        v_raw = str(data.get("verdict", "PASS")).upper()
+        verdict_v: Literal["PASS", "PASS_WITH_INTENT", "FAIL"] = (
+            "FAIL" if v_raw == "FAIL" else ("PASS_WITH_INTENT" if v_raw == "PASS_WITH_INTENT" else "PASS")
+        )
+        stl_raw = data.get("swept_envelope_stl")
+        stl_dict = stl_raw if isinstance(stl_raw, dict) else ({"path": stl_raw} if isinstance(stl_raw, str) else None)
+        collisions = [c for c in (data.get("collisions") or []) if isinstance(c, dict)]
+        stage_list = [s for s in (data.get("stages") or []) if isinstance(s, dict)]
+        mcf = data.get("min_clearance_frame")
+        return TransformSequenceResult(
+            ok=True, target=str(data.get("target") or target.ref), verdict=verdict_v,
+            total_stages=_safe_int(data.get("total_stages"), len(stage_list) or len(stages)),
+            total_frames=_safe_int(data.get("total_frames"), 0),
+            min_clearance_mm=_safe_float(data["min_clearance_mm"]) if isinstance(data.get("min_clearance_mm"), (int, float)) else None,
+            min_clearance_stage=str(data["min_clearance_stage"]) if data.get("min_clearance_stage") else None,
+            min_clearance_frame=_safe_int(mcf) if isinstance(mcf, (int, float)) and not isinstance(mcf, bool) else None,
+            collisions_count=_safe_int(data.get("collisions_count"), len(collisions)),
+            collisions=collisions, stages=stage_list, swept_envelope_stl=stl_dict,
+            restored=bool(data.get("restored", True)),
+            state_hash_before=str(data.get("state_hash_before") or ""),
+            state_hash_after=str(data.get("state_hash_after") or ""),
+            elapsed_ms=_safe_int(data.get("elapsed_ms"), 0), raw=data,
+        )
+
+    def simprep(
+        self, target: ModelRef, *, action: str = "list", name: str | None = None,
+        default_rule: str = "include", rules: list[dict[str, Any]] | None = None,
+        exclude_parts: list[str] | None = None, graphics_parts: list[str] | None = None,
+        geometry_parts: list[str] | None = None, master_parts: list[str] | None = None,
+        activate: bool = False, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> SimprepResult:
+        params: dict[str, Any] = {
+            "target": target.ref, "action": action, "default_rule": default_rule,
+            "activate": activate, "save": save,
+        }
+        if name:
+            params["name"] = name
+        if rules:
+            params["rules"] = rules
+        if exclude_parts:
+            params["exclude_parts"] = exclude_parts
+        if graphics_parts:
+            params["graphics_parts"] = graphics_parts
+        if geometry_parts:
+            params["geometry_parts"] = geometry_parts
+        if master_parts:
+            params["master_parts"] = master_parts
+        if work_dir:
+            params["work_dir"] = work_dir
+        data = self._call_v2("v2_simprep", params, timeout_s=timeout_s, kill_on_timeout=True)
+        reps = [r for r in (data.get("representations") or []) if isinstance(r, dict)]
+        return SimprepResult(
+            ok=True, target=str(data.get("target") or target.ref),
+            action=str(data.get("action") or action),
+            active_rep=str(data["active_rep"]) if data.get("active_rep") else None,
+            created_name=str(data["created_name"]) if data.get("created_name") else None,
+            items_configured=_safe_int(data.get("items_configured"), 0),
+            representations=reps, state_hash=str(data.get("state_hash") or ""),
+            elapsed_ms=_safe_int(data.get("elapsed_ms"), 0), raw=data,
+        )
+
+    def famtable(
+        self, target: ModelRef, *, action: str = "list", instance_name: str | None = None,
+        values: dict[str, Any] | None = None, output_dir: str | None = None,
+        save_instance: bool = False, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> FamtableResult:
+        params: dict[str, Any] = {
+            "target": target.ref, "action": action, "save_instance": save_instance, "save": save,
+        }
+        if instance_name:
+            params["instance_name"] = instance_name
+        if values:
+            params["values"] = values
+        if output_dir:
+            params["output_dir"] = output_dir
+        if work_dir:
+            params["work_dir"] = work_dir
+        data = self._call_v2("v2_famtable", params, timeout_s=timeout_s, kill_on_timeout=True)
+        cols = [c for c in (data.get("columns") or []) if isinstance(c, dict)]
+        insts = [i for i in (data.get("instances") or []) if isinstance(i, dict)]
+        raw_ret = data.get("retrieved_model")
+        if isinstance(raw_ret, dict):
+            ret_name = str(raw_ret.get("name") or raw_ret.get("model_name") or raw_ret)
+        elif raw_ret:
+            ret_name = str(raw_ret)
+        else:
+            ret_name = None
+        return FamtableResult(
+            ok=True, target=str(data.get("target") or target.ref),
+            action=str(data.get("action") or action), columns=cols, instances=insts,
+            retrieved_model=ret_name,
+            saved_path=str(data["saved_path"]) if data.get("saved_path") else None,
+            state_hash=str(data.get("state_hash") or ""),
+            elapsed_ms=_safe_int(data.get("elapsed_ms"), 0), raw=data,
+        )
+
+    def exploded_view(
+        self, target: ModelRef, *, action: str = "render", state_name: str = "EXPLODED_V2",
+        explode_factor: float = 1.5, axis_bias: list[float] | None = None,
+        custom_offsets: list[dict[str, Any]] | None = None, output_dir: str | None = None,
+        view: str = "iso", views: list[str] | None = None,
+        width: int = 800, height: int = 600, max_kb: int = 150, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> ExplodedViewResult:
+        params: dict[str, Any] = {
+            "target": target.ref, "action": action, "state_name": state_name,
+            "explode_factor": explode_factor, "view": view,
+            "width": width, "height": height, "max_kb": max_kb, "save": save,
+        }
+        if axis_bias:
+            params["axis_bias"] = axis_bias
+        if custom_offsets:
+            params["custom_offsets"] = custom_offsets
+        if output_dir:
+            params["output_dir"] = output_dir
+        if views:
+            params["views"] = views
+        if work_dir:
+            params["work_dir"] = work_dir
+        data = self._call_v2("v2_exploded_view", params, timeout_s=timeout_s)
+        imgs = [i for i in (data.get("images") or []) if isinstance(i, dict)]
+        first_img = str(imgs[0]["path"]) if imgs and isinstance(imgs[0].get("path"), str) else None
+        offs = [o for o in (data.get("offsets_mm") or []) if isinstance(o, dict)]
+        return ExplodedViewResult(
+            ok=True, target=str(data.get("target") or target.ref),
+            action=str(data.get("action") or action),
+            state_name=str(data.get("state_name") or state_name),
+            explode_states=_str_list(data.get("explode_states")),
+            offsets_mm=offs, images=imgs, image_path=first_img,
+            model_contaminated=bool(data.get("model_contaminated", False)),
+            state_hash_before=str(data.get("state_hash_before") or ""),
+            state_hash_after=str(data.get("state_hash_after") or ""),
+            elapsed_ms=_safe_int(data.get("elapsed_ms"), 0), raw=data,
+        )
+
+    def create_drawing(
+        self, target: ModelRef, *, output_dir: str, drawing_name: str | None = None,
+        sheet_size: str = "A3", scale: float | None = None, views: list[str] | None = None,
+        exploded_view: bool = False, display_style: str = "hidden",
+        show_dimensions: bool = True, max_dimensions: int = 24,
+        include_title_block: bool = True, include_bom_table: bool | None = None,
+        title: str | None = None, material: str | None = None, drawn_by: str | None = None,
+        export_formats: list[str] | None = None, keep_in_session: bool = False,
+        work_dir: str | None = None, timeout_s: float = 180.0,
+    ) -> DrawingResult:
+        params: dict[str, Any] = {
+            "target": target.ref, "output_dir": output_dir, "sheet_size": sheet_size,
+            "exploded_view": exploded_view, "display_style": display_style,
+            "show_dimensions": show_dimensions, "max_dimensions": max_dimensions,
+            "include_title_block": include_title_block, "keep_in_session": keep_in_session,
+            "export_formats": export_formats or ["drw", "pdf", "dxf"],
+        }
+        if drawing_name:
+            params["drawing_name"] = drawing_name
+        if scale is not None:
+            params["scale"] = scale
+        if views:
+            params["views"] = views
+        if include_bom_table is not None:
+            params["include_bom_table"] = include_bom_table
+        if title:
+            params["title"] = title
+        if material:
+            params["material"] = material
+        if drawn_by:
+            params["drawn_by"] = drawn_by
+        if work_dir:
+            params["work_dir"] = work_dir
+        data = self._call_v2("v2_drawing", params, timeout_s=timeout_s, kill_on_timeout=True)
+        files_raw = _as_dict(data.get("files"))
+        files = {str(k): str(v) for k, v in files_raw.items() if isinstance(v, str) and v}
+        fbytes_raw = _as_dict(data.get("file_bytes"))
+        fbytes = {str(k): _safe_int(v) for k, v in fbytes_raw.items() if isinstance(v, (int, float))}
+        sh_mm = data.get("sheet_mm")
+        sheet_tuple = (
+            (_safe_float(sh_mm[0], 420.0), _safe_float(sh_mm[1], 297.0))
+            if isinstance(sh_mm, (list, tuple)) and len(sh_mm) == 2
+            else (420.0, 297.0)
+        )
+        return DrawingResult(
+            ok=True, target=str(data.get("target") or target.ref),
+            target_type=str(data.get("target_type") or target.model_type),
+            drawing_name=str(data.get("drawing_name") or drawing_name or f"{target.model_name}_drw"),
+            sheet_size=str(data.get("sheet_size") or sheet_size),
+            sheet_mm=sheet_tuple, scale=_safe_float(data.get("scale"), scale or 1.0),
+            views_created=_str_list(data.get("views_created")),
+            dimensions_shown=_safe_int(data.get("dimensions_shown"), 0),
+            bom_rows=_safe_int(data.get("bom_rows"), 0),
+            files=files, file_bytes=fbytes,
+            drw_path=files.get("drw"), pdf_path=files.get("pdf"), dxf_path=files.get("dxf"),
+            exported_files=list(files.values()),
+            warnings=_str_list(data.get("warnings")),
+            elapsed_ms=_safe_int(data.get("elapsed_ms"), 0), raw=data,
         )
 
     def probe_licenses(self) -> dict[str, Any]:

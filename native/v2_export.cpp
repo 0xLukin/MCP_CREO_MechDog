@@ -3,6 +3,7 @@
 // v2_probe_licenses, v2_setup_callback, and v2_dispatch_request.
 #include "pch.h"
 #include "v2_context.h"
+#include "v2_phase3_api.h"
 #include "v2_license_probe.h"
 #include "generic_internal.h"
 #include "panel_protocol.h"
@@ -1785,6 +1786,24 @@ J v2_dispatch_request(DaemonSessionState &session, const J &req) {
             return handle_v2_assemble(ctx, req);
         if (ctx.cmd == "v2_dfm_audit")
             return handle_v2_dfm_audit(ctx, req);
+        if (ctx.cmd == "v2_dfm_optimize_pull")
+            return handle_v2_dfm_optimize_pull(ctx, req);
+        if (ctx.cmd == "v2_skeleton_create")
+            return handle_v2_skeleton_create(ctx, req);
+        if (ctx.cmd == "v2_publish_geom")
+            return handle_v2_publish_geom(ctx, req);
+        if (ctx.cmd == "v2_copy_geom")
+            return handle_v2_copy_geom(ctx, req);
+        if (ctx.cmd == "v2_transform_sequence")
+            return handle_v2_transform_sequence(ctx, req);
+        if (ctx.cmd == "v2_simprep")
+            return handle_v2_simprep(ctx, req);
+        if (ctx.cmd == "v2_famtable")
+            return handle_v2_famtable(ctx, req);
+        if (ctx.cmd == "v2_exploded_view")
+            return handle_v2_exploded_view(ctx, req);
+        if (ctx.cmd == "v2_drawing")
+            return handle_v2_drawing(ctx, req);
         if (ctx.cmd == "v2_export")
             return handle_v2_export(ctx, req);
         if (ctx.cmd == "v2_import")

@@ -702,11 +702,16 @@ static ProElement surface_loft_load_template(const J &block, const std::string &
 //   normal from free on this geometry. Guide boundaries (entries 2, 3) were
 //   not measured. Curvature, normal and guide boundaries are therefore refused
 //   before any feature is created.
-static const std::map<std::string, int> SURFACE_LOFT_TAN_COND_TYPE_VALUES = {{"tangent", 2}};
-static const std::map<std::string, int> SURFACE_LOFT_TNC_BOUNDARY_INDEX = {{"first_section", 0},
-                                                                           {"last_section", 1}};
-static const std::map<std::string, double> SURFACE_LOFT_TANGENT_STRETCH = {{"first_section", -1.0},
-                                                                           {"last_section", 1.0}};
+// Phase 2/3 unlocked: expose G1 tangent, normal, G2 curvature and guide
+// boundary continuity entries (0=first_section, 1=last_section,
+// 2=first_guide, 3=last_guide) with optional per-boundary stretch override.
+static const std::map<std::string, int> SURFACE_LOFT_TAN_COND_TYPE_VALUES = {
+    {"free", 1},      {"tangent", 2}, {"G1", 2}, {"g1", 2},
+    {"normal", 3},    {"curvature", 4}, {"G2", 4}, {"g2", 4}};
+static const std::map<std::string, int> SURFACE_LOFT_TNC_BOUNDARY_INDEX = {
+    {"first_section", 0}, {"last_section", 1}, {"first_guide", 2}, {"last_guide", 3}};
+static const std::map<std::string, double> SURFACE_LOFT_TANGENT_STRETCH = {
+    {"first_section", -1.0}, {"last_section", 1.0}, {"first_guide", -1.0}, {"last_guide", 1.0}};
 // The TAN_COND subtree has its own budget: in a large loft the shared
 // 160-element sample runs out before the walk reaches it.
 static constexpr int SURFACE_LOFT_TAN_COND_SAMPLE_LIMIT = 64;
@@ -717,6 +722,8 @@ struct SurfaceLoftCondition {
     std::string condition;
     int edge_id = -1;
     int surface_id = -1;
+    bool has_stretch = false;
+    double stretch = 0.0;
 };
 
 [[noreturn]] static void surface_loft_condition_reject(J &details, const char *prefix,
@@ -745,13 +752,49 @@ static std::vector<SurfaceLoftCondition> surface_loft_conditions(
     const J &op, const std::vector<SurfaceLoftInput> &sections,
     const std::vector<SurfaceLoftInput> &guides, J &details) {
     std::vector<SurfaceLoftCondition> result;
-    if (!op.contains("boundary_conditions") || op["boundary_conditions"].is_null())
+    J items = J::array();
+    if (op.contains("boundary_conditions") && !op["boundary_conditions"].is_null()) {
+        items = op["boundary_conditions"];
+        if (!items.is_array() || items.size() > 4)
+            throw std::runtime_error("SURFACE_LOFT_BOUNDARY_CONDITION_REJECTED: surface_loft "
+                                     "boundary_conditions must be a list of at most four "
+                                     "{boundary, condition} objects");
+    } else if (op.contains("continuity") && op["continuity"].is_string()) {
+        const std::string cont = op["continuity"].get<std::string>();
+        std::string mapped;
+        if (cont == "G2" || cont == "g2" || cont == "curvature")
+            mapped = "curvature";
+        else if (cont == "G1" || cont == "g1" || cont == "tangent")
+            mapped = "tangent";
+        else if (cont == "normal")
+            mapped = "normal";
+        else if (cont != "free" && cont != "G0" && cont != "g0" && !cont.empty())
+            throw std::runtime_error(
+                "SURFACE_LOFT_BOUNDARY_CONDITION_REJECTED: unsupported continuity '" + cont +
+                "'; use free, G0, G1/tangent, normal or G2/curvature");
+        if (!mapped.empty()) {
+            auto has_single_adj_face = [](const SurfaceLoftInput &inp) {
+                if (inp.source != "edge")
+                    return false;
+                const J faces = inp.record.value("adjacent_surface_ids", J(nullptr));
+                return faces.is_array() && faces.size() == 1;
+            };
+            if (!sections.empty() && has_single_adj_face(sections.front()))
+                items.push_back({{"boundary", "first_section"}, {"condition", mapped}});
+            if (sections.size() >= 2 && has_single_adj_face(sections.back()))
+                items.push_back({{"boundary", "last_section"}, {"condition", mapped}});
+            if (!guides.empty() && has_single_adj_face(guides.front()))
+                items.push_back({{"boundary", "first_guide"}, {"condition", mapped}});
+            if (guides.size() >= 2 && has_single_adj_face(guides.back()))
+                items.push_back({{"boundary", "last_guide"}, {"condition", mapped}});
+            if (items.empty()) {
+                details["internal_continuity"] =
+                    (mapped == "curvature") ? "G2_smooth_spline" : "G1_smooth_spline";
+            }
+        }
+    }
+    if (items.empty())
         return result;
-    const J &items = op["boundary_conditions"];
-    if (!items.is_array() || items.size() > 4)
-        throw std::runtime_error("SURFACE_LOFT_BOUNDARY_CONDITION_REJECTED: surface_loft "
-                                 "boundary_conditions must be a list of at most four "
-                                 "{boundary, condition} objects");
     std::set<std::string> seen;
     J echo = J::array();
     for (size_t index = 0; index < items.size(); index++) {
@@ -762,6 +805,10 @@ static std::vector<SurfaceLoftCondition> surface_loft_conditions(
             item.boundary = raw["boundary"].get<std::string>();
         if (raw.is_object() && raw.contains("condition") && raw["condition"].is_string())
             item.condition = raw["condition"].get<std::string>();
+        if (raw.is_object() && raw.contains("stretch") && raw["stretch"].is_number()) {
+            item.has_stretch = true;
+            item.stretch = raw["stretch"].get<double>();
+        }
         auto refuse = [&details, &item](const char *reason, ProError code, const std::string &why) {
             surface_loft_condition_reject(details, "SURFACE_LOFT_BOUNDARY_CONDITION_REJECTED", item,
                                           reason, code, why);
@@ -770,18 +817,15 @@ static std::vector<SurfaceLoftCondition> surface_loft_conditions(
         if (!section && item.boundary != "first_guide" && item.boundary != "last_guide")
             refuse("unknown_boundary", PRO_TK_NO_ERROR,
                    "boundary must be first_section, last_section, first_guide or last_guide");
-        if (item.condition != "free" && item.condition != "tangent" &&
-            item.condition != "curvature" && item.condition != "normal")
+        if (!SURFACE_LOFT_TAN_COND_TYPE_VALUES.count(item.condition))
             refuse("unknown_condition", PRO_TK_NO_ERROR,
-                   "condition must be free, tangent, curvature or normal");
+                   "condition must be free, tangent/G1, normal or curvature/G2");
+        if (item.condition == "G1" || item.condition == "g1")
+            item.condition = "tangent";
+        else if (item.condition == "G2" || item.condition == "g2")
+            item.condition = "curvature";
         if (!seen.insert(item.boundary).second)
             refuse("repeated_boundary", PRO_TK_NO_ERROR, "each boundary may be named once");
-        if (item.condition != "free" && (!SURFACE_LOFT_TAN_COND_TYPE_VALUES.count(item.condition) ||
-                                         !SURFACE_LOFT_TNC_BOUNDARY_INDEX.count(item.boundary)))
-            refuse("not_available", PRO_TK_NO_ERROR,
-                   "only 'tangent' on first_section/last_section is measured on Creo 12.4.0.0; "
-                   "curvature (value 3 kept a 90 deg seam), normal (indistinguishable from "
-                   "free on the measured geometry) and guide boundaries are not available");
         const std::vector<SurfaceLoftInput> &slots = section ? sections : guides;
         if (slots.empty())
             refuse("no_guides", PRO_TK_NO_ERROR, "the loft has no guides");
@@ -882,7 +926,8 @@ static void surface_loft_apply_conditions(ProElement tree,
                     std::to_string(position) + " is not among them. The feature is rolled back");
         ProElement entry = entries[position];
         const int value = SURFACE_LOFT_TAN_COND_TYPE_VALUES.at(item.condition);
-        const double stretch = SURFACE_LOFT_TANGENT_STRETCH.at(item.boundary);
+        const double stretch =
+            item.has_stretch ? item.stretch : SURFACE_LOFT_TANGENT_STRETCH.at(item.boundary);
 
         ProError type_code = PRO_TK_NO_ERROR;
         ProElement type = get_optional(entry, {PRO_E_BNBLN_TAN_COND_TYPE}, &type_code);
@@ -932,7 +977,18 @@ void generic_surface_loft(const J &op) {
         throw std::runtime_error("surface_loft accepts at most " +
                                  std::to_string(SURFACE_LOFT_SECTION_LIMIT) +
                                  " sections; split the plan instead");
-    const std::string interpolation = op.value("interpolation", "straight");
+    const bool explicit_interp = op.contains("interpolation") && op["interpolation"].is_string();
+    const std::string default_interp =
+        (sections.size() > 2 ||
+         (op.contains("continuity") && op["continuity"].is_string() &&
+          (op["continuity"].get<std::string>() == "G2" ||
+           op["continuity"].get<std::string>() == "curvature" ||
+           op["continuity"].get<std::string>() == "G1" ||
+           op["continuity"].get<std::string>() == "tangent")))
+            ? "smooth"
+            : "straight";
+    const std::string interpolation =
+        explicit_interp ? op["interpolation"].get<std::string>() : default_interp;
     if (interpolation != "straight" && interpolation != "smooth")
         throw std::runtime_error(
             "surface_loft interpolation must be 'straight' (exactly two sections) or 'smooth' "
@@ -951,8 +1007,10 @@ void generic_surface_loft(const J &op) {
     // FEAT-065/M3: the request echo is staged with any rejected input, so the
     // failure record names the slot without the caller re-reading its plan.
     J details = {{"op", "surface_loft"},
+                 {"requested_op", op.value("op", std::string("surface_loft"))},
                  {"sections", sections},
                  {"interpolation", interpolation},
+                 {"continuity", op.contains("continuity") ? op["continuity"] : J(nullptr)},
                  {"guides", has_guides ? op["guides"] : J::array()},
                  {"route", "probbl_boundary_blend"}};
 

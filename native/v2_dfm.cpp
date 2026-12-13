@@ -1107,7 +1107,7 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
                    std::chrono::steady_clock::now() - t_start)
             .count();
     };
-    constexpr long long kRpcTimeBudgetMs = 90;
+    constexpr long long kRpcTimeBudgetMs = 55;
 
     // Lazy Tier-1 shutoff_* label check ONLY on largest non-Tier-3 side walls whose draft < shutoff_min_deg!
     if (shutoff_check) {
@@ -1134,7 +1134,7 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
         std::sort(cand_surfs.begin(), cand_surfs.end(),
                   [](const auto &a, const auto &b) { return a.first > b.first; });
         size_t lazy_shutoff_rpcs = 0;
-        constexpr size_t kMaxLazyShutoffRpcs = 3;
+        constexpr size_t kMaxLazyShutoffRpcs = 2;
         for (const auto &cs : cand_surfs) {
             int sid = cs.second;
             auto cit = mesh->feat_name_cache.find(sid);
@@ -1353,7 +1353,7 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
     // Lazily enrich ONLY up to 4 uncached distinct-category defect faces with owning feature names (keeps cold audit <130ms even under load!)
     J defects_json = J::array();
     const size_t emit_n = std::min<size_t>(defects_vec.size(), static_cast<size_t>(max_defects));
-    const size_t kMaxFeatLookupRpc = 4;
+    const size_t kMaxFeatLookupRpc = 3;
     size_t rpc_lookups_used = 0;
     std::unordered_set<std::string> enriched_cats;
     for (size_t i = 0; i < emit_n; ++i) {
@@ -1595,6 +1595,379 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
     if (include_mesh)
         resp["mesh_scalars"] = std::move(mesh_scalars_json);
 
+    return ctx.ok(std::move(resp));
+}
+
+// ============================================================================
+// Command: v2_dfm_optimize_pull
+// Single ProPartTessellate + local FlatBvh (<150ms budget): evaluates 6 orthogonal
+// axes (+ optional custom candidate_dirs) + 1~2 orthogonal slider combinations and
+// ranks optimal main mold pull directions.
+// ============================================================================
+J handle_v2_dfm_optimize_pull(JobContext &ctx, const J &req) {
+    namespace fs = std::filesystem;
+    const auto t_start = std::chrono::steady_clock::now();
+
+    const std::string target = req.value("target", "");
+    if (target.empty())
+        return ctx.err("VALIDATION_ERROR", "target is required for v2_dfm_optimize_pull");
+
+    ctx.set_stage("dfm_opt_load");
+    ProMdl mdl = nullptr;
+    bool loaded_by_daemon = false;
+    std::string lmsg;
+    ProError lerr = ctx.session.resolve_or_load_model(target, mdl, loaded_by_daemon, lmsg);
+    if ((lerr != PRO_TK_NO_ERROR || !mdl) && req.contains("work_dir") &&
+        req["work_dir"].is_string() && !req["work_dir"].get<std::string>().empty()) {
+        fs::path tp(wide(target));
+        if (!tp.is_absolute()) {
+            fs::path wd(wide(req["work_dir"].get<std::string>()));
+            std::wstring cand = DaemonSessionState::resolve_disk_file((wd / tp).wstring());
+            if (!cand.empty())
+                lerr = ctx.session.resolve_or_load_model(utf8(cand), mdl, loaded_by_daemon, lmsg);
+        }
+    }
+    if (lerr != PRO_TK_NO_ERROR || !mdl)
+        return ctx.err("VALIDATION_ERROR", lmsg, "dfm_opt_load", static_cast<int>(lerr));
+
+    ProMdlType mt = PRO_MDL_PART;
+    ProMdlTypeGet(mdl, &mt);
+    if (mt != PRO_MDL_PART)
+        return ctx.err("VALIDATION_ERROR", "v2_dfm_optimize_pull requires a solid part (.prt).",
+                       "dfm_opt_load");
+
+    const std::string surface_finish = req.value("surface_finish", "spark_erode");
+    const double min_draft_req = surface_finish_min_draft_deg(surface_finish);
+    const int max_sliders = std::max(0, std::min(2, req.value("max_sliders", 2)));
+
+    struct CandidatePull {
+        std::string label;
+        double dir[3];
+        int priority = 0; // higher prefers +Z > -Z > +Y > -Y > +X > -X on tie
+    };
+    std::vector<CandidatePull> candidates;
+    auto push_candidate = [&](const std::string &lbl, const double raw[3], int prio) {
+        double d[3] = {raw[0], raw[1], raw[2]};
+        if (!normalize3(d))
+            return;
+        for (const auto &ex : candidates) {
+            if (dot3(ex.dir, d) > 0.9995)
+                return;
+        }
+        candidates.push_back({lbl, {d[0], d[1], d[2]}, prio});
+    };
+
+    if (req.contains("candidate_dirs") && req["candidate_dirs"].is_array() &&
+        !req["candidate_dirs"].empty()) {
+        int idx = 0;
+        for (const auto &cd : req["candidate_dirs"]) {
+            if (!cd.is_array() || cd.size() != 3)
+                continue;
+            double v[3] = {cd[0].get<double>(), cd[1].get<double>(), cd[2].get<double>()};
+            std::string lbl = "custom_" + std::to_string(++idx);
+            if (std::fabs(v[2] - 1.0) < 1e-4 && std::fabs(v[0]) < 1e-4 && std::fabs(v[1]) < 1e-4)
+                lbl = "+Z";
+            else if (std::fabs(v[2] + 1.0) < 1e-4 && std::fabs(v[0]) < 1e-4 && std::fabs(v[1]) < 1e-4)
+                lbl = "-Z";
+            else if (std::fabs(v[1] - 1.0) < 1e-4 && std::fabs(v[0]) < 1e-4 && std::fabs(v[2]) < 1e-4)
+                lbl = "+Y";
+            else if (std::fabs(v[1] + 1.0) < 1e-4 && std::fabs(v[0]) < 1e-4 && std::fabs(v[2]) < 1e-4)
+                lbl = "-Y";
+            else if (std::fabs(v[0] - 1.0) < 1e-4 && std::fabs(v[1]) < 1e-4 && std::fabs(v[2]) < 1e-4)
+                lbl = "+X";
+            else if (std::fabs(v[0] + 1.0) < 1e-4 && std::fabs(v[1]) < 1e-4 && std::fabs(v[2]) < 1e-4)
+                lbl = "-X";
+            push_candidate(lbl, v, 0);
+        }
+    }
+    if (candidates.empty()) {
+        const double d_pz[3] = {0.0, 0.0, 1.0};
+        const double d_nz[3] = {0.0, 0.0, -1.0};
+        const double d_py[3] = {0.0, 1.0, 0.0};
+        const double d_ny[3] = {0.0, -1.0, 0.0};
+        const double d_px[3] = {1.0, 0.0, 0.0};
+        const double d_nx[3] = {-1.0, 0.0, 0.0};
+        push_candidate("+Z", d_pz, 6);
+        push_candidate("-Z", d_nz, 5);
+        push_candidate("+Y", d_py, 4);
+        push_candidate("-Y", d_ny, 3);
+        push_candidate("+X", d_px, 2);
+        push_candidate("-X", d_nx, 1);
+    }
+
+    ctx.set_stage("dfm_opt_bvh");
+    bool bvh_cache_hit = false;
+    auto mesh = get_or_build_dfm_mesh(ctx.session, mdl, bvh_cache_hit);
+    if (!mesh || mesh->triangles.empty())
+        return ctx.err("REGEN_FAILED",
+                       "Part has no tessellated solid geometry for pull direction optimization.",
+                       "dfm_opt_bvh");
+
+    ctx.set_stage("dfm_opt_eval");
+    const size_t ntris = mesh->triangles.size();
+    const size_t kMaxOptSamples = 900;
+    struct OptSample {
+        size_t tri_idx = 0;
+        double weight_area = 0.0;
+        int surface_id = -1;
+        bool is_inner = false;
+    };
+    std::vector<OptSample> samples;
+    double total_surface_area = 0.0;
+    for (const auto &[sid, sm] : mesh->surfs)
+        total_surface_area += sm.area_mm2;
+    if (total_surface_area < 1e-6)
+        total_surface_area = 1.0;
+
+    if (ntris <= kMaxOptSamples) {
+        samples.reserve(ntris);
+        for (const auto &[sid, sm] : mesh->surfs) {
+            for (size_t idx : sm.tri_indices) {
+                if (mesh->tinfo[idx].area < 1e-6)
+                    continue;
+                samples.push_back({idx, mesh->tinfo[idx].area, sid, sm.is_inner});
+            }
+        }
+    } else {
+        const size_t stride = (ntris + kMaxOptSamples - 1) / kMaxOptSamples;
+        samples.reserve(kMaxOptSamples + mesh->surfs.size());
+        for (const auto &[sid, sm] : mesh->surfs) {
+            if (sm.tri_indices.empty())
+                continue;
+            size_t best_ti = sm.tri_indices[0];
+            for (size_t idx : sm.tri_indices)
+                if (mesh->tinfo[idx].area > mesh->tinfo[best_ti].area)
+                    best_ti = idx;
+            std::vector<size_t> picked;
+            picked.push_back(best_ti);
+            for (size_t k = 0; k < sm.tri_indices.size(); k += stride) {
+                size_t idx = sm.tri_indices[k];
+                if (idx != best_ti && mesh->tinfo[idx].area >= 1e-6)
+                    picked.push_back(idx);
+            }
+            double picked_area = 0.0;
+            for (size_t idx : picked)
+                picked_area += mesh->tinfo[idx].area;
+            const double scale_w =
+                (picked_area > 1e-9 && sm.area_mm2 > 0.0) ? (sm.area_mm2 / picked_area) : 1.0;
+            for (size_t idx : picked)
+                samples.push_back({idx, mesh->tinfo[idx].area * scale_w, sid, sm.is_inner});
+        }
+    }
+
+    struct PullEvalResult {
+        std::string axis_label;
+        double dir[3] = {0, 0, 1};
+        int priority = 0;
+        double score = 0.0;
+        double undercut_area_mm2 = 0.0;
+        int undercut_faces = 0;
+        double residual_undercut_area_mm2 = 0.0;
+        int residual_undercut_faces = 0;
+        double low_draft_area_mm2 = 0.0;
+        int low_draft_faces = 0;
+        double projected_area_mm2 = 0.0;
+        int estimated_sliders = 0;
+        int estimated_lifters = 0;
+        std::vector<std::array<double, 3>> rec_slider_dirs;
+    };
+
+    std::vector<PullEvalResult> results;
+    results.reserve(candidates.size());
+
+    for (const auto &cand : candidates) {
+        PullEvalResult r;
+        r.axis_label = cand.label;
+        r.dir[0] = cand.dir[0];
+        r.dir[1] = cand.dir[1];
+        r.dir[2] = cand.dir[2];
+        r.priority = cand.priority;
+        double pull_neg[3] = {-r.dir[0], -r.dir[1], -r.dir[2]};
+
+        std::vector<size_t> undercut_sample_indices;
+        std::unordered_set<int> undercut_sids;
+        std::unordered_set<int> low_draft_sids;
+        double proj_sum = 0.0;
+
+        for (size_t si = 0; si < samples.size(); ++si) {
+            const auto &sp = samples[si];
+            const auto &ti = mesh->tinfo[sp.tri_idx];
+            const double dp = dot3(ti.normal, r.dir);
+            const double abs_dp = std::min(1.0, std::fabs(dp));
+            proj_sum += sp.weight_area * abs_dp;
+
+            const double p_out[3] = {ti.centroid[0] + 0.03 * ti.normal[0],
+                                     ti.centroid[1] + 0.03 * ti.normal[1],
+                                     ti.centroid[2] + 0.03 * ti.normal[2]};
+            const bool vis_cav =
+                (dp >= -0.02) &&
+                !bvh_any_ray_hit(*mesh, p_out, r.dir, 0.02, 1e5, ti.surface_id, 0.05);
+            const bool vis_core =
+                (dp <= 0.02) &&
+                !bvh_any_ray_hit(*mesh, p_out, pull_neg, 0.02, 1e5, ti.surface_id, 0.05);
+            if (!vis_cav && !vis_core) {
+                r.undercut_area_mm2 += sp.weight_area;
+                undercut_sids.insert(sp.surface_id);
+                undercut_sample_indices.push_back(si);
+            } else {
+                const double draft_deg = std::asin(abs_dp) * kRadToDeg;
+                if (draft_deg < 45.0 && draft_deg < min_draft_req - 0.05) {
+                    r.low_draft_area_mm2 += sp.weight_area;
+                    low_draft_sids.insert(sp.surface_id);
+                }
+            }
+        }
+        r.projected_area_mm2 = 0.5 * proj_sum;
+        r.undercut_faces = static_cast<int>(undercut_sids.size());
+        r.low_draft_faces = static_cast<int>(low_draft_sids.size());
+
+        // Evaluate up to max_sliders orthogonal slider directions to relieve external undercuts
+        std::vector<uint8_t> resolved(undercut_sample_indices.size(), 0);
+        if (max_sliders > 0 && !undercut_sample_indices.empty()) {
+            double u_ax[3], v_ax[3];
+            ortho_basis(r.dir, u_ax, v_ax);
+            std::array<std::array<double, 3>, 4> orth_dirs = {{
+                {u_ax[0], u_ax[1], u_ax[2]},
+                {-u_ax[0], -u_ax[1], -u_ax[2]},
+                {v_ax[0], v_ax[1], v_ax[2]},
+                {-v_ax[0], -v_ax[1], -v_ax[2]},
+            }};
+            // Precompute visibility mask of each undercut sample for the 4 orthogonal sliders
+            std::vector<uint8_t> vis_mask(undercut_sample_indices.size(), 0);
+            for (size_t ui = 0; ui < undercut_sample_indices.size(); ++ui) {
+                const auto &sp = samples[undercut_sample_indices[ui]];
+                const auto &ti = mesh->tinfo[sp.tri_idx];
+                const double p_out[3] = {ti.centroid[0] + 0.03 * ti.normal[0],
+                                         ti.centroid[1] + 0.03 * ti.normal[1],
+                                         ti.centroid[2] + 0.03 * ti.normal[2]};
+                uint8_t mask = 0;
+                for (int sd_i = 0; sd_i < 4; ++sd_i) {
+                    const double *sd = orth_dirs[static_cast<size_t>(sd_i)].data();
+                    if (dot3(ti.normal, sd) >= -0.02 &&
+                        !bvh_any_ray_hit(*mesh, p_out, sd, 0.02, 1e5, ti.surface_id, 0.05)) {
+                        mask |= static_cast<uint8_t>(1u << sd_i);
+                    }
+                }
+                vis_mask[ui] = mask;
+            }
+
+            std::array<bool, 4> used_sd = {false, false, false, false};
+            for (int step = 0; step < max_sliders; ++step) {
+                int best_sd = -1;
+                double best_gain = 0.1; // require meaningful >= 0.1 mm2 relief
+                for (int sd_i = 0; sd_i < 4; ++sd_i) {
+                    if (used_sd[static_cast<size_t>(sd_i)])
+                        continue;
+                    double gain = 0.0;
+                    const uint8_t bit = static_cast<uint8_t>(1u << sd_i);
+                    for (size_t ui = 0; ui < undercut_sample_indices.size(); ++ui) {
+                        if (!resolved[ui] && (vis_mask[ui] & bit))
+                            gain += samples[undercut_sample_indices[ui]].weight_area;
+                    }
+                    if (gain > best_gain) {
+                        best_gain = gain;
+                        best_sd = sd_i;
+                    }
+                }
+                if (best_sd < 0)
+                    break;
+                used_sd[static_cast<size_t>(best_sd)] = true;
+                r.rec_slider_dirs.push_back(orth_dirs[static_cast<size_t>(best_sd)]);
+                const uint8_t bit = static_cast<uint8_t>(1u << best_sd);
+                for (size_t ui = 0; ui < undercut_sample_indices.size(); ++ui) {
+                    if (vis_mask[ui] & bit)
+                        resolved[ui] = 1;
+                }
+            }
+        }
+
+        std::unordered_set<int> res_sids, lifter_sids;
+        for (size_t ui = 0; ui < undercut_sample_indices.size(); ++ui) {
+            if (resolved[ui])
+                continue;
+            const auto &sp = samples[undercut_sample_indices[ui]];
+            r.residual_undercut_area_mm2 += sp.weight_area;
+            res_sids.insert(sp.surface_id);
+            if (sp.is_inner)
+                lifter_sids.insert(sp.surface_id);
+        }
+        r.residual_undercut_faces = static_cast<int>(res_sids.size());
+        r.estimated_sliders = static_cast<int>(r.rec_slider_dirs.size());
+        r.estimated_lifters = static_cast<int>(lifter_sids.size());
+
+        const double res_ratio = r.residual_undercut_area_mm2 / total_surface_area;
+        const double raw_ratio = r.undercut_area_mm2 / total_surface_area;
+        const double ld_ratio = r.low_draft_area_mm2 / total_surface_area;
+        const double proj_bonus = 4.0 * std::min(1.0, r.projected_area_mm2 / total_surface_area);
+        r.score = 100.0 - 180.0 * res_ratio - 40.0 * raw_ratio -
+                  12.0 * static_cast<double>(r.estimated_sliders) -
+                  18.0 * static_cast<double>(r.estimated_lifters) - 25.0 * ld_ratio + proj_bonus;
+        results.push_back(std::move(r));
+    }
+
+    std::sort(results.begin(), results.end(), [](const PullEvalResult &a, const PullEvalResult &b) {
+        if (std::fabs(a.score - b.score) > 1e-4)
+            return a.score > b.score;
+        if (std::fabs(a.residual_undercut_area_mm2 - b.residual_undercut_area_mm2) > 1e-3)
+            return a.residual_undercut_area_mm2 < b.residual_undercut_area_mm2;
+        if (a.estimated_sliders != b.estimated_sliders)
+            return a.estimated_sliders < b.estimated_sliders;
+        if (std::fabs(a.undercut_area_mm2 - b.undercut_area_mm2) > 1e-3)
+            return a.undercut_area_mm2 < b.undercut_area_mm2;
+        return a.priority > b.priority;
+    });
+
+    const int top_k = std::max(1, std::min(static_cast<int>(results.size()),
+                                           req.value("top_k", static_cast<int>(results.size()))));
+    J rankings = J::array();
+    for (int i = 0; i < top_k; ++i) {
+        const auto &r = results[static_cast<size_t>(i)];
+        J sdirs = J::array();
+        for (const auto &sd : r.rec_slider_dirs)
+            sdirs.push_back({round4(sd[0]), round4(sd[1]), round4(sd[2])});
+        rankings.push_back({
+            {"rank", i + 1},
+            {"axis_label", r.axis_label},
+            {"pull_dir", {round4(r.dir[0]), round4(r.dir[1]), round4(r.dir[2])}},
+            {"score", round3(r.score)},
+            {"undercut_area_mm2", round3(r.undercut_area_mm2)},
+            {"undercut_faces", r.undercut_faces},
+            {"residual_undercut_area_mm2", round3(r.residual_undercut_area_mm2)},
+            {"residual_undercut_faces", r.residual_undercut_faces},
+            {"low_draft_area_mm2", round3(r.low_draft_area_mm2)},
+            {"low_draft_faces", r.low_draft_faces},
+            {"projected_area_mm2", round3(r.projected_area_mm2)},
+            {"estimated_sliders", r.estimated_sliders},
+            {"estimated_lifters", r.estimated_lifters},
+            {"recommended_slider_dirs", std::move(sdirs)},
+        });
+    }
+
+    const auto &best = results.front();
+    J best_sdirs = J::array();
+    for (const auto &sd : best.rec_slider_dirs)
+        best_sdirs.push_back({round4(sd[0]), round4(sd[1]), round4(sd[2])});
+
+    const long long elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t_start)
+                                  .count();
+    J resp = {
+        {"model",
+         {{"name", mesh->model_name},
+          {"type", "part"},
+          {"state_hash", mesh->state_hash}}},
+        {"elapsed_ms", elapsed},
+        {"bvh_cache_hit", bvh_cache_hit},
+        {"samples_evaluated", samples.size()},
+        {"surface_finish", surface_finish},
+        {"min_draft_deg_required", min_draft_req},
+        {"max_sliders", max_sliders},
+        {"best_pull_dir", {round4(best.dir[0]), round4(best.dir[1]), round4(best.dir[2])}},
+        {"best_axis_label", best.axis_label},
+        {"best_slider_dirs", std::move(best_sdirs)},
+        {"best_score", round3(best.score)},
+        {"rankings", std::move(rankings)},
+    };
     return ctx.ok(std::move(resp));
 }
 

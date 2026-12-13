@@ -1,18 +1,23 @@
 // v2_render.cpp - GUI capability check, 6-view orthogonal rendering, and zero-pollution
 // true 3D planar cross-section rendering via ProXSectionPlanarCreate + ProMdlCombStateCreate/Activate.
 #include "pch.h"
-#include "v2_context.h"
+#include "v2_phase3_api.h"
+#include "v2_asm_internal.h"
 #include "preview.h"
+#include <ProAssembly.h>
 #include <ProAsmcomp.h>
 #include <ProAsmcomppath.h>
+#include <ProExpldstate.h>
 #include <ProXsec.h>
 #include <ProCombstate.h>
 #include <ProDtmPln.h>
 #include <ProWindows.h>
 #include <ProView.h>
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <map>
 #include <set>
 
 namespace creov2 {
@@ -465,7 +470,583 @@ void delete_temp_feature(ProSolid solid, int feat_id) {
     ProArrayFree(reinterpret_cast<ProArray *>(&ids));
 }
 
+// ============================================================================
+// Phase 3 Exploded View State & Zero-Pollution Color Exploded Render Helpers
+// ============================================================================
+struct TopCompGeom {
+    int comp_id = -1;
+    std::string inst_name;
+    std::string model_name;
+    double center_mm[3] = {0, 0, 0};
+    double size_mm[3] = {0, 0, 0};
+    bool valid = false;
+};
+
+J list_explode_states_json(ProSolid asm_solid, std::string &out_active_name) {
+    out_active_name = "Default";
+    ProExpldstate act = {};
+    if (ProExpldstateActiveGet(asm_solid, &act) == PRO_TK_NO_ERROR) {
+        ProName an = {};
+        if (ProExpldstateNameGet(&act, an) == PRO_TK_NO_ERROR && an[0])
+            out_active_name = utf8(an);
+    }
+    J arr = J::array({"Default"});
+    std::set<std::string> seen = {"DEFAULT"};
+    struct Ctx {
+        J *arr;
+        std::set<std::string> *seen;
+    } vctx{&arr, &seen};
+    auto cb = [](ProGeomitem *item, ProError st, ProAppData d) -> ProError {
+        if (st != PRO_TK_NO_ERROR || !item)
+            return PRO_TK_NO_ERROR;
+        auto *c = static_cast<Ctx *>(d);
+        ProExpldstate *es = static_cast<ProExpldstate *>(item);
+        ProName nm = {};
+        if (ProExpldstateNameGet(es, nm) == PRO_TK_NO_ERROR && nm[0]) {
+            std::string s = utf8(nm);
+            if (c->seen->insert(asm_detail::to_upper_ascii(s)).second)
+                c->arr->push_back(std::move(s));
+        }
+        return PRO_TK_NO_ERROR;
+    };
+    ProSolidExpldstateVisit(asm_solid, cb, nullptr, &vctx);
+    return arr;
+}
+
+ProExpldAnimMoveData *build_explode_moves_array(ProSolid asm_solid, double mm_scale, const J &req,
+                                                J &out_offsets_json) {
+    out_offsets_json = J::array();
+    // 1. Collect top-level active assembly components & their world centroids/extents
+    std::vector<TopCompGeom> comps;
+    struct WalkTop {
+        ProSolid asm_solid;
+        double mm_scale;
+        std::vector<TopCompGeom> *out;
+    } wt{asm_solid, mm_scale, &comps};
+
+    auto cb = [](ProFeature *f, ProError st, ProAppData d) -> ProError {
+        if (st != PRO_TK_NO_ERROR || !f)
+            return PRO_TK_NO_ERROR;
+        ProFeattype ft = PRO_FEAT_FIRST_FEAT;
+        ProFeatStatus fs = PRO_FEAT_INVALID;
+        if (ProFeatureTypeGet(f, &ft) != PRO_TK_NO_ERROR || ft != PRO_FEAT_COMPONENT)
+            return PRO_TK_NO_ERROR;
+        if (ProFeatureStatusGet(f, &fs) != PRO_TK_NO_ERROR || fs != PRO_FEAT_ACTIVE)
+            return PRO_TK_NO_ERROR;
+        ProAsmcomp comp = *f;
+        ProMdl child = nullptr;
+        if (ProAsmcompMdlGet(&comp, &child) != PRO_TK_NO_ERROR || !child)
+            return PRO_TK_NO_ERROR;
+        auto *w = static_cast<WalkTop *>(d);
+
+        TopCompGeom g;
+        g.comp_id = f->id;
+        ProMdlName cmn = {};
+        if (ProMdlMdlnameGet(child, cmn) == PRO_TK_NO_ERROR)
+            g.model_name = utf8(cmn);
+        ProName fn = {};
+        if (ProModelitemNameGet(f, fn) == PRO_TK_NO_ERROR && fn[0])
+            g.inst_name = utf8(fn);
+        if (g.inst_name.empty())
+            g.inst_name = g.model_name + "#" + std::to_string(f->id);
+
+        ProMatrix trf = {};
+        asm_detail::set_identity_matrix(trf);
+        ProIdTable id_tab = {};
+        id_tab[0] = f->id;
+        ProAsmcomppath cpath = {};
+        if (ProAsmcomppathInit(w->asm_solid, id_tab, 1, &cpath) == PRO_TK_NO_ERROR)
+            ProAsmcomppathTrfGet(&cpath, PRO_B_TRUE, trf);
+
+        Pro3dPnt box[2] = {};
+        if (compute_solid_geom_outline(child, box)) {
+            Aabb3 wb;
+            for (int ix = 0; ix < 2; ++ix)
+                for (int iy = 0; iy < 2; ++iy)
+                    for (int iz = 0; iz < 2; ++iz) {
+                        ProVector lp = {box[ix][0], box[iy][1], box[iz][2]};
+                        ProVector wp = {};
+                        ProPntTrfEval(lp, trf, wp);
+                        wb.expand(wp[0] * w->mm_scale, wp[1] * w->mm_scale, wp[2] * w->mm_scale);
+                    }
+            if (wb.valid()) {
+                for (int k = 0; k < 3; ++k) {
+                    g.center_mm[k] = 0.5 * (wb.lo[k] + wb.hi[k]);
+                    g.size_mm[k] = wb.hi[k] - wb.lo[k];
+                }
+                g.valid = true;
+            }
+        }
+        if (!g.valid) {
+            for (int k = 0; k < 3; ++k)
+                g.center_mm[k] = trf[3][k] * w->mm_scale;
+        }
+        w->out->push_back(std::move(g));
+        return PRO_TK_NO_ERROR;
+    };
+    ProSolidFeatVisit(asm_solid, cb, nullptr, &wt);
+    if (comps.empty())
+        return nullptr;
+
+    // 2. Parse optional custom_offsets override map
+    std::map<std::string, std::array<double, 3>> custom_map;
+    if (req.contains("custom_offsets") && req["custom_offsets"].is_array()) {
+        for (const auto &co : req["custom_offsets"]) {
+            if (!co.is_object() || !co.contains("offset_mm") || !co["offset_mm"].is_array() ||
+                co["offset_mm"].size() != 3)
+                continue;
+            std::string key = asm_detail::to_upper_ascii(
+                co.value("instance_name", co.value("component", "")));
+            if (!key.empty()) {
+                custom_map[key] = {co["offset_mm"][0].get<double>(),
+                                   co["offset_mm"][1].get<double>(),
+                                   co["offset_mm"][2].get<double>()};
+            }
+        }
+    }
+
+    // 3. Compute assembly centroid & characteristic radius
+    double asm_center[3] = {0, 0, 0};
+    Aabb3 asm_box;
+    for (const auto &c : comps) {
+        for (int k = 0; k < 3; ++k)
+            asm_center[k] += c.center_mm[k];
+        asm_box.expand(c.center_mm[0] - 0.5 * c.size_mm[0], c.center_mm[1] - 0.5 * c.size_mm[1],
+                       c.center_mm[2] - 0.5 * c.size_mm[2]);
+        asm_box.expand(c.center_mm[0] + 0.5 * c.size_mm[0], c.center_mm[1] + 0.5 * c.size_mm[1],
+                       c.center_mm[2] + 0.5 * c.size_mm[2]);
+    }
+    for (int k = 0; k < 3; ++k)
+        asm_center[k] /= static_cast<double>(comps.size());
+    double diag = 60.0;
+    if (asm_box.valid()) {
+        double dx = asm_box.hi[0] - asm_box.lo[0];
+        double dy = asm_box.hi[1] - asm_box.lo[1];
+        double dz = asm_box.hi[2] - asm_box.lo[2];
+        diag = std::max(20.0, std::sqrt(dx * dx + dy * dy + dz * dz));
+    }
+
+    const double factor = std::max(0.2, req.value("explode_factor", 1.5));
+    const double spread = (factor > 1.0) ? (factor - 1.0) : factor;
+    double bias[3] = {1.0, 1.0, 1.35};
+    if (req.contains("axis_bias") && req["axis_bias"].is_array() && req["axis_bias"].size() == 3) {
+        for (int k = 0; k < 3; ++k)
+            bias[k] = req["axis_bias"][k].get<double>();
+    }
+
+    ProExpldAnimMoveData *move_arr = nullptr;
+    if (ProArrayAlloc(0, sizeof(ProExpldAnimMoveData), 1,
+                      reinterpret_cast<ProArray *>(&move_arr)) != PRO_TK_NO_ERROR)
+        return nullptr;
+
+    for (size_t idx = 0; idx < comps.size(); ++idx) {
+        const auto &c = comps[idx];
+        double off_mm[3] = {0, 0, 0};
+        auto it = custom_map.find(asm_detail::to_upper_ascii(c.inst_name));
+        if (it == custom_map.end())
+            it = custom_map.find(asm_detail::to_upper_ascii(c.model_name));
+        if (it != custom_map.end()) {
+            off_mm[0] = it->second[0];
+            off_mm[1] = it->second[1];
+            off_mm[2] = it->second[2];
+        } else {
+            double v[3] = {c.center_mm[0] - asm_center[0], c.center_mm[1] - asm_center[1],
+                           c.center_mm[2] - asm_center[2]};
+            double vlen = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            double dir[3] = {0, 0, 1};
+            if (vlen > 1e-2) {
+                dir[0] = v[0] / vlen;
+                dir[1] = v[1] / vlen;
+                dir[2] = v[2] / vlen;
+            } else {
+                // Deterministic golden-angle fallback so concentric parts separate cleanly
+                double ang = static_cast<double>(idx) * 2.3999632297;
+                dir[0] = std::cos(ang) * 0.6;
+                dir[1] = std::sin(ang) * 0.6;
+                dir[2] = (idx % 2 == 0) ? 0.8 : -0.8;
+            }
+            double dist_mm = std::max(vlen, diag * 0.35) * spread;
+            // Keep index 0 anchor component lightly displaced only if there are >=3 parts and centered
+            if (comps.size() >= 3 && vlen < diag * 0.05 && idx == 0)
+                dist_mm = 0.0;
+            for (int k = 0; k < 3; ++k)
+                off_mm[k] = dir[k] * dist_mm * bias[k];
+        }
+
+        if (std::fabs(off_mm[0]) + std::fabs(off_mm[1]) + std::fabs(off_mm[2]) < 1e-4)
+            continue;
+
+        ProAsmcomppath *comp_set = nullptr;
+        if (ProArrayAlloc(1, sizeof(ProAsmcomppath), 1, reinterpret_cast<ProArray *>(&comp_set)) !=
+                PRO_TK_NO_ERROR ||
+            !comp_set)
+            continue;
+        ProIdTable id_tab = {};
+        id_tab[0] = c.comp_id;
+        if (ProAsmcomppathInit(asm_solid, id_tab, 1, &comp_set[0]) != PRO_TK_NO_ERROR) {
+            ProArrayFree(reinterpret_cast<ProArray *>(&comp_set));
+            continue;
+        }
+        ProVector tv = {off_mm[0] / mm_scale, off_mm[1] / mm_scale, off_mm[2] / mm_scale};
+        ProExpldAnimMoveData md = {};
+        if (ProExpldAnimDataTranslatemoveInit(tv, comp_set, &md) == PRO_TK_NO_ERROR) {
+            ProArrayObjectAdd(reinterpret_cast<ProArray *>(&move_arr), PRO_VALUE_UNUSED, 1, &md);
+            out_offsets_json.push_back({
+                {"instance_name", c.inst_name},
+                {"model_name", c.model_name},
+                {"offset_mm",
+                 {std::round(off_mm[0] * 100.0) / 100.0, std::round(off_mm[1] * 100.0) / 100.0,
+                  std::round(off_mm[2] * 100.0) / 100.0}},
+            });
+        } else {
+            ProArrayFree(reinterpret_cast<ProArray *>(&comp_set));
+        }
+    }
+    return move_arr;
+}
+
+bool capture_raster_capped_kb(ProMdl mdl, int win_id, ProMatrix view_mat,
+                              const std::wstring &out_file, double w_in, double h_in, int max_kb,
+                              long long &out_bytes, std::string &err_msg) {
+    double cur_w = w_in, cur_h = h_in;
+    const long long limit_bytes = static_cast<long long>(std::max(16, max_kb)) * 1024LL;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (!capture_raster_view(mdl, win_id, view_mat, out_file, cur_w, cur_h, out_bytes, err_msg,
+                                 true))
+            return false;
+        if (out_bytes <= limit_bytes)
+            return true;
+        // Scale down gently to stay strictly under max_kb budget
+        double ratio = std::sqrt(static_cast<double>(limit_bytes) /
+                                 static_cast<double>(std::max<long long>(out_bytes, 1))) *
+                       0.85;
+        ratio = std::clamp(ratio, 0.45, 0.85);
+        cur_w = std::max(2.5, cur_w * ratio);
+        cur_h = std::max(2.0, cur_h * ratio);
+    }
+    return out_bytes > 0;
+}
+
 } // namespace
+
+// ============================================================================
+// Command: v2_exploded_view (list / create / render / delete)
+// ============================================================================
+J handle_v2_exploded_view(JobContext &ctx, const J &req) {
+    namespace fs = std::filesystem;
+    ctx.set_stage("exploded_load");
+    const std::string target = req.value("target", req.value("assembly", ""));
+    const std::string work_dir = req.value("work_dir", "");
+    const std::string action_raw = req.value("action", "render");
+    const std::string action = asm_detail::to_upper_ascii(action_raw);
+    const std::string state_name = req.value("state_name", "EXPLODED_V2");
+    const bool do_save = req.value("save", action == "CREATE" || action == "DELETE");
+
+    if (target.empty())
+        return ctx.err("VALIDATION_ERROR", "target (or assembly) is required for v2_exploded_view");
+
+    ProMdl src_mdl = nullptr;
+    bool loaded = false;
+    std::string lmsg;
+    ProError lerr = ctx.session.resolve_or_load_model(target, src_mdl, loaded, lmsg);
+    if ((lerr != PRO_TK_NO_ERROR || !src_mdl) && !work_dir.empty()) {
+        fs::path wp(wide(work_dir)), tp(wide(target));
+        if (!tp.is_absolute()) {
+            std::wstring cand = DaemonSessionState::resolve_disk_file((wp / tp).wstring());
+            if (cand.empty() && !tp.has_extension())
+                cand = DaemonSessionState::resolve_disk_file((wp / (tp.wstring() + L".asm")).wstring());
+            if (!cand.empty()) {
+                ScopedWorkDir wd(fs::path(cand).parent_path().wstring());
+                lerr = ctx.session.resolve_or_load_model(utf8(cand), src_mdl, loaded, lmsg);
+            }
+        }
+    }
+    if (lerr != PRO_TK_NO_ERROR || !src_mdl)
+        return ctx.err("VALIDATION_ERROR", lmsg, "exploded_load", static_cast<int>(lerr));
+
+    ProMdlType mt = PRO_MDL_PART;
+    ProMdlTypeGet(src_mdl, &mt);
+    if (mt != PRO_MDL_ASSEMBLY)
+        return ctx.err("VALIDATION_ERROR", "Exploded view requires an assembly (.asm) model.");
+
+    ProSolid asm_solid = static_cast<ProSolid>(src_mdl);
+    ProAssembly asm_handle = static_cast<ProAssembly>(src_mdl);
+    FastSummaryResult before_s = compute_fast_summary(src_mdl, &ctx.session, false, false);
+    const double mm_scale = before_s.mm_scale > 0.0 ? before_s.mm_scale : 1.0;
+
+    if (action == "LIST") {
+        std::string active_name;
+        J states = list_explode_states_json(asm_solid, active_name);
+        ProBoolean is_exp = PRO_B_FALSE;
+        ProAssemblyIsExploded(asm_handle, &is_exp);
+        return ctx.ok({
+            {"target", before_s.model_name},
+            {"action", "list"},
+            {"active_state", active_name},
+            {"is_exploded", is_exp == PRO_B_TRUE},
+            {"explode_states", std::move(states)},
+            {"state_hash", before_s.state_hash},
+        });
+    }
+
+    if (action == "DELETE") {
+        ProName en = {};
+        wcscpy_s(en, PRO_NAME_SIZE, wide(state_name).c_str());
+        ProExpldstate es = {};
+        ProError ie = ProExpldstateInit(en, PRO_VALUE_UNUSED, asm_solid, &es);
+        if (ie != PRO_TK_E_FOUND && ie != PRO_TK_NO_ERROR)
+            return ctx.err("VALIDATION_ERROR", "Explode state not found: " + state_name);
+        ProAssemblyUnexplode(asm_handle);
+        ProError de = ProExpldstateDelete(&es);
+        if (de != PRO_TK_NO_ERROR)
+            return ctx.err("REGEN_FAILED", "ProExpldstateDelete failed", "exploded_delete",
+                           static_cast<int>(de));
+        if (do_save) {
+            ProPath orig = {};
+            if (ProMdlOriginGet(src_mdl, orig) == PRO_TK_NO_ERROR && orig[0]) {
+                fs::path od = fs::path(orig).parent_path();
+                ScopedWorkDir wd(od.wstring());
+                ProPath dest = {};
+                wcscpy_s(dest, PRO_PATH_SIZE, od.wstring().c_str());
+                ProMdlnameBackup(src_mdl, dest);
+            }
+        }
+        std::string active_name;
+        J states = list_explode_states_json(asm_solid, active_name);
+        FastSummaryResult after_s = compute_fast_summary(src_mdl, &ctx.session, false, false);
+        return ctx.ok({
+            {"target", before_s.model_name},
+            {"action", "delete"},
+            {"state_name", state_name},
+            {"explode_states", std::move(states)},
+            {"state_hash_before", before_s.state_hash},
+            {"state_hash_after", after_s.state_hash},
+        });
+    }
+
+    if (action == "CREATE") {
+        ctx.set_stage("exploded_create");
+        ProName en = {};
+        std::wstring wn = wide(state_name);
+        if (wn.size() >= PRO_NAME_SIZE)
+            wn = wn.substr(0, PRO_NAME_SIZE - 1);
+        wcscpy_s(en, PRO_NAME_SIZE, wn.c_str());
+
+        ProExpldstate old_es = {};
+        ProError oe = ProExpldstateInit(en, PRO_VALUE_UNUSED, asm_solid, &old_es);
+        if (oe == PRO_TK_E_FOUND || oe == PRO_TK_NO_ERROR) {
+            ProAssemblyUnexplode(asm_handle);
+            ProExpldstateDelete(&old_es);
+        }
+
+        J offsets_json = J::array();
+        ProExpldAnimMoveData *moves =
+            build_explode_moves_array(asm_solid, mm_scale, req, offsets_json);
+        ProExpldstate new_es = {};
+        ProError ce = ProExpldstateCreate(asm_solid, en, moves, &new_es);
+        if (moves)
+            ProExpldanimmovedataProarrayFree(moves);
+        if (ce != PRO_TK_NO_ERROR) {
+            return ctx.err("REGEN_FAILED",
+                           "ProExpldstateCreate failed for '" + state_name + "' (ProError=" +
+                               std::to_string(static_cast<int>(ce)) + ").",
+                           "exploded_create", static_cast<int>(ce));
+        }
+        if (do_save) {
+            fs::path od;
+            if (!work_dir.empty()) {
+                od = fs::path(wide(work_dir));
+            } else {
+                ProPath orig = {};
+                if (ProMdlOriginGet(src_mdl, orig) == PRO_TK_NO_ERROR && orig[0])
+                    od = fs::path(orig).parent_path();
+            }
+            if (!od.empty()) {
+                ScopedWorkDir wd(od.wstring());
+                ProPath dest = {};
+                wcscpy_s(dest, PRO_PATH_SIZE, od.wstring().c_str());
+                ProMdlnameBackup(src_mdl, dest);
+            }
+        }
+        std::string active_name;
+        J states = list_explode_states_json(asm_solid, active_name);
+        FastSummaryResult after_s = compute_fast_summary(src_mdl, &ctx.session, false, false);
+        return ctx.ok({
+            {"target", before_s.model_name},
+            {"action", "create"},
+            {"state_name", state_name},
+            {"explode_states", std::move(states)},
+            {"offsets_mm", std::move(offsets_json)},
+            {"state_hash_before", before_s.state_hash},
+            {"state_hash_after", after_s.state_hash},
+        });
+    }
+
+    if (action != "RENDER")
+        return ctx.err("VALIDATION_ERROR", "Unsupported v2_exploded_view action: " + action_raw);
+
+    // ------------------------------------------------------------------------
+    // RENDER: Activate / temp-create explode state -> explode -> render <150KB -> 100% restore!
+    // ------------------------------------------------------------------------
+    const std::string out_dir_utf8 = req.value("output_dir", "");
+    if (out_dir_utf8.empty())
+        return ctx.err("VALIDATION_ERROR", "output_dir is required for exploded view rendering.");
+
+    int probe_win = -1;
+    if (ProWindowCurrentGet(&probe_win) != PRO_TK_NO_ERROR && !ctx.session.watchdog.gui_available) {
+        return ctx.err("CAPABILITY_UNAVAILABLE",
+                       "Creo session has no active GUI graphics window (-g:no_graphics?).",
+                       "exploded_gui_check");
+    }
+
+    ctx.set_stage("exploded_render");
+    const int width_px = std::clamp(req.value("width", 800), 256, 2048);
+    const int height_px = std::clamp(req.value("height", 600), 256, 2048);
+    const int max_kb = std::clamp(req.value("max_kb", 150), 20, 2048);
+    const bool hide_datums = req.value("hide_datums", true);
+    const double w_in = static_cast<double>(width_px) / 100.0;
+    const double h_in = static_cast<double>(height_px) / 100.0;
+
+    fs::path out_dir(wide(out_dir_utf8));
+    std::error_code ec;
+    fs::create_directories(out_dir, ec);
+
+    // Record exact pre-render explode state so we guarantee zero contamination!
+    ProBoolean was_exploded = PRO_B_FALSE;
+    ProAssemblyIsExploded(asm_handle, &was_exploded);
+    ProExpldstate orig_es = {};
+    bool had_orig_es = (ProExpldstateActiveGet(asm_solid, &orig_es) == PRO_TK_NO_ERROR);
+
+    ProExpldstate use_es = {};
+    bool created_temp_es = false;
+    std::string active_used_name = state_name;
+    J offsets_json = J::array();
+
+    const bool has_custom_params =
+        req.contains("explode_factor") || req.contains("custom_offsets") || req.contains("axis_bias");
+    bool found_existing_es = false;
+    if (!state_name.empty() && !has_custom_params) {
+        ProName en = {};
+        wcscpy_s(en, PRO_NAME_SIZE, wide(state_name).c_str());
+        ProError ie = ProExpldstateInit(en, PRO_VALUE_UNUSED, asm_solid, &use_es);
+        found_existing_es = (ie == PRO_TK_E_FOUND || ie == PRO_TK_NO_ERROR);
+    }
+
+    if (!found_existing_es) {
+        ProName tmp_n = L"_V2_EXP_TMP";
+        ProExpldstate stale = {};
+        ProError se = ProExpldstateInit(tmp_n, PRO_VALUE_UNUSED, asm_solid, &stale);
+        if (se == PRO_TK_E_FOUND || se == PRO_TK_NO_ERROR) {
+            ProAssemblyUnexplode(asm_handle);
+            ProExpldstateDelete(&stale);
+        }
+        ProExpldAnimMoveData *moves =
+            build_explode_moves_array(asm_solid, mm_scale, req, offsets_json);
+        if (moves && ProExpldstateCreate(asm_solid, tmp_n, moves, &use_es) == PRO_TK_NO_ERROR) {
+            created_temp_es = true;
+            active_used_name = "_V2_EXP_TMP";
+        }
+        if (moves)
+            ProExpldanimmovedataProarrayFree(moves);
+    }
+
+    auto restore_explode_state = [&]() {
+        if (was_exploded != PRO_B_TRUE)
+            ProAssemblyUnexplode(asm_handle);
+        if (had_orig_es)
+            ProExpldstateActivate(asm_solid, &orig_es);
+        if (created_temp_es) {
+            ProExpldstateDelete(&use_es);
+            created_temp_es = false;
+        }
+    };
+
+    ScopedInstantViewGuard instant_view_guard;
+    ScopedRenderWindow rwin;
+    std::string werr;
+    ProError wcode = PRO_TK_NO_ERROR;
+    if (!rwin.bind(src_mdl, werr, wcode)) {
+        restore_explode_state();
+        return ctx.err("CAPABILITY_UNAVAILABLE", werr, "exploded_bind_window",
+                       static_cast<int>(wcode));
+    }
+
+    PreviewStepOutcome dummy_outcome;
+    PreviewDatumDisplayGuard datum_guard(dummy_outcome);
+    if (hide_datums)
+        datum_guard.hide(src_mdl);
+
+    if (found_existing_es || created_temp_es)
+        ProExpldstateActivate(asm_solid, &use_es);
+    ProError exp_err = ProAssemblyExplode(asm_handle);
+    if (exp_err != PRO_TK_NO_ERROR && exp_err != PRO_TK_NO_CHANGE) {
+        datum_guard.restore();
+        rwin.close();
+        restore_explode_state();
+        return ctx.err("REGEN_FAILED",
+                       "ProAssemblyExplode failed (ProError=" +
+                           std::to_string(static_cast<int>(exp_err)) + ").",
+                       "exploded_activate", static_cast<int>(exp_err));
+    }
+
+    std::vector<std::string> view_names;
+    if (req.contains("views") && req["views"].is_array() && !req["views"].empty()) {
+        for (const auto &v : req["views"])
+            if (v.is_string())
+                view_names.push_back(v.get<std::string>());
+    }
+    if (view_names.empty())
+        view_names.push_back(req.value("view", "iso"));
+
+    J images = J::array();
+    for (const auto &vname : view_names) {
+        ProMatrix vm = {};
+        if (!named_view_matrix(vname, vm))
+            memcpy(vm, preview_isometric_view, sizeof(ProMatrix));
+        std::string fname = "exploded_" + vname + ".jpg";
+        fs::path img_path = out_dir / wide(fname);
+        long long bytes = 0;
+        std::string cerr;
+        if (!capture_raster_capped_kb(src_mdl, rwin.win_id, vm, img_path.wstring(), w_in, h_in,
+                                      max_kb, bytes, cerr)) {
+            datum_guard.restore();
+            rwin.close();
+            restore_explode_state();
+            return ctx.err("CAPABILITY_UNAVAILABLE",
+                           "Exploded render failed for view '" + vname + "': " + cerr,
+                           "exploded_raster");
+        }
+        images.push_back({
+            {"name", "exploded_" + vname},
+            {"view", vname},
+            {"path", utf8(img_path.wstring())},
+            {"bytes", bytes},
+        });
+    }
+
+    // Zero-pollution cleanup BEFORE computing state_hash_after!
+    datum_guard.restore();
+    restore_explode_state();
+    ProWindowRepaint(rwin.win_id);
+    rwin.close();
+
+    std::string active_after;
+    J states_after = list_explode_states_json(asm_solid, active_after);
+    FastSummaryResult after_s = compute_fast_summary(src_mdl, &ctx.session, false, false);
+
+    return ctx.ok({
+        {"target", before_s.model_name},
+        {"action", "render"},
+        {"mode", "exploded"},
+        {"state_name", active_used_name},
+        {"explode_states", std::move(states_after)},
+        {"offsets_mm", std::move(offsets_json)},
+        {"images", std::move(images)},
+        {"model_contaminated", before_s.state_hash != after_s.state_hash},
+        {"state_hash_before", before_s.state_hash},
+        {"state_hash_after", after_s.state_hash},
+    });
+}
 
 J handle_v2_render(JobContext &ctx, const J &req) {
     namespace fs = std::filesystem;
@@ -949,6 +1530,15 @@ J handle_v2_render(JobContext &ctx, const J &req) {
             {"state_hash_before", before_s.state_hash},
             {"state_hash_after", after_s.state_hash},
         });
+    }
+
+    // =========================================================================
+    // Mode 4: Zero-pollution Exploded View Color Render
+    // =========================================================================
+    if (mode == "exploded") {
+        J exp_req = req;
+        exp_req["action"] = "render";
+        return handle_v2_exploded_view(ctx, exp_req);
     }
 
     return ctx.err("VALIDATION_ERROR", "Unsupported render mode: " + mode);

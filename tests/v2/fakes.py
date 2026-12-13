@@ -31,21 +31,29 @@ from creo_v2.ports import (
     DfmHeatmapPort,
     DfmHeatmapRequest,
     DfmMeshScalars,
+    DrawingResult,
     EngineAssembleResult,
     EngineDfmResult,
     EngineExecResult,
     EngineExportResult,
     EngineInspectResult,
     EngineRenderResult,
+    ExplodedViewResult,
     FactoryArchiveResult,
+    FamtableResult,
     InterferenceItem,
     InterferenceSummary,
     KinematicStepResult,
     KinematicSweepResult,
+    PullDirCandidate,
+    PullDirOptimizeResult,
     ReverseEnginePort,
     ReverseResult,
     RoundtripRecord,
     SessionSnapshot,
+    SimprepResult,
+    SkeletonActionResult,
+    TransformSequenceResult,
 )
 
 
@@ -62,6 +70,8 @@ class FakeCreoEngine(CreoEnginePort):
         self.restore_calls = 0
         self.exec_delay_s = 0.0
         self.fail_next_exec: CreoV2Error | None = None
+        self.fail_exec_queue: list[CreoV2Error] = []
+        self.executed_ops_history: list[list[dict[str, Any]]] = []
         self.fail_next_restore: Exception | None = None
         self.fail_parasolid_license = False
         self.fail_assertions = False
@@ -71,6 +81,7 @@ class FakeCreoEngine(CreoEnginePort):
         self.assemble_clearances: list[ClearanceItem] = []
         self.fail_next_assemble: CreoV2Error | None = None
         self.sweep_collision_at: float | None = None
+        self.force_transform_collision = False
         self.force_roundtrip_fail = False
         self.force_accuracy_issue = False
         self.force_naming_issue = False
@@ -175,6 +186,7 @@ class FakeCreoEngine(CreoEnginePort):
         output_dir: str,
         section_planes: list[dict[str, Any]] | None = None,
         exclude_parts: list[str] | None = None,
+        explode_options: dict[str, Any] | None = None,
     ) -> EngineRenderResult:
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -218,8 +230,11 @@ class FakeCreoEngine(CreoEnginePort):
         timeout_s: float = 25.0,
     ) -> EngineExecResult:
         self.exec_calls += 1
+        self.executed_ops_history.append([dict(op) for op in ops])
         if self.exec_delay_s > 0:
             time.sleep(self.exec_delay_s)
+        if self.fail_exec_queue:
+            raise self.fail_exec_queue.pop(0)
         if self.fail_next_exec is not None:
             err = self.fail_next_exec
             self.fail_next_exec = None
@@ -641,6 +656,205 @@ class FakeCreoEngine(CreoEnginePort):
         self, cmd: str, params: dict[str, Any] | None = None, *, timeout_s: float = 30.0
     ) -> dict[str, Any]:
         return {"ok": True, "cmd": cmd, "params": params or {}, "timeout_s": timeout_s}
+
+    def dfm_optimize_pull(
+        self, target: ModelRef, *, candidate_dirs: list[tuple[float, float, float]] | None = None,
+        allow_sliders: bool = True, material: str = "ABS", surface_finish: str = "spark_erode",
+        work_dir: str | None = None, timeout_s: float = 60.0,
+    ) -> PullDirOptimizeResult:
+        cands = [
+            PullDirCandidate(direction=(0.0, 0.0, 1.0), label="+Z", undercut_area_mm2=0.0, undercut_faces=0, estimated_sliders=0, estimated_lifters=0, score=98.5),
+            PullDirCandidate(direction=(1.0, 0.0, 0.0), label="+X", undercut_area_mm2=42.0, undercut_faces=4, estimated_sliders=1 if allow_sliders else 0, estimated_lifters=0, score=72.0),
+        ]
+        if candidate_dirs:
+            cands.append(PullDirCandidate(direction=candidate_dirs[0], label="custom_0", undercut_area_mm2=12.0, undercut_faces=1, estimated_sliders=0, score=86.0))
+        return PullDirOptimizeResult(
+            target=target.ref,
+            recommended_pull_dir=(0.0, 0.0, 1.0),
+            recommended_slider_dirs=[(1.0, 0.0, 0.0)] if allow_sliders else [],
+            candidates=cands,
+            elapsed_ms=34,
+        )
+
+    def skeleton_create(
+        self, target: ModelRef, *, skeleton_name: str | None = None,
+        datums: list[dict[str, Any]] | None = None, parameters: dict[str, Any] | None = None,
+        template_path: str | None = None, overwrite: bool = False, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> SkeletonActionResult:
+        sname = skeleton_name or f"{target.model_name}_SKEL"
+        return SkeletonActionResult(
+            ok=True, action="skeleton_create", target=target.ref, assembly=target.ref,
+            skeleton_model=sname, skeleton_path=f"{work_dir or '.'}/{sname}.prt",
+            track="aax_skeleton", is_creo_skeleton=True,
+            datums_created=[str(d.get("name", "DTM")) for d in (datums or [])],
+            parameters_set=sorted((parameters or {}).keys()),
+            state_hash=f"h_{sname}_v1", assembly_state_hash=f"h_{target.model_name}_skel",
+            elapsed_ms=110,
+        )
+
+    def publish_geom(
+        self, target: ModelRef, *, name: str = "PUB_GEOM_1",
+        refs: list[dict[str, Any] | str] | None = None, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> SkeletonActionResult:
+        return SkeletonActionResult(
+            ok=True, action="publish_geom", target=target.ref,
+            feature_name=name, feature_id=101, refs_published=len(refs or []),
+            state_hash=f"h_{target.model_name}_pg", elapsed_ms=65,
+        )
+
+    def copy_geom(
+        self, target: ModelRef, *, source: str, assembly: str | None = None,
+        publish_geom: str | None = None, refs: list[dict[str, Any] | str] | None = None,
+        name: str = "COPY_GEOM_1", dependency: str = "automatic",
+        enforce_skeleton_dag: bool = True, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> SkeletonActionResult:
+        if enforce_skeleton_dag and target.model_name.lower() == ModelRef.parse(source).model_name.lower():
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Cycle detected in copy_geom", stage="copy_geom")
+        return SkeletonActionResult(
+            ok=True, action="copy_geom", target=target.ref, assembly=assembly or "",
+            feature_name=name, feature_id=202,
+            mode="local" if assembly else "external",
+            refs_mode="publish_geom" if publish_geom else "direct_refs",
+            dag_audit={"checked": enforce_skeleton_dag, "cycle_detected": False, "source_is_skeleton": True, "dependency_depth": 1},
+            state_hash=f"h_{target.model_name}_cg", elapsed_ms=85,
+        )
+
+    def transform_sequence(
+        self, target: ModelRef, *, stages: list[dict[str, Any]],
+        interference_allowlist: list[dict[str, Any]] | None = None,
+        compute_clearance: bool = True, stop_on_first_collision: bool = False,
+        restore_initial: bool = True,
+        swept_envelope_stl: dict[str, Any] | str | None = None,
+        work_dir: str | None = None, timeout_s: float = 300.0,
+    ) -> TransformSequenceResult:
+        env_info: dict[str, Any] | None = None
+        if swept_envelope_stl is not None:
+            out_p = Path(swept_envelope_stl if isinstance(swept_envelope_stl, str) else str(swept_envelope_stl.get("output_path", "swept.stl")))
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text("solid swept\nendsolid swept\n", encoding="utf-8")
+            env_info = {"path": str(out_p), "triangles": 420, "bytes": out_p.stat().st_size, "poses_merged": len(stages) * 4}
+        collisions: list[dict[str, Any]] = []
+        if self.force_transform_collision:
+            collisions.append({
+                "stage": str(stages[0].get("name", "stage_1")),
+                "frame": 3,
+                "joint_values": {"arm_l": 75.0},
+                "part_1": "torso_shell",
+                "instance_1": "TORSO",
+                "part_2": "arm_l",
+                "instance_2": "ARM_L",
+                "volume_mm3": 14.5,
+                "status": "FAIL",
+                "centroid_mm": [12.5, 6.0, 8.2],
+            })
+        return TransformSequenceResult(
+            ok=True, target=target.ref,
+            verdict="FAIL" if collisions else "PASS",
+            total_stages=len(stages), total_frames=len(stages) * 4,
+            min_clearance_mm=0.0 if collisions else 0.45,
+            min_clearance_stage=str(stages[0].get("name", "stage_1")),
+            min_clearance_frame=3 if collisions else 1,
+            collisions_count=len(collisions), collisions=collisions,
+            stages=[{"name": str(s.get("name", f"s{i}")), "frames": 4, "verdict": "FAIL" if collisions else "PASS"} for i, s in enumerate(stages)],
+            swept_envelope_stl=env_info, restored=restore_initial,
+            state_hash_before="h_before", state_hash_after="h_before", elapsed_ms=380,
+        )
+
+    def simprep(
+        self, target: ModelRef, *, action: str = "list", name: str | None = None,
+        default_rule: str = "include", rules: list[dict[str, Any]] | None = None,
+        exclude_parts: list[str] | None = None, graphics_parts: list[str] | None = None,
+        geometry_parts: list[str] | None = None, master_parts: list[str] | None = None,
+        activate: bool = False, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> SimprepResult:
+        rep_name = name or "LIGHT_REP"
+        return SimprepResult(
+            ok=True, target=target.ref, action=action,
+            active_rep=rep_name if activate or action == "activate" else "MASTER REP",
+            created_name=rep_name if action == "create" else None,
+            items_configured=len(rules or []) + len(exclude_parts or []) + len(graphics_parts or []),
+            representations=[{"name": "MASTER REP", "type": "master", "is_default": True}, {"name": rep_name, "type": "user", "is_default": False}],
+            state_hash=f"h_{target.model_name}_sr", elapsed_ms=55,
+        )
+
+    def famtable(
+        self, target: ModelRef, *, action: str = "list", instance_name: str | None = None,
+        values: dict[str, Any] | None = None, output_dir: str | None = None,
+        save_instance: bool = False, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> FamtableResult:
+        inst = instance_name or "M2X8"
+        saved_p: str | None = None
+        if save_instance and output_dir:
+            sp = Path(output_dir) / f"{inst}.prt.1"
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            sp.write_bytes(b"CREO_FAM_INST")
+            saved_p = str(sp)
+        return FamtableResult(
+            ok=True, target=target.ref, action=action,
+            columns=[{"name": "LEN", "type": "dimension"}],
+            instances=[{"name": inst, "values": values or {"LEN": 8.0}, "verified_status": "verified"}],
+            retrieved_model=inst if action == "retrieve" else None,
+            saved_path=saved_p, state_hash=f"h_{target.model_name}_ft", elapsed_ms=45,
+        )
+
+    def exploded_view(
+        self, target: ModelRef, *, action: str = "render", state_name: str = "EXPLODED_V2",
+        explode_factor: float = 1.5, axis_bias: list[float] | None = None,
+        custom_offsets: list[dict[str, Any]] | None = None, output_dir: str | None = None,
+        view: str = "iso", views: list[str] | None = None,
+        width: int = 800, height: int = 600, max_kb: int = 150, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> ExplodedViewResult:
+        out_dir = Path(output_dir or work_dir or ".")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        img_p = out_dir / f"{target.model_name}_exploded_{view}.jpg"
+        Image.new("RGB", (640, 480), color=(90, 130, 190)).save(img_p, format="JPEG", quality=80)
+        return ExplodedViewResult(
+            ok=True, target=target.ref, action=action, state_name=state_name,
+            explode_states=[state_name],
+            offsets_mm=[{"instance_name": "UPPER", "offset_mm": [0.0, 0.0, 25.0 * explode_factor]}],
+            images=[{"name": view, "path": str(img_p), "bytes": img_p.stat().st_size}],
+            image_path=str(img_p), model_contaminated=False,
+            state_hash_before="h_exp", state_hash_after="h_exp", elapsed_ms=190,
+        )
+
+    def create_drawing(
+        self, target: ModelRef, *, output_dir: str, drawing_name: str | None = None,
+        sheet_size: str = "A3", scale: float | None = None, views: list[str] | None = None,
+        exploded_view: bool = False, display_style: str = "hidden",
+        show_dimensions: bool = True, max_dimensions: int = 24,
+        include_title_block: bool = True, include_bom_table: bool | None = None,
+        title: str | None = None, material: str | None = None, drawn_by: str | None = None,
+        export_formats: list[str] | None = None, keep_in_session: bool = False,
+        work_dir: str | None = None, timeout_s: float = 180.0,
+    ) -> DrawingResult:
+        out_dir = Path(output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dname = drawing_name or f"{target.model_name}_drw"
+        fmts = export_formats or ["drw", "pdf", "dxf"]
+        files: dict[str, str] = {}
+        fbytes: dict[str, int] = {}
+        for fmt in fmts:
+            p = out_dir / f"{dname}.{fmt}"
+            content = b"%PDF-1.4\n%%EOF\n" if fmt == "pdf" else (b"0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n" if fmt == "dxf" else b"CREO_DRW_V2")
+            p.write_bytes(content)
+            files[fmt] = str(p)
+            fbytes[fmt] = p.stat().st_size
+        return DrawingResult(
+            ok=True, target=target.ref, target_type=target.model_type, drawing_name=dname,
+            sheet_size=sheet_size, sheet_mm=(420.0, 297.0), scale=scale or 1.0,
+            views_created=list(views or ["front", "top", "right", "iso"]),
+            dimensions_shown=12 if show_dimensions else 0,
+            bom_rows=2 if (include_bom_table or target.model_type == "assembly") else 0,
+            files=files, file_bytes=fbytes,
+            drw_path=files.get("drw"), pdf_path=files.get("pdf"), dxf_path=files.get("dxf"),
+            exported_files=list(files.values()), elapsed_ms=210,
+        )
 
 
 class FakeReverseEngine(ReverseEnginePort):

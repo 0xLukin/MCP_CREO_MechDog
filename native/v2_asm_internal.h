@@ -106,6 +106,7 @@ struct ScopedAsmFitWindow {
 
 // Implemented in v2_assemble.cpp
 std::string to_upper_ascii(const std::string &s);
+double get_asm_mm_scale(DaemonSessionState &session, ProMdl mdl);
 void set_identity_matrix(ProMatrix m);
 void walk_assembly_recursive(WalkCtx &wctx, ProMdl cur_asm, const std::string &prefix);
 int find_datum_plane_sid(ProMdl mdl, const std::string &spec);
@@ -140,6 +141,11 @@ bool execute_kinematic_sweep(DaemonSessionState &session, ProMdl asm_mdl, double
                              const J &sweep_spec, const std::vector<AllowlistRule> &allow_rules,
                              const std::map<std::string, std::vector<int>> &alias_paths,
                              J &out_sweep_report, J &out_snapshots_created, std::string &out_err);
+
+bool execute_transform_sequence(DaemonSessionState &session, ProMdl asm_mdl, double mm_scale,
+                                const J &seq_spec, const std::vector<AllowlistRule> &allow_rules,
+                                const std::map<std::string, std::vector<int>> &alias_paths,
+                                J &out_report, std::string &out_err);
 
 } // namespace asm_detail
 } // namespace creov2

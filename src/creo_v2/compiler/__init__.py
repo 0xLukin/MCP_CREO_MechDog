@@ -14,12 +14,29 @@ from creo_v2.compiler.dsl_parser import (
     parse_raw_ops,
     validate_and_normalize_ops,
 )
+from creo_v2.compiler.healing_compiler import HealPlan, plan_surgical_heal
+from creo_v2.compiler.mechanism_macros import MECHANISM_MACROS
 from creo_v2.compiler.plastic_macros import LOWERABLE_MACROS, lower_plastic_macros
 from creo_v2.compiler.plastic_process import (
     PlasticRoute,
     ProcessCheckFinding,
     ProcessCheckReport,
     check_plastic_process,
+)
+from creo_v2.compiler.sketch_preflight import (
+    SketchPreflightResult,
+    offset_sketch_chain,
+    validate_polygon_points,
+    weld_and_validate_sketch_entities,
+)
+from creo_v2.compiler.surface_preflight import (
+    LoftChainReport,
+    SeamG1Report,
+    SeamG2Report,
+    assess_seam_g1,
+    assess_seam_g2,
+    compare_surface_jets,
+    preflight_loft_chains,
 )
 from creo_v2.domain.models import MaterialProfile, PartProfile, SurfaceFinish
 from creo_v2.domain.reverse import SkeletonDocument
@@ -85,10 +102,12 @@ def compile_model_plan(
 ) -> CompiledPlan:
     """Compile, run cross-transaction dual-route plastic pre-check, and lower industrial macros offline."""
     feature_names = _extract_feature_names(existing_features, existing_feature_history)
+    preflight_warnings: list[str] = []
     compiled_ops = validate_and_normalize_ops(
         ops_input,
         current_revision=current_revision,
         existing_features=feature_names,
+        preflight_warnings=preflight_warnings,
     )
     report = check_plastic_process(
         compiled_ops,
@@ -107,7 +126,7 @@ def compile_model_plan(
     return CompiledPlan(
         ops=final_ops,
         process_report=report,
-        warnings=[w.message for w in report.warnings] + macro_warnings,
+        warnings=preflight_warnings + [w.message for w in report.warnings] + macro_warnings,
         macros_lowered=macros_count if lower_macros else 0,
     )
 
@@ -115,16 +134,30 @@ def compile_model_plan(
 __all__ = [
     "KNOWN_OPS",
     "LOWERABLE_MACROS",
+    "MECHANISM_MACROS",
     "CompiledOp",
     "CompiledPlan",
+    "HealPlan",
+    "LoftChainReport",
     "PlasticRoute",
     "ProcessCheckFinding",
     "ProcessCheckReport",
+    "SeamG1Report",
+    "SeamG2Report",
+    "SketchPreflightResult",
+    "assess_seam_g1",
+    "assess_seam_g2",
     "canonical_plan_json",
     "check_plastic_process",
+    "compare_surface_jets",
     "compile_model_plan",
     "lower_plastic_macros",
     "normalize_sketch_entities",
+    "offset_sketch_chain",
     "parse_raw_ops",
+    "plan_surgical_heal",
+    "preflight_loft_chains",
     "validate_and_normalize_ops",
+    "validate_polygon_points",
+    "weld_and_validate_sketch_entities",
 ]

@@ -1,13 +1,13 @@
-# MCP_CREO_MechDog · Creo-MCP v2 (工业版 v2.2)
+# MCP_CREO_MechDog · Creo-MCP v2 (塑料/变形玩具实物逆向 & 工厂交付工业版)
 
-![version](https://img.shields.io/badge/Creo--MCP-v2.2-brightgreen) ![legacy](https://img.shields.io/badge/legacy--v1-0.68.0-blue) ![license](https://img.shields.io/badge/license-MIT-green) ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey) ![python](https://img.shields.io/badge/python-3.12%2B-blue) ![Creo](https://img.shields.io/badge/Creo-9%20%2F%2010%20%2F%2012.4-orange) ![MCP](https://img.shields.io/badge/MCP-stdio-purple)
+![version](https://img.shields.io/badge/Creo--MCP-v2.3-brightgreen) ![legacy](https://img.shields.io/badge/legacy--v1-0.68.0-blue) ![license](https://img.shields.io/badge/license-MIT-green) ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey) ![python](https://img.shields.io/badge/python-3.12%2B-blue) ![Creo](https://img.shields.io/badge/Creo-9%20%2F%2010%20%2F%2012.4-orange) ![MCP](https://img.shields.io/badge/MCP-stdio-purple)
 
-**推荐默认主入口已正式升级为 `Creo-MCP v2`（`python -m creo_v2` · 11 个正交生产工具 + 2 个 MCP Resources，常驻 Schema 体积较旧版减少 97.8%，仅 `< 2,600 Tokens`）**。详见 [Creo-MCP v2 快速上手指南](docs/CREO_V2_QUICKSTART.md)。
+**推荐默认主入口已正式升级为 `Creo-MCP v2`（`python -m creo_v2` · 极简 11 个正交生产工具 + 2 个 MCP Resources，聚焦塑料玩具/塑料变形玩具实物逆向建模与对标 Q 战车成品图标准的工厂开模交付，常驻 Schema 体积 `< 2,700 Tokens`）**。详见 [Creo-MCP v2 快速上手指南](docs/CREO_V2_QUICKSTART.md)。
 
-- **Creo-MCP v2 工业版亮点**：
-  - **双协议单实例常驻 C++ Daemon**：`0x02` 32MB 帧协议 + 严格 Win32 `OVERLAPPED` + 独立 Watchdog `_ctrl` 探活 + 0 写盘三级极速体检 + `ProPartTessellate` 内存 BVH。
-  - **严格 5 层 Clean Architecture + 唯一 `Selector v2`**：`domain ← compiler ← ports ← application ← adapters & mcp` 单向 DIP；32 项对齐 C++ 原生 op + 6 大真几何注塑宏 + 跨事务双路线塑料工艺预检 + 25s 同步/300s 后台长任务解耦 + MCP `ctx.report_progress()` 实时保活。
-  - **零额外费用逆向 + 极速 DFM + 4 重硬门禁五合一开模包**：`creo_reverse`（音视频拆机建树 / 去视差标尺描边 / 网格切片 / SLA 试装原地 `modify_dim` 反调）、`creo_dfm`（`<150ms` C++ BVH + Shrinking Sphere + 零 CUDA 伪彩热力图）、`creo_export(factory_package)`（L1_HARD / 0.001mm 精度与命名 / STEP-X_T 重导零破面 / 全量零件 DFM 与零致命干涉 4 重硬阻断）。
+- **Creo-MCP v2 工厂级核心亮点**：
+  - **高阶曲面 + 注塑原生内核 + 外科手术自愈**：`0x02` 32MB 双协议常驻 C++ Daemon；40+ 原生 op（含真曲面偏移 `surface_offset`、G2 `boundary_blend`、螺旋/变截面扫描、分型双向拔模、变半径倒圆、局部变壁厚抽壳、轨迹筋 `traj_rib`、草图文字浮雕）+ 13 大塑胶与变形机构真几何宏 + 第一代外科自愈闭环 `auto_heal=True`（圆角/抽壳/草图/选择器/拔模自动修复重试 + `ctx.report_progress()` 保活）。
+  - **百件 Top-Down 单向骨架 + 多关节变形包络扫掠**：`v2_skeleton_create`/`v2_publish_geom`/`v2_copy_geom` 严格 `L0→L1→L2` 零循环参照，根治蜘蛛网互参；支持 `Pin/Slider/Cylinder/Ball/Planar` 连接副、`v2_transform_sequence` 多关节协同变形碰撞扫掠与扫掠包络 STL 导出、百件 `v2_simprep` 轻量化、`v2_famtable` 标准件族群表与零污染彩色爆炸图 `v2_exploded_view`。
+  - **实物照定量视觉闭环 + 最优开模寻优 + 八合一工厂开模包**：`creo_render(compare)` 纯 CPU OpenCV 算实物照 vs 渲染图定量 IoU/Chamfer 误差与中文修模建议；`creo_dfm(optimize_pull_dir=True)` `<150ms` 自动选最优开模方向并附 3D 公差链（WC/RSS/10,000 次蒙特卡洛）、卡扣/转轴强度与开模成本估算；`creo_export(factory_package)` 输出含真机 2D `.drw`/PDF/DXF 工程图、爆炸图装配要点与 5 重零红线硬签发证书的工厂级开模交付包。
 - **历史兼容入口（v1 · 0.68.0）**：原版 `python -m creo_mechdog`（126 工具，内置种子 12 枚）仍保留在 `src/creo_mechdog/` 供既有脚本平滑过渡。[BUG-276](docs/work-items/BUG-276.md)、[FEAT-154](docs/work-items/FEAT-154.md) · [版本说明](docs/release-notes/RELEASE_NOTES_0.68.0.md) · [GitHub Release](https://github.com/wudahua/MCP_CREO_MechDog/releases/tag/v0.68.0)
 
 > 让 AI 客户端通过 MCP，直接在 Creo Parametric 里创建**原生可编辑的参数化特征**——不是导出死网格，也不是脚本录屏模拟。

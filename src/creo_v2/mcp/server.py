@@ -91,7 +91,6 @@ async def _run_with_progress(
     try:
         return await asyncio.to_thread(fn, cb)
     finally:
-        # Yield once so call_soon_threadsafe callbacks create their tasks, then await completion.
         await asyncio.sleep(0)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -103,14 +102,14 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
     server = MCPServer(
         name="creo-mcp-v2",
         instructions=(
-            "Creo 12.4 AI-Native CAD & plastic toy reverse-engineering MCP v2 (11 production tools + 2 Resources). "
-            "Read creo://guide/{topic} or call creo_guide before writing DSL, assembly, DFM, or export payloads."
+            "Creo 12.4 AI-Native plastic/transforming toy reverse-engineering & mold delivery MCP (11 tools + 2 Resources). "
+            "Read creo://guide/{topic} or call creo_guide before writing DSL, assembly, DFM, or factory_package payloads."
         ),
     )
 
     @server.resource(
         "creo://guide/{topic}", name="creo_guide_resource",
-        description="On-demand syntax/process/tolerance/macro/SOP/Astra prompt guides.", mime_type="text/markdown",
+        description="On-demand 25-year plastic/transforming-toy reverse CAD, 13-macro, skeleton DAG & mold SOP guides.", mime_type="text/markdown",
     )
     def guide_resource(topic: str) -> str:
         return get_guide_text(topic)
@@ -151,7 +150,7 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
 
     @server.tool(
         name="creo_render",
-        description="Render single, six_views collage, clean 3D section, or reference compare; returns compact JSON + <150KB ImageContent.",
+        description="Render single, six_views, 3D section, exploded view, or quantitative IoU/Chamfer photo compare (<150KB ImageContent).",
         annotations=types.ToolAnnotations(read_only_hint=True, idempotent_hint=True),
     )
     def creo_render(
@@ -169,7 +168,7 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
 
     @server.tool(
         name="creo_model",
-        description="Atomic part create/edit transaction with offline DSL/plastic pre-check, idempotency, light checkpoint & auto-rollback.",
+        description="Atomic part tx with 13 plastic/mechanism macros, offline pre-check, surgical auto_heal, checkpoint & rollback.",
         annotations=types.ToolAnnotations(destructive_hint=False, idempotent_hint=False),
     )
     async def creo_model(
@@ -177,7 +176,7 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
         part_profile: PartProfile = "thin_shell", material_profile: MaterialProfile = "ABS",
         surface_finish: SurfaceFinish = "spark_erode", expected_revision: int | None = None,
         idempotency_key: str | None = None, dry_run: bool = False, verify: dict[str, Any] | None = None,
-        ctx: Context[Any, Any] | None = None,
+        auto_heal: bool = True, ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         try:
             res: dict[str, Any] = await _run_with_progress(
@@ -186,7 +185,7 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
                     target=target, ops=ops, create=create, model_type=model_type, part_profile=part_profile,
                     material_profile=material_profile, surface_finish=surface_finish,
                     expected_revision=expected_revision, idempotency_key=idempotency_key,
-                    dry_run=dry_run, verify=verify, progress_cb=cb,
+                    dry_run=dry_run, verify=verify, auto_heal=auto_heal, progress_cb=cb,
                 ),
             )
             img = encode_preview_jpeg(res["preview_path"]) if isinstance(res.get("preview_path"), str) else None
@@ -196,7 +195,7 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
 
     @server.tool(
         name="creo_assemble",
-        description="Atomic multi-level assembly (default|csys|mate|align|pin|slider), mating_pairs check, 3-tier interference & kinematic_sweep.",
+        description="Multi-level assembly (pin|slider|cylinder|ball|planar), Top-Down skeleton/simprep/famtable/exploded & transform_sequence.",
         annotations=types.ToolAnnotations(destructive_hint=False, idempotent_hint=False),
     )
     async def creo_assemble(
@@ -204,7 +203,7 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
         expected_revision: int | None = None, idempotency_key: str | None = None,
         check_interference: bool = True, interference_allowlist: list[dict[str, Any]] | None = None,
         verify_mating_pairs: list[str] | None = None, kinematic_sweep: dict[str, Any] | None = None,
-        ctx: Context[Any, Any] | None = None,
+        transform_sequence: dict[str, Any] | None = None, ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         try:
             res: dict[str, Any] = await _run_with_progress(
@@ -213,7 +212,7 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
                     target=target, actions=actions, create=create, expected_revision=expected_revision,
                     idempotency_key=idempotency_key, check_interference=check_interference,
                     interference_allowlist=interference_allowlist, verify_mating_pairs=verify_mating_pairs,
-                    kinematic_sweep=kinematic_sweep, progress_cb=cb,
+                    kinematic_sweep=kinematic_sweep, transform_sequence=transform_sequence, progress_cb=cb,
                 ),
             )
             return _ok_result(res)
@@ -222,15 +221,16 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
 
     @server.tool(
         name="creo_dfm",
-        description="Fast C++ BVH+ShrinkingSphere DFM audit (draft/shutoff/wall/hotspot/thin-steel) with optional <150KB pseudocolor heatmap.",
+        description="BVH DFM audit, optimal pull_dir, mold cost, 3D stackup/strength/EN71 & <150KB heatmap.",
         annotations=types.ToolAnnotations(read_only_hint=True, idempotent_hint=True),
     )
     async def creo_dfm(
-        target: str, main_pull_dir: list[float], slider_dirs: list[list[float]] | None = None,
+        target: str, main_pull_dir: list[float] | None = None, slider_dirs: list[list[float]] | None = None,
         material: MaterialProfile = "ABS", nominal_wall_mm: float | None = None,
         surface_finish: SurfaceFinish = "spark_erode", shutoff_check: bool = True,
         shutoff_selectors: list[dict[str, Any]] | None = None,
         interference_allowlist: list[dict[str, Any]] | None = None, render_heatmap: bool = False,
+        optimize_pull_dir: bool = False, checks: dict[str, Any] | None = None,
         ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         try:
@@ -241,7 +241,7 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
                     material=material, nominal_wall_mm=nominal_wall_mm, surface_finish=surface_finish,
                     shutoff_check=shutoff_check, shutoff_selectors=shutoff_selectors,
                     interference_allowlist=interference_allowlist, render_heatmap=render_heatmap,
-                    progress_cb=cb,
+                    optimize_pull_dir=optimize_pull_dir, checks=checks, progress_cb=cb,
                 ),
             )
             return _ok_result(out.payload, image_bytes=out.image_bytes, image_mime=out.image_mime)
@@ -278,7 +278,7 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
 
     @server.tool(
         name="creo_export",
-        description="Export CAD (step|parasolid|stl|3mf|pdf|dxf) or 5-in-1 factory_package (hard-blocked if quality/L1_HARD gates fail).",
+        description="Export CAD (step|parasolid|stl|3mf|pdf|dxf) or mold-factory package (native/CAD/STL/DFM/BOM/2D/exploded/QA; hard-gated).",
         annotations=types.ToolAnnotations(idempotent_hint=True),
     )
     async def creo_export(

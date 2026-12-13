@@ -295,6 +295,164 @@ class EngineDfmResult(BaseModel):
     elapsed_ms: int = 0
 
 
+class PullDirCandidate(BaseModel):
+    """Single evaluated candidate pull direction from v2_dfm_optimize_pull."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    direction: tuple[float, float, float] = (0.0, 0.0, 1.0)
+    label: str = ""
+    undercut_area_mm2: float = 0.0
+    undercut_faces: int = 0
+    estimated_sliders: int = 0
+    estimated_lifters: int = 0
+    score: float = 0.0
+
+
+class PullDirOptimizeResult(BaseModel):
+    """Result returned by CreoEnginePort.dfm_optimize_pull (v2_dfm_optimize_pull)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    target: str = ""
+    recommended_pull_dir: tuple[float, float, float] = (0.0, 0.0, 1.0)
+    recommended_slider_dirs: list[tuple[float, float, float]] = Field(default_factory=list)
+    candidates: list[PullDirCandidate] = Field(default_factory=list)
+    elapsed_ms: int = 0
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class SkeletonActionResult(BaseModel):
+    """Unified result for v2_skeleton_create, v2_publish_geom, and v2_copy_geom."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    ok: bool = True
+    action: str = "skeleton_create"
+    target: str = ""
+    assembly: str = ""
+    skeleton_model: str = ""
+    skeleton_path: str = ""
+    track: str = ""
+    is_creo_skeleton: bool = False
+    feature_name: str = ""
+    feature_id: int | None = None
+    refs_published: int = 0
+    mode: str = ""
+    refs_mode: str = ""
+    dag_audit: dict[str, Any] = Field(default_factory=dict)
+    datums_created: list[str] = Field(default_factory=list)
+    parameters_set: list[str] = Field(default_factory=list)
+    state_hash: str = ""
+    assembly_state_hash: str = ""
+    elapsed_ms: int = 0
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class TransformSequenceResult(BaseModel):
+    """Multi-joint coordinated transformation sweep result from v2_transform_sequence."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    ok: bool = True
+    target: str = ""
+    verdict: Literal["PASS", "PASS_WITH_INTENT", "FAIL"] = "PASS"
+    total_stages: int = 0
+    total_frames: int = 0
+    min_clearance_mm: float | None = None
+    min_clearance_stage: str | None = None
+    min_clearance_frame: int | None = None
+    collisions_count: int = 0
+    collisions: list[dict[str, Any]] = Field(default_factory=list)
+    stages: list[dict[str, Any]] = Field(default_factory=list)
+    swept_envelope_stl: dict[str, Any] | None = None
+    restored: bool = True
+    state_hash_before: str = ""
+    state_hash_after: str = ""
+    elapsed_ms: int = 0
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class SimprepResult(BaseModel):
+    """Simplified representation management result from v2_simprep."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    ok: bool = True
+    target: str = ""
+    action: str = "list"
+    active_rep: str | None = None
+    created_name: str | None = None
+    items_configured: int = 0
+    representations: list[dict[str, Any]] = Field(default_factory=list)
+    state_hash: str = ""
+    elapsed_ms: int = 0
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class FamtableResult(BaseModel):
+    """Family table query/instance-add/retrieve result from v2_famtable."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    ok: bool = True
+    target: str = ""
+    action: str = "list"
+    columns: list[dict[str, Any]] = Field(default_factory=list)
+    instances: list[dict[str, Any]] = Field(default_factory=list)
+    retrieved_model: str | None = None
+    saved_path: str | None = None
+    state_hash: str = ""
+    elapsed_ms: int = 0
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class ExplodedViewResult(BaseModel):
+    """Exploded state creation/render result from v2_exploded_view."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    ok: bool = True
+    target: str = ""
+    action: str = "render"
+    state_name: str = "EXPLODED_V2"
+    explode_states: list[str] = Field(default_factory=list)
+    offsets_mm: list[dict[str, Any]] = Field(default_factory=list)
+    images: list[dict[str, Any]] = Field(default_factory=list)
+    image_path: str | None = None
+    model_contaminated: bool = False
+    state_hash_before: str = ""
+    state_hash_after: str = ""
+    elapsed_ms: int = 0
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class DrawingResult(BaseModel):
+    """2D engineering drawing generation & export result from v2_drawing."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    ok: bool = True
+    target: str = ""
+    target_type: str = "part"
+    drawing_name: str = ""
+    sheet_size: str = "A3"
+    sheet_mm: tuple[float, float] = (420.0, 297.0)
+    scale: float = 1.0
+    views_created: list[str] = Field(default_factory=list)
+    dimensions_shown: int = 0
+    bom_rows: int = 0
+    files: dict[str, str] = Field(default_factory=dict)
+    file_bytes: dict[str, int] = Field(default_factory=dict)
+    drw_path: str | None = None
+    pdf_path: str | None = None
+    dxf_path: str | None = None
+    exported_files: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    elapsed_ms: int = 0
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
 @runtime_checkable
 class CreoEnginePort(Protocol):
     """Port abstracting all native Creo 12.4 Toolkit daemon operations."""
@@ -314,6 +472,7 @@ class CreoEnginePort(Protocol):
     def render(
         self, target: ModelRef, *, mode: str = "single", output_dir: str,
         section_planes: list[dict[str, Any]] | None = None, exclude_parts: list[str] | None = None,
+        explode_options: dict[str, Any] | None = None,
     ) -> EngineRenderResult: ...
 
     def execute_plan(
@@ -375,6 +534,78 @@ class CreoEnginePort(Protocol):
         angle_control: float = 0.5, work_dir: str | None = None,
         timeout_s: float = 120.0,
     ) -> FactoryArchiveResult: ...
+
+    def dfm_optimize_pull(
+        self, target: ModelRef, *, candidate_dirs: list[tuple[float, float, float]] | None = None,
+        allow_sliders: bool = True, material: str = "ABS", surface_finish: str = "spark_erode",
+        work_dir: str | None = None, timeout_s: float = 60.0,
+    ) -> PullDirOptimizeResult: ...
+
+    def skeleton_create(
+        self, target: ModelRef, *, skeleton_name: str | None = None,
+        datums: list[dict[str, Any]] | None = None, parameters: dict[str, Any] | None = None,
+        template_path: str | None = None, overwrite: bool = False, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> SkeletonActionResult: ...
+
+    def publish_geom(
+        self, target: ModelRef, *, name: str = "PUB_GEOM_1",
+        refs: list[dict[str, Any] | str] | None = None, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> SkeletonActionResult: ...
+
+    def copy_geom(
+        self, target: ModelRef, *, source: str, assembly: str | None = None,
+        publish_geom: str | None = None, refs: list[dict[str, Any] | str] | None = None,
+        name: str = "COPY_GEOM_1", dependency: str = "automatic",
+        enforce_skeleton_dag: bool = True, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> SkeletonActionResult: ...
+
+    def transform_sequence(
+        self, target: ModelRef, *, stages: list[dict[str, Any]],
+        interference_allowlist: list[dict[str, Any]] | None = None,
+        compute_clearance: bool = True, stop_on_first_collision: bool = False,
+        restore_initial: bool = True,
+        swept_envelope_stl: dict[str, Any] | str | None = None,
+        work_dir: str | None = None, timeout_s: float = 300.0,
+    ) -> TransformSequenceResult: ...
+
+    def simprep(
+        self, target: ModelRef, *, action: str = "list", name: str | None = None,
+        default_rule: str = "include", rules: list[dict[str, Any]] | None = None,
+        exclude_parts: list[str] | None = None, graphics_parts: list[str] | None = None,
+        geometry_parts: list[str] | None = None, master_parts: list[str] | None = None,
+        activate: bool = False, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> SimprepResult: ...
+
+    def famtable(
+        self, target: ModelRef, *, action: str = "list", instance_name: str | None = None,
+        values: dict[str, Any] | None = None, output_dir: str | None = None,
+        save_instance: bool = False, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> FamtableResult: ...
+
+    def exploded_view(
+        self, target: ModelRef, *, action: str = "render", state_name: str = "EXPLODED_V2",
+        explode_factor: float = 1.5, axis_bias: list[float] | None = None,
+        custom_offsets: list[dict[str, Any]] | None = None, output_dir: str | None = None,
+        view: str = "iso", views: list[str] | None = None,
+        width: int = 800, height: int = 600, max_kb: int = 150, save: bool = True,
+        work_dir: str | None = None, timeout_s: float = 120.0,
+    ) -> ExplodedViewResult: ...
+
+    def create_drawing(
+        self, target: ModelRef, *, output_dir: str, drawing_name: str | None = None,
+        sheet_size: str = "A3", scale: float | None = None, views: list[str] | None = None,
+        exploded_view: bool = False, display_style: str = "hidden",
+        show_dimensions: bool = True, max_dimensions: int = 24,
+        include_title_block: bool = True, include_bom_table: bool | None = None,
+        title: str | None = None, material: str | None = None, drawn_by: str | None = None,
+        export_formats: list[str] | None = None, keep_in_session: bool = False,
+        work_dir: str | None = None, timeout_s: float = 180.0,
+    ) -> DrawingResult: ...
 
     def probe_licenses(self) -> dict[str, Any]: ...
     def setup_callback(self, *, apply: bool = False) -> dict[str, Any]: ...

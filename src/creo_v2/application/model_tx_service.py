@@ -26,6 +26,7 @@ from creo_v2.application.tx_common import (
     rollback_or_escalate,
 )
 from creo_v2.compiler import compile_model_plan
+from creo_v2.compiler.healing_compiler import plan_surgical_heal
 from creo_v2.domain.errors import CreoV2Error, ErrorCode, RollbackStatus
 from creo_v2.domain.models import (
     LockState,
@@ -148,6 +149,7 @@ class ModelTxService:
         material_profile: MaterialProfile = "ABS", surface_finish: SurfaceFinish = "spark_erode",
         expected_revision: int | None = None, idempotency_key: str | None = None,
         dry_run: bool = False, verify: dict[str, Any] | None = None,
+        auto_heal: bool = True,
         progress_cb: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         started = time.monotonic()
@@ -218,6 +220,7 @@ class ModelTxService:
                 ref=ref, entry=entry, create=create, model_type=effective_type, native_ops=native_ops,
                 verify_opts=verify_opts, idempotency_key=idempotency_key, request_sha256=req_sha,
                 warnings=compiled.warnings, unverified_critical_count=unverified_count, started=started,
+                auto_heal=auto_heal, existing_history=existing_history,
                 report=report, cancel_event=cancel_ev,
             ),
             sync_budget_s=self._sync_budget_s,
@@ -276,10 +279,25 @@ class ModelTxService:
             render_preview_path=preview_req_path, timeout_s=timeout_s,
         )
 
+    def _reset_before_heal_retry(self, *, ref: ModelRef, create: bool, cp: Any) -> None:
+        """Restore clean baseline in Creo memory/disk before executing a surgical heal retry."""
+        try:
+            if create:
+                self._engine.session_action("erase", target=ref, force_erase=True)
+                dest = self._store.resolve_model_path(ref)
+                if dest.is_file():
+                    dest.unlink(missing_ok=True)
+            else:
+                restored = self._store.restore_checkpoint_file(cp, ref)
+                self._engine.restore_from_checkpoint(ref, str(restored))
+        except Exception:
+            pass
+
     def _execute_locked_tx(
         self, *, ref: ModelRef, entry: ModelIndexEntry, create: bool, model_type: ModelType,
         native_ops: list[dict[str, Any]], verify_opts: dict[str, Any], idempotency_key: str | None,
         request_sha256: str, warnings: list[str], unverified_critical_count: int, started: float,
+        auto_heal: bool = True, existing_history: list[dict[str, Any]] | None = None,
         report: ProgressCallback, cancel_event: threading.Event,
     ) -> dict[str, Any]:
         if cancel_event.is_set():
@@ -292,15 +310,60 @@ class ModelTxService:
             prev_dir.mkdir(parents=True, exist_ok=True)
             preview_req_path = str(prev_dir / f"{ref.model_name}_{uuid.uuid4().hex[:8]}.jpg")
 
+        raw_max_rounds = verify_opts.get("max_heal_rounds", 3)
+        max_heal_rounds = max(0, min(5, int(raw_max_rounds))) if auto_heal else 0
+        current_ops = list(native_ops)
+        healing_log: list[dict[str, Any]] = []
+        heal_warnings: list[str] = []
+        exec_res: EngineExecResult | None = None
+
         try:
-            report("native_exec", 0.50)
-            exec_res = self._dispatch_native_ops(
-                ref=ref, create=create, model_type=model_type, native_ops=native_ops,
-                verify_opts=verify_opts, preview_req_path=preview_req_path,
-                timeout_s=self._native_timeout_s,
-            )
-            if not (exec_res.ok and exec_res.saved_reloaded and exec_res.assertions_passed):
-                raise CreoV2Error(ErrorCode.ASSERTION_FAILED, "Post-write reload or assertion verification failed.", stage="save_and_verify")
+            for round_idx in range(max_heal_rounds + 1):
+                if cancel_event.is_set():
+                    raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Model transaction cancelled during heal loop.", stage="cancelled")
+                stage_lbl = "native_exec" if round_idx == 0 else f"surgical_heal_retry_{round_idx}"
+                report(stage_lbl, min(0.85, 0.45 + 0.12 * round_idx))
+                try:
+                    exec_res = self._dispatch_native_ops(
+                        ref=ref, create=create, model_type=model_type, native_ops=current_ops,
+                        verify_opts=verify_opts, preview_req_path=preview_req_path,
+                        timeout_s=self._native_timeout_s,
+                    )
+                    if not (exec_res.ok and exec_res.saved_reloaded and exec_res.assertions_passed):
+                        raise CreoV2Error(ErrorCode.ASSERTION_FAILED, "Post-write reload or assertion verification failed.", stage="save_and_verify")
+                    break
+                except CreoV2Error as exc:
+                    if exc.error.code in (ErrorCode.UNKNOWN_OUTCOME, ErrorCode.DAEMON_UNAVAILABLE, ErrorCode.TOOLKIT_BUSY):
+                        raise
+                    if not auto_heal or round_idx >= max_heal_rounds:
+                        raise
+                    err_details: dict[str, Any] = dict(exc.error.details)
+                    err_details.setdefault("code", exc.error.code.value)
+                    err_details.setdefault("message", exc.error.message)
+                    err_details.setdefault("stage", exc.error.stage)
+                    if exc.error.op_index is not None:
+                        err_details.setdefault("op_index", exc.error.op_index)
+                    if exc.error.op_label:
+                        err_details.setdefault("op_label", exc.error.op_label)
+                    plan = plan_surgical_heal(
+                        current_ops,
+                        err_details,
+                        attempt=round_idx + 1,
+                        max_attempts=max_heal_rounds,
+                        existing_history=existing_history,
+                    )
+                    if not plan.can_retry or not plan.patched_ops:
+                        raise
+                    report(f"surgical_heal_r{round_idx + 1}:{plan.strategy_name}", min(0.82, 0.50 + 0.10 * (round_idx + 1)))
+                    healing_log.append({
+                        "round": round_idx + 1,
+                        "strategy": plan.strategy_name,
+                        "op_index": plan.failed_op_index,
+                        "action": plan.action_taken[:120],
+                    })
+                    heal_warnings.extend(plan.warnings)
+                    current_ops = plan.patched_ops
+                    self._reset_before_heal_retry(ref=ref, create=create, cp=cp)
         except CreoV2Error as exc:
             if exc.error.code in (ErrorCode.UNKNOWN_OUTCOME, ErrorCode.DAEMON_UNAVAILABLE):
                 escalate_unknown_outcome(ref=ref, entry=locked, cp=cp, owner="creo_model", reason=exc.error.message, store=self._store)
@@ -312,10 +375,14 @@ class ModelTxService:
                     guide_topic="error_recovery",
                 ) from exc
             rb = rollback_or_escalate(ref=ref, original=entry, locked=locked, cp=cp, create=create, owner="creo_model", cause=exc, engine=self._engine, store=self._store)
+            fail_details = dict(exc.error.details)
+            if healing_log:
+                fail_details["healing_attempted"] = len(healing_log)
             raise CreoV2Error(
                 exc.error.code, exc.error.message, stage=exc.error.stage, op_index=exc.error.op_index,
                 op_label=exc.error.op_label, rollback=rb, candidates=exc.error.candidates,
                 fix_hint=exc.error.fix_hint, guide_topic=exc.error.guide_topic,
+                details=fail_details if len(fail_details) <= 8 else {"error_category": fail_details.get("error_category"), "healing_attempted": len(healing_log)},
             ) from exc
         except Exception as exc:
             escalate_unknown_outcome(ref=ref, entry=locked, cp=cp, owner="creo_model", reason=f"Unhandled failure: {exc}", store=self._store)
@@ -325,21 +392,38 @@ class ModelTxService:
                 guide_topic="error_recovery",
             ) from exc
 
+        assert exec_res is not None
         report("committing", 0.90)
         new_rev = entry.revision + 1
         produced = [r for pm in exec_res.produced_models if isinstance(pm, dict) and (r := _normalize_produced_receipt(pm, self._store)) is not None]
         final_hash = exec_res.model.state_hash or exec_res.fingerprint.feature_digest or entry.state_hash
+        merged_warnings = [*warnings, *heal_warnings]
         receipt = ModelReceipt(
             ok=True,
             model=ModelIdentity(ref=ref.ref, revision=new_rev, state_hash=final_hash),
             summary=exec_res.summary, changes=exec_res.changes,
             verified=VerificationSummary(saved_reloaded=exec_res.saved_reloaded, assertions_passed=exec_res.assertions_passed, unverified_critical_dims_count=unverified_critical_count),
-            produced_models=produced, warnings=warnings,
+            produced_models=produced, warnings=merged_warnings,
             elapsed_ms=exec_res.elapsed_ms or int((time.monotonic() - started) * 1000),
         )
         compact = receipt.to_compact_dict()
         if exec_res.preview_path:
             compact["preview_path"] = exec_res.preview_path
+        if healing_log:
+            compact["healed"] = True
+            compact["healing_rounds"] = len(healing_log)
+            compact["healing_log"] = [
+                {"r": h["round"], "strategy": h["strategy"], "action": h["action"][:64]}
+                for h in healing_log[:3]
+            ]
+            hpath = self._store.save_report(
+                f"heal_{ref.model_name}_r{new_rev}",
+                {"target": ref.ref, "revision": new_rev, "healing_log": healing_log, "final_ops": current_ops},
+            )
+            try:
+                compact["healing_report"] = hpath.resolve().relative_to(self._store.root_dir().resolve()).as_posix()
+            except ValueError:
+                compact["healing_report"] = str(hpath)
         for k in ("strategy_used", "symmetry_check", "assembly"):
             if k in exec_res.extra_meta:
                 compact[k] = exec_res.extra_meta[k]

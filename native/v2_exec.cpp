@@ -697,6 +697,26 @@ J build_sketch_from_profile(const std::string &sk_label, const std::string &plan
                             {"name", "poly_1"},
                             {"points", profile["points"]},
                             {"closed", true}});
+    } else if (ptype == "text") {
+        J te = {{"type", "text"},
+                {"name", "text_1"},
+                {"text", profile.value("text", profile.value("string", std::string()))},
+                {"height_mm", profile.value("height_mm", profile.value("height", 5.0))},
+                {"angle_deg", profile.value("angle_deg", profile.value("angle", 0.0))}};
+        if (profile.contains("origin"))
+            te["origin"] = profile["origin"];
+        else if (profile.contains("position"))
+            te["origin"] = profile["position"];
+        else {
+            double cx = 0.0, cy = 0.0;
+            extract_profile_center(profile, cx, cy);
+            te["origin"] = J::array({cx, cy});
+        }
+        if (profile.contains("font"))
+            te["font"] = profile["font"];
+        else if (profile.contains("font_name"))
+            te["font"] = profile["font_name"];
+        entities.push_back(std::move(te));
     } else {
         throw std::runtime_error("Unsupported inline profile type: " + ptype);
     }
@@ -1040,6 +1060,11 @@ bool try_fast_round(const J &op, const std::string &label, const J &edge_refs, d
 bool try_fast_draft(DaemonSessionState &session, const J &op, const std::string &label,
                     const J &surf_refs, const J &neutral_ref, double angle_deg) {
     if (surf_refs.empty())
+        return false;
+    // Bail out to full generic_draft whenever split/two-side draft parameters are present.
+    if (op.contains("split_by") || op.contains("angle2_deg") || op.contains("angle2") ||
+        op.contains("split_plane") || op.contains("split_surface") || op.contains("split_geom") ||
+        op.contains("split_sketch") || op.contains("dependent") || op.contains("neutral_plane2"))
         return false;
     ProElement root = node(nullptr, PRO_E_FEATURE_TREE);
     integer(root, PRO_E_FEATURE_TYPE, PRO_FEAT_DRAFT);
@@ -2321,7 +2346,7 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
         return;
     }
 
-    // Normalize draft (fast direct Pro/TOOLKIT path for constant draft)
+    // Normalize draft (fast direct Pro/TOOLKIT path for constant draft; split/two-side goes to generic_draft)
     if (kind == "draft") {
         double angle_deg = op.value("angle_deg", op.value("angle", 1.5));
         J surf_refs;
@@ -2343,12 +2368,35 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
         }
         J neutral_ref;
         if (op.contains("neutral_plane")) {
-            neutral_ref = op["neutral_plane"];
+            if (op["neutral_plane"].is_string() ||
+                (op["neutral_plane"].is_object() && op["neutral_plane"].contains("select"))) {
+                int np_id = -1;
+                ProType np_t = PRO_SURFACE;
+                if (resolve_plane_or_quilt_ref(session, op["neutral_plane"], np_id, np_t, false) &&
+                    np_id > 0) {
+                    neutral_ref = J{{"kind", np_t == PRO_QUILT ? "quilt" : "surface"}, {"id", np_id}};
+                } else {
+                    neutral_ref = op["neutral_plane"];
+                }
+            } else {
+                neutral_ref = op["neutral_plane"];
+            }
         } else if (op.contains("hinge_face") && op["hinge_face"].is_object()) {
             J hr = resolve_selector_v2(session, board, op["hinge_face"], "face");
             neutral_ref = hr.empty() ? pull_dir_to_datum_ref(op) : hr[0];
         } else {
             neutral_ref = pull_dir_to_datum_ref(op);
+        }
+        // Resolve split_plane / split_surface / split_geom / neutral_plane2 if supplied
+        for (const char *sk : {"split_plane", "split_surface", "split_geom", "neutral_plane2"}) {
+            if (op.contains(sk) && !op[sk].is_null() &&
+                (op[sk].is_string() || (op[sk].is_object() && op[sk].contains("select")))) {
+                int rid = -1;
+                ProType rt = PRO_SURFACE;
+                if (resolve_plane_or_quilt_ref(session, op[sk], rid, rt, true) && rid > 0) {
+                    op[sk] = J{{"kind", rt == PRO_QUILT ? "quilt" : "surface"}, {"id", rid}};
+                }
+            }
         }
         if (try_fast_draft(session, op, label, surf_refs, neutral_ref, angle_deg)) {
             created_labels.push_back(label);
@@ -2365,10 +2413,12 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
         return;
     }
 
-    // Normalize round / fillet / chamfer (fast direct path for standard constant round)
+    // Normalize round / fillet / chamfer (fast direct path for standard constant round; variable_radii goes to generic_round)
     if (kind == "round" || kind == "fillet" || kind == "chamfer") {
         bool is_chamfer = (kind == "chamfer");
         op["op"] = is_chamfer ? "chamfer" : "round";
+        const bool has_var_radii = !is_chamfer && op.contains("variable_radii") &&
+                                   op["variable_radii"].is_array() && !op["variable_radii"].empty();
         double size_val = op.value("size", op.value("radius_mm",
                                                     op.value("radius", op.value("distance_mm", 0.0))));
         if (!op.contains("size") && size_val > 0.0)
@@ -2458,7 +2508,8 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
             if (is_chamfer && deduped_circle && !op.contains("propagate")) {
                 op["propagate"] = "chain";
             }
-            if (!is_chamfer && size_val > 0.0 && !op.value("curvature_continuous", false) &&
+            if (!is_chamfer && !has_var_radii && size_val > 0.0 &&
+                !op.value("curvature_continuous", false) &&
                 op.value("round_kind", "constant") == "constant" && !edge_refs.empty()) {
                 if (try_fast_round(op, label, edge_refs, size_val)) {
                     created_labels.push_back(label);
@@ -2477,7 +2528,7 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
         return;
     }
 
-    // Normalize shell (fast direct Pro/TOOLKIT path for single-body open/closed shell)
+    // Normalize shell (fast direct Pro/TOOLKIT path for single-body uniform shell; spec_thicknesses goes to generic_shell)
     if (kind == "shell") {
         double thick = op.value("thickness", op.value("thickness_mm", 1.4));
         J rem = J::array();
@@ -2493,7 +2544,35 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
         } else if (op.contains("selector") && op["selector"].is_object()) {
             rem = resolve_selector_v2(session, board, op["selector"], "face");
         }
-        if (!op.contains("body_id")) {
+        const bool has_spec_thk = op.contains("spec_thicknesses") &&
+                                  op["spec_thicknesses"].is_array() &&
+                                  !op["spec_thicknesses"].empty();
+        if (has_spec_thk) {
+            J expanded_specs = J::array();
+            for (const auto &entry : op["spec_thicknesses"]) {
+                if (!entry.is_object())
+                    continue;
+                double lt = entry.value("thickness_mm", entry.value("thickness", 0.0));
+                const J *fspec = nullptr;
+                if (entry.contains("face") && !entry["face"].is_null())
+                    fspec = &entry["face"];
+                else if (entry.contains("surface") && !entry["surface"].is_null())
+                    fspec = &entry["surface"];
+                else if (entry.contains("reference") && !entry["reference"].is_null())
+                    fspec = &entry["reference"];
+                if (!fspec)
+                    continue;
+                if (fspec->is_object() && fspec->contains("select")) {
+                    J resolved = resolve_selector_v2(session, board, *fspec, "face");
+                    for (const auto &rf : resolved)
+                        expanded_specs.push_back({{"face", rf}, {"thickness_mm", lt}});
+                } else {
+                    expanded_specs.push_back({{"face", *fspec}, {"thickness_mm", lt}});
+                }
+            }
+            op["spec_thicknesses"] = std::move(expanded_specs);
+        }
+        if (!op.contains("body_id") && !has_spec_thk) {
             ProElement root = node(nullptr, PRO_E_FEATURE_TREE);
             integer(root, PRO_E_FEATURE_TYPE, PRO_FEAT_SHELL);
             text(root, PRO_E_STD_FEATURE_NAME, wide(label).c_str());
@@ -2525,19 +2604,31 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
         return;
     }
 
-    // Normalize sketch plane shorthand & sensible arc/spline tolerance default
+    // Normalize sketch plane shorthand, text autodim guard & sensible arc/spline tolerance default
     if (kind == "sketch") {
         if (op.contains("plane") && op["plane"].is_string()) {
             std::string rp = op["plane"].get<std::string>();
             op["plane"] = (rp == "TOP" || rp == "top") ? "XY" : canonical_plane_str(rp);
         }
-        if (!op.contains("dimensioning"))
+        bool has_text_ent = false;
+        if (op.contains("entities") && op["entities"].is_array()) {
+            for (const auto &ent : op["entities"]) {
+                if (ent.is_object() && ent.value("type", "") == "text") {
+                    has_text_ent = true;
+                    break;
+                }
+            }
+        }
+        if (has_text_ent) {
+            op["dimensioning"] = "autodim";
+        } else if (!op.contains("dimensioning")) {
             op["dimensioning"] = "coordinates";
+        }
         if (!op.contains("constraints"))
             op["constraints"] = J::array();
         if (!op.contains("dimensions"))
             op["dimensions"] = J::array();
-        if (!op.contains("geometry_tolerance_mm") && op.contains("entities") &&
+        if (!has_text_ent && !op.contains("geometry_tolerance_mm") && op.contains("entities") &&
             op["entities"].is_array()) {
             for (const auto &ent : op["entities"]) {
                 if (ent.is_object()) {
@@ -2548,6 +2639,91 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
                     }
                 }
             }
+        }
+    }
+
+    // Phase 2/3 Advanced Surface & Plastic Ops Normalization
+    auto resolve_quilt_or_face_ref = [](DaemonSessionState &sess, J &ref_val) {
+        if (ref_val.is_string()) {
+            std::string nm = ref_val.get<std::string>();
+            if (!nm.empty() && nm[0] == '@')
+                nm = nm.substr(1);
+            if (const J *ae = alias_entry(nm)) {
+                if (ae->contains("quilt_id") && (*ae)["quilt_id"].is_number_integer()) {
+                    ref_val = J{{"kind", "quilt"}, {"id", (*ae)["quilt_id"].get<int>()}};
+                    return;
+                }
+            }
+            ref_val = J{{"kind", "quilt_feature"}, {"label", nm}};
+        } else if (ref_val.is_object() && ref_val.contains("select")) {
+            J resolved = resolve_selector_v2(sess, board, ref_val, "face");
+            if (!resolved.empty())
+                ref_val = resolved[0];
+        }
+    };
+
+    if (kind == "surface_offset") {
+        if (op.contains("reference") && !op["reference"].is_null())
+            resolve_quilt_or_face_ref(session, op["reference"]);
+        else if (op.contains("face") && !op["face"].is_null()) {
+            op["reference"] = op["face"];
+            resolve_quilt_or_face_ref(session, op["reference"]);
+        } else if (op.contains("quilt") && !op["quilt"].is_null()) {
+            op["reference"] = op["quilt"];
+            resolve_quilt_or_face_ref(session, op["reference"]);
+        }
+        if (op.contains("distance_mm") && !op.contains("distance"))
+            op["distance"] = op["distance_mm"];
+        if (!op.contains("side"))
+            op["side"] = "positive";
+    } else if (kind == "surface_thicken" || kind == "thicken" || kind == "solidify") {
+        if (op.contains("reference") && !op["reference"].is_null())
+            resolve_quilt_or_face_ref(session, op["reference"]);
+        else if (op.contains("quilt") && !op["quilt"].is_null()) {
+            op["reference"] = op["quilt"];
+            resolve_quilt_or_face_ref(session, op["reference"]);
+        }
+        if (op.contains("thickness_mm") && !op.contains("thickness"))
+            op["thickness"] = op["thickness_mm"];
+        if (!op.contains("side"))
+            op["side"] = "positive";
+    } else if (kind == "surface_loft" || kind == "boundary_blend") {
+        auto resolve_loft_slots = [](DaemonSessionState &sess, J &target_op, const char *field) {
+            if (!target_op.contains(field) || !target_op[field].is_array())
+                return;
+            for (auto &slot : target_op[field]) {
+                if (slot.is_object() && slot.contains("select")) {
+                    J resolved = resolve_selector_v2(sess, board, slot, "edge");
+                    if (!resolved.empty())
+                        slot = resolved[0];
+                } else if (slot.is_string()) {
+                    std::string s = slot.get<std::string>();
+                    if (!s.empty() && s[0] == '@')
+                        slot = s.substr(1);
+                }
+            }
+        };
+        resolve_loft_slots(session, op, "sections");
+        resolve_loft_slots(session, op, "guides");
+    } else if (kind == "traj_rib") {
+        if (op.contains("plane") && op["plane"].is_string()) {
+            std::string rp = op["plane"].get<std::string>();
+            op["plane"] = (rp == "TOP" || rp == "top") ? "XY" : canonical_plane_str(rp);
+        } else if (op.contains("plane") && op["plane"].is_object() && op["plane"].contains("select")) {
+            J resolved = resolve_selector_v2(session, board, op["plane"], "face");
+            if (!resolved.empty())
+                op["plane"] = J{{"reference", resolved[0]}};
+        }
+        if (op.contains("sketch") && op["sketch"].is_string()) {
+            std::string sk = op["sketch"].get<std::string>();
+            if (!sk.empty() && sk[0] == '@')
+                op["sketch"] = sk.substr(1);
+        }
+    } else if (kind == "var_section_sweep" || kind == "helical_sweep") {
+        if (op.contains("trajectory") && op["trajectory"].is_string()) {
+            std::string tr = op["trajectory"].get<std::string>();
+            if (!tr.empty() && tr[0] == '@')
+                op["trajectory"] = tr.substr(1);
         }
     }
 
@@ -2589,6 +2765,180 @@ std::unordered_set<int> snapshot_feature_ids(ProMdl mdl) {
     if (fsts)
         ProArrayFree(reinterpret_cast<ProArray *>(&fsts));
     return ids;
+}
+
+std::string feat_type_to_name(ProFeattype ft) {
+    switch (ft) {
+    case PRO_FEAT_ROUND:
+        return "ROUND";
+    case PRO_FEAT_CHAMFER:
+        return "CHAMFER";
+    case PRO_FEAT_SHELL:
+        return "SHELL";
+    case PRO_FEAT_DRAFT:
+        return "DRAFT";
+    case PRO_FEAT_PROTRUSION:
+        return "PROTRUSION";
+    case PRO_FEAT_CUT:
+        return "CUT";
+    case PRO_FEAT_HOLE:
+        return "HOLE";
+    case PRO_FEAT_RIB:
+        return "RIB";
+    case PRO_FEAT_CURVE:
+        return "SKETCH_CURVE";
+    case PRO_FEAT_DATUM:
+        return "DATUM_PLANE";
+    case PRO_FEAT_DATUM_AXIS:
+        return "DATUM_AXIS";
+    case PRO_FEAT_DATUM_POINT:
+        return "DATUM_POINT";
+    case PRO_FEAT_DATUM_SURF:
+        return "DATUM_SURF";
+    case PRO_FEAT_DATUM_QUILT:
+        return "DATUM_QUILT";
+    case PRO_FEAT_SRF_MDL:
+        return "SRF_MDL";
+    case PRO_FEAT_BOOLEANBODIES:
+        return "BOOLEAN_BODIES";
+    case PRO_FEAT_SPLIT_BODY:
+        return "SPLIT_BODY";
+    default:
+        return "FEAT_" + std::to_string(static_cast<int>(ft));
+    }
+}
+
+std::string classify_exec_error(const std::string &err_code, const std::string &op_kind,
+                                const std::string &msg, int tk_code) {
+    if (err_code == "SELECTOR_AMBIGUOUS" || err_code == "SELECTOR_NOT_FOUND")
+        return "MISSING_REFERENCE";
+    std::string low = msg;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (tk_code == PRO_TK_E_NOT_FOUND || low.find("not found") != std::string::npos ||
+        low.find("missing") != std::string::npos || low.find("selector") != std::string::npos ||
+        low.find("failed_reference") != std::string::npos) {
+        return "MISSING_REFERENCE";
+    }
+    if (op_kind == "round" || op_kind == "fillet" || op_kind == "chamfer" ||
+        low.find("radius_too_large") != std::string::npos ||
+        low.find("round") != std::string::npos || low.find("chamfer") != std::string::npos) {
+        return "ROUND_TOO_LARGE";
+    }
+    if (op_kind == "shell" || low.find("shell") != std::string::npos) {
+        return "SHELL_SELF_INTERSECT";
+    }
+    if (op_kind == "sketch" || low.find("open_ends") != std::string::npos ||
+        low.find("section") != std::string::npos || low.find("sketch") != std::string::npos ||
+        low.find("contour") != std::string::npos || low.find("autodim") != std::string::npos) {
+        return "SKETCH_OPEN_LOOP";
+    }
+    if (op_kind == "draft" || low.find("draft") != std::string::npos) {
+        return "DRAFT_FAILED";
+    }
+    return "GEOM_REGEN_FAILED";
+}
+
+// Capture surgical regeneration diagnostics BEFORE rollback_on_failure() erases the model/features.
+J capture_surgical_failure_details(ProMdl mdl, int op_index, const std::string &op_kind,
+                                   const std::string &op_label, const std::string &msg, int tk_code,
+                                   const std::unordered_set<int> &pre_feat_ids,
+                                   const std::string &error_category) {
+    J details = {
+        {"failed_op_index", op_index},
+        {"failed_op_kind", op_kind},
+        {"failed_op_label", op_label},
+        {"error_category", error_category},
+        {"tk_code", tk_code},
+        {"failed_feature_id", nullptr},
+        {"failed_feature_name", nullptr},
+        {"failed_feature_type", nullptr},
+        {"parent_ids", J::array()},
+        {"child_ids", J::array()},
+    };
+    if (mdl) {
+        int *fids = nullptr;
+        ProFeatStatus *fsts = nullptr;
+        int nf = 0;
+        ProArrayAlloc(0, sizeof(int), 1, reinterpret_cast<ProArray *>(&fids));
+        ProArrayAlloc(0, sizeof(ProFeatStatus), 1, reinterpret_cast<ProArray *>(&fsts));
+        int failed_fid = -1;
+        int fallback_fid = -1;
+        if (ProSolidFeatstatusGet(static_cast<ProSolid>(mdl), &fids, &fsts, &nf) ==
+                PRO_TK_NO_ERROR &&
+            fids && fsts) {
+            for (int i = 0; i < nf; ++i) {
+                const bool is_new = (pre_feat_ids.find(fids[i]) == pre_feat_ids.end());
+                bool is_bad = (fsts[i] == PRO_FEAT_UNREGENERATED || fsts[i] == PRO_FEAT_INVALID);
+                if (!is_bad && is_new) {
+                    ProFeature pf = {};
+                    ProBoolean inc = PRO_B_FALSE;
+                    if (ProFeatureInit(static_cast<ProSolid>(mdl), fids[i], &pf) ==
+                            PRO_TK_NO_ERROR &&
+                        ProFeatureIsIncomplete(&pf, &inc) == PRO_TK_NO_ERROR && inc == PRO_B_TRUE) {
+                        is_bad = true;
+                    }
+                }
+                if (is_bad) {
+                    if (is_new) {
+                        failed_fid = fids[i];
+                        break;
+                    }
+                    if (fallback_fid < 0)
+                        fallback_fid = fids[i];
+                }
+            }
+            if (failed_fid < 0)
+                failed_fid = fallback_fid;
+        }
+        if (fids)
+            ProArrayFree(reinterpret_cast<ProArray *>(&fids));
+        if (fsts)
+            ProArrayFree(reinterpret_cast<ProArray *>(&fsts));
+
+        if (failed_fid > 0) {
+            details["failed_feature_id"] = failed_fid;
+            ProFeature ff = {};
+            if (ProFeatureInit(static_cast<ProSolid>(mdl), failed_fid, &ff) == PRO_TK_NO_ERROR) {
+                ProName fn = {};
+                if (ProModelitemNameGet(&ff, fn) == PRO_TK_NO_ERROR && fn[0])
+                    details["failed_feature_name"] = utf8(fn);
+                ProFeattype ft = PRO_FEAT_FIRST_FEAT;
+                if (ProFeatureTypeGet(&ff, &ft) == PRO_TK_NO_ERROR)
+                    details["failed_feature_type"] = feat_type_to_name(ft);
+                int *parents = nullptr;
+                int np = 0;
+                if (ProFeatureParentsGet(&ff, &parents, &np) == PRO_TK_NO_ERROR && parents) {
+                    J pids = J::array();
+                    for (int i = 0; i < np && i < 64; ++i)
+                        pids.push_back(parents[i]);
+                    details["parent_ids"] = std::move(pids);
+                    ProArrayFree(reinterpret_cast<ProArray *>(&parents));
+                }
+                int *children = nullptr;
+                int nc = 0;
+                if (ProFeatureChildrenGet(&ff, &children, &nc) == PRO_TK_NO_ERROR && children) {
+                    J cids = J::array();
+                    for (int i = 0; i < nc && i < 64; ++i)
+                        cids.push_back(children[i]);
+                    details["child_ids"] = std::move(cids);
+                    ProArrayFree(reinterpret_cast<ProArray *>(&children));
+                }
+            }
+        }
+    }
+    if (!last_feature_error_report.is_null())
+        details["feature_errors"] = last_feature_error_report;
+    if (has_staged_operation_result && staged_operation_result.is_object()) {
+        for (const char *dk :
+             {"round_failure", "draft_failure", "native_section", "rib_diagnostics",
+              "failed_loft_input", "failed_boundary_condition", "sketch_origin_diagnostics"}) {
+            if (staged_operation_result.contains(dk))
+                details[dk] = staged_operation_result[dk];
+        }
+    }
+    (void)msg;
+    return details;
 }
 
 } // namespace
@@ -2866,6 +3216,7 @@ J handle_v2_exec_plan(JobContext &ctx, const J &req) {
     J per_op_ms = J::array();
     int current_op_index = -1;
     std::string current_op_label;
+    std::string current_op_kind;
     try {
         if (req.contains("accuracy_mm") && req["accuracy_mm"].is_number()) {
             mutated_existing_state = true;
@@ -2875,6 +3226,7 @@ J handle_v2_exec_plan(JobContext &ctx, const J &req) {
             const auto top0 = std::chrono::steady_clock::now();
             current_op_index = static_cast<int>(i);
             std::string op_kind = ops[i].value("op", "");
+            current_op_kind = op_kind;
             current_op_label = ops[i].value("label", op_kind);
             if (op_kind == "mirror_part" || op_kind == "split_bodies") {
                 deferred_derived_ops.push_back(flatten_op(ops[i], current_op_index));
@@ -2897,25 +3249,43 @@ J handle_v2_exec_plan(JobContext &ctx, const J &req) {
                             .count()}});
         }
     } catch (const SelectorFailure &sf) {
+        std::string err_cat = classify_exec_error(sf.code, current_op_kind, sf.what(), 0);
+        J surgical = capture_surgical_failure_details(board, current_op_index, current_op_kind,
+                                                      current_op_label, sf.what(), 0, pre_feat_ids,
+                                                      err_cat);
         rollback_on_failure();
         return ctx.err(sf.code, sf.what(), "native_exec", nullptr, current_op_index,
-                       current_op_label, sf.candidates, sf.fix_hint);
+                       current_op_label, sf.candidates, sf.fix_hint, std::move(surgical), err_cat);
     } catch (const std::exception &ex) {
         std::string msg = ex.what();
         if (!last_feature_errors.empty())
             msg += " [" + last_feature_errors + "]";
-        rollback_on_failure();
         std::string code = (msg.rfind("CAPABILITY_UNAVAILABLE", 0) == 0)
                                ? "CAPABILITY_UNAVAILABLE"
                                : "REGEN_FAILED";
-        return ctx.err(code, msg, "native_exec", nullptr, current_op_index,
-                       current_op_label);
-    } catch (ProError perr) {
+        std::string err_cat = classify_exec_error(code, current_op_kind, msg, 0);
+        J surgical = capture_surgical_failure_details(board, current_op_index, current_op_kind,
+                                                      current_op_label, msg, 0, pre_feat_ids,
+                                                      err_cat);
         rollback_on_failure();
-        return ctx.err("REGEN_FAILED",
-                       "Creo Toolkit error during feature execution (" +
-                           std::to_string(static_cast<int>(perr)) + ")",
-                       "native_exec", static_cast<int>(perr), current_op_index, current_op_label);
+        return ctx.err(code, msg, "native_exec", nullptr, current_op_index,
+                       current_op_label, nullptr, "", std::move(surgical), err_cat);
+    } catch (ProError perr) {
+        std::string msg = last_toolkit_error.empty()
+                              ? ("Creo Toolkit error during feature execution (" +
+                                 std::to_string(static_cast<int>(perr)) + ")")
+                              : ("Creo Toolkit error in " + last_toolkit_error + " (" +
+                                 std::to_string(static_cast<int>(perr)) + ")");
+        if (!last_feature_errors.empty())
+            msg += " [" + last_feature_errors + "]";
+        std::string err_cat =
+            classify_exec_error("REGEN_FAILED", current_op_kind, msg, static_cast<int>(perr));
+        J surgical = capture_surgical_failure_details(
+            board, current_op_index, current_op_kind, current_op_label, msg,
+            static_cast<int>(perr), pre_feat_ids, err_cat);
+        rollback_on_failure();
+        return ctx.err("REGEN_FAILED", msg, "native_exec", static_cast<int>(perr), current_op_index,
+                       current_op_label, nullptr, "", std::move(surgical), err_cat);
     }
 
     const long long exec_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2928,12 +3298,16 @@ J handle_v2_exec_plan(JobContext &ctx, const J &req) {
     FastSummaryResult pre_save =
         compute_fast_summary(board, &ctx.session, !will_reload, !will_reload);
     if (pre_save.features_failed > 0 || pre_save.features_incomplete > 0) {
+        std::string msg = "Model contains " + std::to_string(pre_save.features_failed) +
+                          " failed and " + std::to_string(pre_save.features_incomplete) +
+                          " incomplete features after regeneration.";
+        std::string err_cat = classify_exec_error("REGEN_FAILED", current_op_kind, msg, 0);
+        J surgical = capture_surgical_failure_details(board, current_op_index, current_op_kind,
+                                                      current_op_label, msg, 0, pre_feat_ids,
+                                                      err_cat);
         rollback_on_failure();
-        return ctx.err("REGEN_FAILED",
-                       "Model contains " + std::to_string(pre_save.features_failed) +
-                           " failed and " + std::to_string(pre_save.features_incomplete) +
-                           " incomplete features after regeneration.",
-                       "verify_health");
+        return ctx.err("REGEN_FAILED", msg, "verify_health", nullptr, current_op_index,
+                       current_op_label, nullptr, "", std::move(surgical), err_cat);
     }
 
     // Optional lightweight assertions check (min_volume_mm3, max_volume_mm3, expect_solid, etc.)

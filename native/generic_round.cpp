@@ -5,6 +5,8 @@
 #include "shell_selectors.h"
 #include "generic_internal.h"
 #include "round_preview.h"
+#include <ProCrvcollection.h>
+#include <ProDtmPnt.h>
 
 static ProError count_tree_elements(ProElement tree, int target_id, int *count) {
     struct CountState {
@@ -830,7 +832,7 @@ J generic_round(const J &op, bool chamfer) {
                 try {
                     matched_ids = expand_edge_filter_ids(refs.at("edge"), state, filter_mm_scale,
                                                          filter_diag);
-                } catch (const std::exception &ex) {
+                } catch (const std::exception &) {
                     if (filter_diag.is_object())
                         edge_filter_receipts.push_back(filter_diag);
                     stage_operation_result({{"edge_filter_matches", edge_filter_receipts}});
@@ -946,6 +948,8 @@ J generic_round(const J &op, bool chamfer) {
     const bool angle_chamfer = chamfer && op.contains("angle_deg");
     const bool two_distance_chamfer = chamfer && op.contains("distance_1");
     const bool curvature_continuous = !chamfer && op.value("curvature_continuous", false);
+    const bool variable_round = !chamfer && !full_round && op.contains("variable_radii") &&
+                                op["variable_radii"].is_array() && !op["variable_radii"].empty();
     const bool propagate_chain = chamfer && op.value("propagate", "single") == "chain";
     const std::string reference_mode =
         !chamfer ? op.value("reference_mode", std::string("single_feature"))
@@ -963,6 +967,141 @@ J generic_round(const J &op, bool chamfer) {
     const MillimeterScale rnd_scale =
         length_scale_to_mm((ProMdl)board, inspect_length_units(board));
     const double mm_scale = rnd_scale.known ? rnd_scale.scale : 1.0;
+
+    // Phase 2/3 Variable-Radius Round: create ratio datum points along each target edge
+    // using ProDtmPnt.h (PRO_DPOINT_TYPE_GENERAL + PRO_DTMPNT_CONSTR_TYPE_ON + RATIO).
+    struct VarRadiusPt {
+        double t = 0.0;
+        double radius_mm = 0.0;
+        int point_id = -1;
+    };
+    std::map<int, std::vector<VarRadiusPt>> var_pts_by_edge;
+    std::vector<int> created_var_pt_fids;
+    auto cleanup_var_pts = [&]() {
+        for (auto it = created_var_pt_fids.rbegin(); it != created_var_pt_fids.rend(); ++it)
+            delete_feature_quiet(*it);
+        created_var_pt_fids.clear();
+    };
+    auto set_point_collection_single = [&](ProElement elem, int point_id) {
+        ProCollection coll = nullptr;
+        ProCrvcollinstr instr = nullptr;
+        ProSelection psel = selection(point_id, PRO_POINT);
+        ProReference pref = nullptr;
+        CK(ProCrvcollectionAlloc(&coll));
+        CK(ProCrvcollinstrAlloc(PRO_CURVCOLL_ADD_POINT_INSTR, &instr));
+        CK(ProSelectionToReference(psel, &pref));
+        CK(ProCrvcollinstrReferenceAdd(instr, pref));
+        CK(ProCrvcollectionInstructionAdd(coll, instr));
+        CK(ProElementCollectionSet(elem, coll));
+        ProCrvcollinstrFree(instr);
+        ProSelectionFree(&psel);
+        ProCollectionFree(&coll);
+    };
+    if (variable_round) {
+        std::vector<std::pair<double, double>> var_specs;
+        for (const auto &vr : op["variable_radii"]) {
+            if (!vr.is_object())
+                throw std::runtime_error(
+                    "round variable_radii items must be {t, radius_mm} objects");
+            double t = vr.contains("t") && vr["t"].is_number() ? vr["t"].get<double>() : -1.0;
+            double r_mm = 0.0;
+            if (vr.contains("radius_mm") && vr["radius_mm"].is_number())
+                r_mm = vr["radius_mm"].get<double>();
+            else if (vr.contains("radius") && vr["radius"].is_number())
+                r_mm = vr["radius"].get<double>();
+            else if (vr.contains("r") && vr["r"].is_number())
+                r_mm = vr["r"].get<double>();
+            if (!(t >= 0.0 && t <= 1.0) || !(r_mm > 0.0) || !std::isfinite(t) ||
+                !std::isfinite(r_mm))
+                throw std::runtime_error(
+                    "round variable_radii requires t in [0, 1] and positive radius_mm");
+            var_specs.push_back({t, r_mm});
+        }
+        if (var_specs.size() < 2)
+            throw std::runtime_error("round variable_radii requires at least 2 {t, radius_mm} entries");
+        std::sort(var_specs.begin(), var_specs.end(),
+                  [](const auto &a, const auto &b) { return a.first < b.first; });
+
+        auto create_ratio_point_on_edge = [&](int edge_id, double t_val,
+                                              const std::string &pt_name) -> int {
+            auto try_ratio = [&](double ratio) -> int {
+                ProElement proot = node(nullptr, PRO_E_FEATURE_TREE);
+                integer(proot, PRO_E_FEATURE_TYPE, PRO_FEAT_DATUM_POINT);
+                integer(proot, PRO_E_DPOINT_TYPE, PRO_DPOINT_TYPE_GENERAL);
+                text(proot, PRO_E_STD_FEATURE_NAME, wide(pt_name).c_str());
+                ProElement pts_arr = node(proot, PRO_E_DPOINT_POINTS_ARRAY);
+                ProElement pt_el = node(pts_arr, PRO_E_DPOINT_POINT);
+                text(pt_el, PRO_E_DPOINT_POINT_NAME, wide(pt_name).c_str());
+                ProElement pla_arr = node(pt_el, PRO_E_DPOINT_PLA_CONSTRAINTS);
+                ProElement pla = node(pla_arr, PRO_E_DPOINT_PLA_CONSTRAINT);
+                ProSelection esel1 = selection(edge_id, PRO_EDGE);
+                ref(pla, PRO_E_DPOINT_PLA_CONSTR_REF, esel1);
+                ProSelectionFree(&esel1);
+                integer(pla, PRO_E_DPOINT_PLA_CONSTR_TYPE, PRO_DTMPNT_CONSTR_TYPE_ON);
+                ProElement dim_arr = node(pt_el, PRO_E_DPOINT_DIM_CONSTRAINTS);
+                ProElement dim = node(dim_arr, PRO_E_DPOINT_DIM_CONSTRAINT);
+                ProSelection esel2 = selection(edge_id, PRO_EDGE);
+                ref(dim, PRO_E_DPOINT_DIM_CONSTR_REF, esel2);
+                ProSelectionFree(&esel2);
+                integer(dim, PRO_E_DPOINT_DIM_CONSTR_TYPE, PRO_DTMPNT_CONSTR_TYPE_RATIO);
+                real(dim, PRO_E_DPOINT_DIM_CONSTR_VAL, ratio);
+                ProFeature pf = {};
+                try {
+                    pf = create(proot);
+                } catch (...) {
+                    ProElementFree(&proot);
+                    return -1;
+                }
+                ProElementFree(&proot);
+                J gids = J::array();
+                if (ProFeatureGeomitemVisit(&pf, PRO_POINT, collect_geom_ids, nullptr, &gids) !=
+                        PRO_TK_NO_ERROR ||
+                    gids.empty()) {
+                    delete_feature_quiet(pf.id);
+                    return -1;
+                }
+                created_var_pt_fids.push_back(pf.id);
+                return gids[0]["id"].get<int>();
+            };
+            int pid = try_ratio(t_val);
+            if (pid < 0 && t_val <= 0.001)
+                pid = try_ratio(0.001);
+            else if (pid < 0 && t_val >= 0.999)
+                pid = try_ratio(0.999);
+            if (pid < 0)
+                throw std::runtime_error(
+                    "round variable_radii failed to create ratio datum point on edge " +
+                    std::to_string(edge_id) + " at t=" + std::to_string(t_val));
+            return pid;
+        };
+
+        try {
+            const std::string base_lbl = op.value("label", std::string("vrnd"));
+            int p_seq = 0;
+            for (const auto &rr : resolved_refs) {
+                int eid = -1;
+                if (!edge_ref_id(rr, eid))
+                    throw std::runtime_error(
+                        "round variable_radii requires explicit edge references");
+                if (var_pts_by_edge.count(eid))
+                    continue;
+                std::vector<VarRadiusPt> pts;
+                for (const auto &sp : var_specs) {
+                    std::string pname =
+                        base_lbl + "_vp" + std::to_string(++p_seq);
+                    if (pname.size() > 28)
+                        pname = "vrp_" + std::to_string(eid) + "_" + std::to_string(p_seq);
+                    int pid = create_ratio_point_on_edge(eid, sp.first, pname);
+                    pts.push_back({sp.first, sp.second, pid});
+                }
+                var_pts_by_edge[eid] = std::move(pts);
+            }
+        } catch (...) {
+            cleanup_var_pts();
+            throw;
+        }
+    }
+
     auto build_round_tree = [&](const std::string &feat_name, const J &refs_array) -> ProElement {
         ProElement root = node(nullptr, PRO_E_FEATURE_TREE);
         integer(root, PRO_E_FEATURE_TYPE, chamfer ? PRO_FEAT_CHAMFER : PRO_FEAT_ROUND);
@@ -983,6 +1122,12 @@ J generic_round(const J &op, bool chamfer) {
                 integer(set, PRO_E_RNDCH_SHAPE_OPTIONS, PRO_ROUND_TYPE_FULL);
                 integer(node(set, PRO_E_RNDCH_COMPOUND_CONIC), PRO_E_RNDCH_CONIC_TYPE,
                         PRO_ROUND_CONIC_DISABLE);
+                integer(node(set, PRO_E_RNDCH_COMPOUND_SPINE), PRO_E_RNDCH_BALL_SPINE,
+                        PRO_ROUND_ROLLING_BALL);
+            } else if (variable_round) {
+                integer(set, PRO_E_RNDCH_SHAPE_OPTIONS, PRO_ROUND_TYPE_VARIABLE);
+                integer(node(set, PRO_E_RNDCH_COMPOUND_CONIC), PRO_E_RNDCH_CONIC_TYPE,
+                        curvature_continuous ? PRO_ROUND_CURV_CONTINUOUS : PRO_ROUND_CONIC_DISABLE);
                 integer(node(set, PRO_E_RNDCH_COMPOUND_SPINE), PRO_E_RNDCH_BALL_SPINE,
                         PRO_ROUND_ROLLING_BALL);
             } else {
@@ -1030,7 +1175,20 @@ J generic_round(const J &op, bool chamfer) {
                 ref(r, PRO_E_RNDCH_REFERENCE_SURFACE, face);
                 ProSelectionFree(&face);
             }
-            if (!full_round) {
+            if (variable_round) {
+                int eid = -1;
+                edge_ref_id(refs, eid);
+                const auto &pts = var_pts_by_edge.at(eid);
+                ProElement radii_arr = node(set, PRO_E_RNDCH_RADII);
+                for (const auto &vp : pts) {
+                    ProElement rad_el = node(radii_arr, PRO_E_RNDCH_RADIUS);
+                    set_point_collection_single(node(rad_el, PRO_E_STD_POINT_COLLECTION_APPL),
+                                                vp.point_id);
+                    ProElement leg = node(rad_el, PRO_E_RNDCH_LEG1);
+                    integer(leg, PRO_E_RNDCH_LEG_TYPE, PRO_ROUND_RADIUS_TYPE_VALUE);
+                    real(leg, PRO_E_RNDCH_LEG_VALUE, vp.radius_mm / mm_scale);
+                }
+            } else if (!full_round) {
                 ProElement radius = node(node(set, PRO_E_RNDCH_RADII), PRO_E_RNDCH_RADIUS),
                            leg = node(radius, PRO_E_RNDCH_LEG1);
                 integer(leg, PRO_E_RNDCH_LEG_TYPE, PRO_ROUND_RADIUS_TYPE_VALUE);
@@ -1195,6 +1353,8 @@ J generic_round(const J &op, bool chamfer) {
                 stage_operation_result({{"round_failure", diag},
                                         {"failed_reference_index", (int)i},
                                         {"failed_reference", resolved_refs[i]}});
+                if (variable_round)
+                    cleanup_var_pts();
                 throw std::runtime_error(msg);
             }
             if (seq_ids.empty())
@@ -1220,18 +1380,24 @@ J generic_round(const J &op, bool chamfer) {
                       {"failed_references", failed_per_ref},
                       {"per_reference_results", per_ref}};
             stage_operation_result({{"round_failure", diag}});
+            if (variable_round)
+                cleanup_var_pts();
             throw std::runtime_error(
                 "round sequential references all failed (" + std::to_string(failed_per_ref.size()) +
                 "/" + std::to_string(resolved_refs.size()) +
                 "); see operations[...].round_failure.failed_references for per-edge evidence");
         }
         remember(op, first_feat, {{"sequential_feature_ids", seq_ids}});
-        J details = {{"size", op.at("size")},
+        J details = {{"size", op.contains("size") ? op.at("size") : J(nullptr)},
                      {"reference_mode", "sequential"},
                      {"sequential_feature_ids", seq_ids},
                      {"per_reference_results", per_ref},
                      {"created_surface_count", total_created_surfaces},
                      {"created_surface_area_mm2", total_created_area_mm2}};
+        if (variable_round) {
+            details["round_shape"] = "variable";
+            details["variable_radii"] = op["variable_radii"];
+        }
         if (skip_failed && !failed_per_ref.empty()) {
             details["on_reference_failure"] = "skip_failed";
             details["degraded"] = true;
@@ -1477,6 +1643,8 @@ J generic_round(const J &op, bool chamfer) {
                     ? std::string(chamfer ? "chamfer" : "round") +
                           " feature failed regeneration across multiple reference sets"
                     : create_err;
+            if (variable_round)
+                cleanup_var_pts();
             throw std::runtime_error(base + suffix);
         }
         // BUG-271: single-reference failure records failed_reference_index=0 & native_error_code.
@@ -1498,6 +1666,8 @@ J generic_round(const J &op, bool chamfer) {
             if (diag.contains("guidance") && diag["guidance"].is_string())
                 base += " " + diag["guidance"].get<std::string>();
         }
+        if (variable_round)
+            cleanup_var_pts();
         throw std::runtime_error(base);
     }
     remember(op, f);
@@ -1507,6 +1677,11 @@ J generic_round(const J &op, bool chamfer) {
     // single discrete edge.
     details["solving_mode"] = multi_ref ? "single_set_chain" : "single_edge";
     details["reference_count"] = (int)resolved_refs.size();
+    if (variable_round) {
+        details["round_shape"] = "variable";
+        details["variable_radii"] = op["variable_radii"];
+        details["variable_point_feature_ids"] = created_var_pt_fids;
+    }
     if (two_distance_chamfer) {
         details["chamfer_type"] = "d1_d2";
         details["distance_1"] = op.at("distance_1");
@@ -1562,10 +1737,72 @@ J generic_shell(const J &op) {
             op.value("outward", false) ? PRO_SHELL_OUTSIDE : PRO_SHELL_INSIDE);
     J expanded_remove = J::array();
     J resolved_remove_ids = J::array();
-    if (!op["remove_surfaces"].empty()) {
+    std::set<int> remove_id_set;
+    if (op.contains("remove_surfaces") && op["remove_surfaces"].is_array() &&
+        !op["remove_surfaces"].empty()) {
         expand_shell_remove_surfaces(op["remove_surfaces"], resolved_body_id, expanded_remove,
                                      resolved_remove_ids);
         set_refs(node(root, PRO_E_SHELL_SRF), expanded_remove);
+        for (const auto &rid : resolved_remove_ids)
+            if (rid.is_number_integer())
+                remove_id_set.insert(rid.get<int>());
+    }
+    // Phase 2/3 Local Variable-Thickness Shell (ProShell.h: PRO_E_ST_SHELL_LOCL_LIST)
+    J spec_applied = J::array();
+    if (op.contains("spec_thicknesses") && op["spec_thicknesses"].is_array() &&
+        !op["spec_thicknesses"].empty()) {
+        ProElement locl_list = node(root, PRO_E_ST_SHELL_LOCL_LIST);
+        for (const auto &entry : op["spec_thicknesses"]) {
+            if (!entry.is_object()) {
+                ProElementFree(&root);
+                throw std::runtime_error(
+                    "shell spec_thicknesses entries must be {face, thickness_mm} objects");
+            }
+            const J *face_ref = nullptr;
+            if (entry.contains("face") && !entry["face"].is_null())
+                face_ref = &entry["face"];
+            else if (entry.contains("surface") && !entry["surface"].is_null())
+                face_ref = &entry["surface"];
+            else if (entry.contains("reference") && !entry["reference"].is_null())
+                face_ref = &entry["reference"];
+            double local_t = 0.0;
+            if (entry.contains("thickness_mm") && entry["thickness_mm"].is_number())
+                local_t = entry["thickness_mm"].get<double>();
+            else if (entry.contains("thickness") && entry["thickness"].is_number())
+                local_t = entry["thickness"].get<double>();
+            if (!face_ref || !(local_t > 0.0) || !std::isfinite(local_t)) {
+                ProElementFree(&root);
+                throw std::runtime_error(
+                    "shell spec_thicknesses requires valid face reference and positive thickness_mm");
+            }
+            ProSelection fsel = nullptr;
+            try {
+                fsel = resolve(*face_ref);
+            } catch (...) {
+                ProElementFree(&root);
+                throw;
+            }
+            ProModelitem mi = {};
+            ProError ic = ProSelectionModelitemGet(fsel, &mi);
+            if (ic != PRO_TK_NO_ERROR || mi.type != PRO_SURFACE) {
+                ProSelectionFree(&fsel);
+                ProElementFree(&root);
+                throw std::runtime_error(
+                    "shell spec_thicknesses face must resolve to a single PRO_SURFACE");
+            }
+            if (remove_id_set.count(mi.id) > 0) {
+                ProSelectionFree(&fsel);
+                ProElementFree(&root);
+                throw std::runtime_error(
+                    "shell spec_thicknesses face id=" + std::to_string(mi.id) +
+                    " conflicts with remove_surfaces (ProShell.h Note-6 forbids overlap)");
+            }
+            ProElement cmpd = node(locl_list, PRO_E_ST_SHELL_LOCL_CMPD);
+            ref(cmpd, PRO_E_ST_SHELL_SPEC_SRF, fsel);
+            real(cmpd, PRO_E_ST_SHELL_SPEC_THCK, local_t);
+            ProSelectionFree(&fsel);
+            spec_applied.push_back({{"surface_id", mi.id}, {"thickness_mm", local_t}});
+        }
     }
     ProFeature f = create(root);
     CK(ProElementFree(&root));
@@ -1573,6 +1810,8 @@ J generic_shell(const J &op) {
     J out = {{"body_id", resolved_body_id}};
     if (!resolved_remove_ids.empty())
         out["resolved_remove_surface_ids"] = resolved_remove_ids;
+    if (!spec_applied.empty())
+        out["spec_thicknesses"] = std::move(spec_applied);
     return out;
 }
 ProElement tree_from_json(const J &spec, ProElement parent, int depth) {

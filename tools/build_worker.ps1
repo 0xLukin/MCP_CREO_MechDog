@@ -64,7 +64,27 @@ Write-Host "[build_worker] Building creo_worker.exe from $RepoRoot ..."
 $env:PYTHONPATH = Join-Path $RepoRoot "src"
 $BuildPy = @'
 import sys, traceback
+from pathlib import Path
 from creo_mechdog import bridge
+from creo_mechdog.bridge_parts import native_build
+
+# Auto-include Phase 2/3 v2_*.cpp translation units (e.g. v2_skeleton.cpp, v2_drawing.cpp)
+# without mutating src/creo_mechdog/bridge_parts/native_build.py.
+native_dir = Path(bridge.ROOT) / 'native'
+base_tus = list(bridge.NATIVE_TUS)
+existing = set(base_tus)
+extra_v2 = sorted(
+    p.name for p in native_dir.glob('v2_*.cpp') if p.name not in existing
+)
+if extra_v2:
+    insert_at = base_tus.index('worker.cpp') if 'worker.cpp' in base_tus else len(base_tus)
+    for idx, tu in enumerate(extra_v2):
+        base_tus.insert(insert_at + idx, tu)
+    updated_tus = tuple(base_tus)
+    bridge.NATIVE_TUS = updated_tus
+    native_build.NATIVE_TUS = updated_tus
+    print('AUTO_INCLUDED_TUS=' + ','.join(extra_v2))
+
 try:
     exe = bridge.build_native()
     print('BUILT_EXE=' + str(exe))

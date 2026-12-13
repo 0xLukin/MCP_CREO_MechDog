@@ -11,6 +11,7 @@ import math
 from typing import Any
 
 from creo_v2.compiler.dsl_parser import CompiledOp
+from creo_v2.compiler.mechanism_macros import MECHANISM_MACROS, lower_single_mechanism_macro
 from creo_v2.domain.dfm_rules import (
     BOSS_WALL_RATIO_MAX,
     MAX_RIB_HEIGHT_RATIO,
@@ -35,7 +36,7 @@ LOWERABLE_MACROS: frozenset[str] = frozenset(
         "macro:pin_hole_pair", "macro:mating_half",
         "macro:snap_fit", "macro:hinge_joint",
     }
-)
+) | MECHANISM_MACROS
 _PLANE_NORMALS: dict[str, tuple[float, float, float]] = {
     "XY": (0.0, 0.0, 1.0),
     "TOP": (0.0, 0.0, 1.0),
@@ -1190,5 +1191,9 @@ def lower_plastic_macros(
         elif op.op == "macro:hinge_joint":
             lowered.extend(_lower_hinge_joint(op, warnings))
         else:
-            lowered.append(op)
+            mech = lower_single_mechanism_macro(op, warnings)
+            if mech is not None:
+                lowered.extend(mech)
+            else:
+                lowered.append(op)
     return [item.model_copy(update={"index": i}) for i, item in enumerate(lowered)], warnings
