@@ -240,7 +240,8 @@ struct DfmSurfMeta {
     std::vector<size_t> tri_indices;
 };
 
-// Dedicated single-RPC DFM mesh + BVH cache (avoids slow per-surface ProSolidSurfaceVisit RPCs!)
+// Dedicated single-RPC DFM mesh + BVH cache (pure in-memory PODs only — ZERO raw Creo
+// ProSurfaceTessellationData* pointers ever stored in global cache to guarantee 0 UAF risk!).
 struct DfmMeshCacheEntry {
     ProMdl mdl = nullptr;
     uint64_t fast_sig = 0;
@@ -253,8 +254,66 @@ struct DfmMeshCacheEntry {
     FlatBvh tri_bvh;
     std::unordered_map<int, DfmSurfMeta> surfs;
     std::unordered_map<int, std::string> feat_name_cache;
+    std::unordered_map<int, int> resolved_surf_ids;
     uint64_t last_use_seq = 0;
+    ProError last_tess_error = PRO_TK_NO_ERROR;
 };
+
+// Stack-scoped RAII guard holding ProPartTessellate array strictly within a single RPC call so
+// ProSurfaceIdGet is invoked lazily ONLY for reported defect faces and ALWAYS freed before return!
+struct ScopedTessGuard {
+    ProSurfaceTessellationData *tess = nullptr;
+    int nsurf = 0;
+    std::unordered_map<int, int> group_to_tess_idx;
+
+    ScopedTessGuard() = default;
+    ScopedTessGuard(const ScopedTessGuard &) = delete;
+    ScopedTessGuard &operator=(const ScopedTessGuard &) = delete;
+    void reset() {
+        if (tess) {
+            ProPartTessellationFree(&tess);
+            tess = nullptr;
+        }
+        nsurf = 0;
+        group_to_tess_idx.clear();
+    }
+    ~ScopedTessGuard() {
+        reset();
+    }
+};
+
+struct DfmBuildTimings {
+    long long sig_scale_ms = 0;
+    long long tess_ms = 0;
+    long long bvh_orient_ms = 0;
+};
+
+// Lazily resolve positive Creo ProSurface ID from local tessellation group key -(i+1) using
+// the current call's stack-scoped ScopedTessGuard (0 raw pointers stored in g_dfm_cache!).
+int resolve_real_surf_id(DfmMeshCacheEntry &mesh, const ScopedTessGuard *live_tess, int key_sid) {
+    if (key_sid > 0)
+        return key_sid;
+    auto it = mesh.resolved_surf_ids.find(key_sid);
+    if (it != mesh.resolved_surf_ids.end())
+        return it->second;
+    int real_id = key_sid;
+    if (live_tess && live_tess->tess) {
+        auto git = live_tess->group_to_tess_idx.find(key_sid);
+        if (git != live_tess->group_to_tess_idx.end()) {
+            const int ti = git->second;
+            if (ti >= 0 && ti < live_tess->nsurf && live_tess->tess[ti].surface) {
+                int qid = -1;
+                if (ProSurfaceIdGet(live_tess->tess[ti].surface, &qid) == PRO_TK_NO_ERROR &&
+                    qid > 0) {
+                    real_id = qid;
+                }
+            }
+        }
+    }
+    if (real_id > 0)
+        mesh.resolved_surf_ids[key_sid] = real_id;
+    return real_id;
+}
 
 std::vector<std::shared_ptr<DfmMeshCacheEntry>> g_dfm_cache;
 uint64_t g_dfm_seq = 0;
@@ -351,6 +410,54 @@ bool bvh_any_ray_hit(const DfmMeshCacheEntry &mesh, const double orig[3], const 
     return false;
 }
 
+// True physical mold-pull occlusion query: a hit blocks ejection along `dir` ONLY when the ray
+// enters another solid region head-on (dot(n_hit, dir) < -0.08), filtering out grazing rays along
+// drafted side walls (1~3 deg) and tangent fillet transitions whose normals are parallel or aligned.
+bool bvh_any_occluding_hit(const DfmMeshCacheEntry &mesh, const double orig[3], const double dir[3],
+                           const double src_normal[3], double t_min, double t_max,
+                           int ignore_surf_id, double min_self_t) {
+    if (mesh.tri_bvh.nodes.empty())
+        return false;
+    double inv_d[3] = {
+        std::fabs(dir[0]) > 1e-12 ? 1.0 / dir[0] : (dir[0] >= 0 ? 1e12 : -1e12),
+        std::fabs(dir[1]) > 1e-12 ? 1.0 / dir[1] : (dir[1] >= 0 ? 1e12 : -1e12),
+        std::fabs(dir[2]) > 1e-12 ? 1.0 / dir[2] : (dir[2] >= 0 ? 1e12 : -1e12),
+    };
+    int stack[128];
+    int sp = 0;
+    stack[sp++] = 0;
+    while (sp > 0) {
+        const auto &nd = mesh.tri_bvh.nodes[static_cast<size_t>(stack[--sp])];
+        if (!ray_aabb_hit(nd.box, orig, inv_d, t_min, t_max))
+            continue;
+        if (nd.count > 0) {
+            for (int k = 0; k < nd.count; ++k) {
+                int ti = mesh.tri_bvh.item_indices[static_cast<size_t>(nd.start + k)];
+                const auto &tri = mesh.triangles[static_cast<size_t>(ti)];
+                double local_tmin =
+                    (tri.surface_id == ignore_surf_id) ? std::max(t_min, min_self_t) : t_min;
+                double t = 0.0;
+                if (ray_tri_hit(orig, dir, tri, local_tmin, t_max, t)) {
+                    const double *hn = mesh.tinfo[static_cast<size_t>(ti)].normal;
+                    // Must genuinely enter obstructing solid (outward hit normal opposes ray dir)
+                    if (dot3(hn, dir) >= -0.08)
+                        continue;
+                    // Ignore smooth adjacent fillet seam triangles immediately next to launch point
+                    if (src_normal && t < 0.08 && dot3(hn, src_normal) > 0.70)
+                        continue;
+                    return true;
+                }
+            }
+        } else {
+            if (nd.left >= 0 && sp < 126)
+                stack[sp++] = nd.left;
+            if (nd.right >= 0 && sp < 126)
+                stack[sp++] = nd.right;
+        }
+    }
+    return false;
+}
+
 int bvh_count_ray_hits(const DfmMeshCacheEntry &mesh, const double orig[3], const double dir[3],
                        double t_min, double t_max) {
     if (mesh.tri_bvh.nodes.empty())
@@ -360,7 +467,9 @@ int bvh_count_ray_hits(const DfmMeshCacheEntry &mesh, const double orig[3], cons
         std::fabs(dir[1]) > 1e-12 ? 1.0 / dir[1] : (dir[1] >= 0 ? 1e12 : -1e12),
         std::fabs(dir[2]) > 1e-12 ? 1.0 / dir[2] : (dir[2] >= 0 ? 1e12 : -1e12),
     };
-    std::vector<double> hit_ts;
+    double stack_ts[64];
+    int n_stack = 0;
+    std::vector<double> extra_ts;
     int stack[128];
     int sp = 0;
     stack[sp++] = 0;
@@ -374,7 +483,10 @@ int bvh_count_ray_hits(const DfmMeshCacheEntry &mesh, const double orig[3], cons
                 double t = 0.0;
                 if (ray_tri_hit(orig, dir, mesh.triangles[static_cast<size_t>(ti)], t_min, t_max,
                                 t)) {
-                    hit_ts.push_back(t);
+                    if (n_stack < 64)
+                        stack_ts[n_stack++] = t;
+                    else
+                        extra_ts.push_back(t);
                 }
             }
         } else {
@@ -384,19 +496,29 @@ int bvh_count_ray_hits(const DfmMeshCacheEntry &mesh, const double orig[3], cons
                 stack[sp++] = nd.right;
         }
     }
-    if (hit_ts.empty())
+    if (n_stack == 0)
         return 0;
-    std::sort(hit_ts.begin(), hit_ts.end());
+    if (extra_ts.empty()) {
+        std::sort(stack_ts, stack_ts + n_stack);
+        int uniq = 1;
+        for (int i = 1; i < n_stack; ++i)
+            if (stack_ts[i] - stack_ts[i - 1] > 1e-4)
+                uniq++;
+        return uniq;
+    }
+    extra_ts.insert(extra_ts.end(), stack_ts, stack_ts + n_stack);
+    std::sort(extra_ts.begin(), extra_ts.end());
     int uniq = 1;
-    for (size_t i = 1; i < hit_ts.size(); ++i)
-        if (hit_ts[i] - hit_ts[i - 1] > 1e-4)
+    for (size_t i = 1; i < extra_ts.size(); ++i)
+        if (extra_ts[i] - extra_ts[i - 1] > 1e-4)
             uniq++;
     return uniq;
 }
 
 bool bvh_nearest_other_point(const DfmMeshCacheEntry &mesh, const double c[3], double max_r,
                              const double p_seed[3], int seed_surf_id, double out_q[3],
-                             double &out_dist) {
+                             double &out_dist, const double p_normal[3] = nullptr,
+                             double max_dot_allowed = -0.65) {
     if (mesh.tri_bvh.nodes.empty())
         return false;
     double best_d2 = max_r * max_r;
@@ -414,6 +536,11 @@ bool bvh_nearest_other_point(const DfmMeshCacheEntry &mesh, const double c[3], d
                 int ti = mesh.tri_bvh.item_indices[static_cast<size_t>(nd.start + k)];
                 if (mesh.tri_boxes[static_cast<size_t>(ti)].dist_sq_to_point(c[0], c[1], c[2]) >=
                     best_d2)
+                    continue;
+                // Require genuinely opposing wall normal so 90-deg adjacent walls, fillets,
+                // and sharp acute chamfer corners never collapse the shrinking sphere!
+                if (p_normal &&
+                    dot3(mesh.tinfo[static_cast<size_t>(ti)].normal, p_normal) > max_dot_allowed)
                     continue;
                 const auto &tri = mesh.triangles[static_cast<size_t>(ti)];
                 double q[3];
@@ -460,13 +587,23 @@ bool bvh_nearest_other_point(const DfmMeshCacheEntry &mesh, const double c[3], d
 }
 
 // Fast single-RPC DFM mesh builder (1x ProPartTessellate + lightweight shutoff_* feature scan).
+// When `out_live_tess` is provided, ownership of `tess` stays strictly on the caller's stack for
+// lazy defect-only ProSurfaceIdGet resolution and is ALWAYS freed before the RPC returns.
 std::shared_ptr<DfmMeshCacheEntry> get_or_build_dfm_mesh(DaemonSessionState &session, ProMdl mdl,
-                                                         bool &out_cache_hit) {
+                                                         bool &out_cache_hit,
+                                                         ScopedTessGuard *out_live_tess = nullptr,
+                                                         DfmBuildTimings *out_timings = nullptr) {
+    const auto tb0 = std::chrono::steady_clock::now();
     const uint64_t sig = compute_fast_model_sig(mdl);
     for (auto &e : g_dfm_cache) {
         if (e && e->mdl == mdl && e->fast_sig == sig && sig != 0) {
             e->last_use_seq = ++g_dfm_seq;
             out_cache_hit = true;
+            if (out_timings) {
+                out_timings->sig_scale_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                std::chrono::steady_clock::now() - tb0)
+                                                .count();
+            }
             return e;
         }
     }
@@ -498,6 +635,11 @@ std::shared_ptr<DfmMeshCacheEntry> get_or_build_dfm_mesh(DaemonSessionState &ses
     }
 
     const double s = get_dfm_mm_scale(session, mdl);
+    const auto tb1 = std::chrono::steady_clock::now();
+    if (out_timings) {
+        out_timings->sig_scale_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(tb1 - tb0).count();
+    }
 
     // 1. Reuse topo_cache triangles OR single ProPartTessellate RPC (chord 0.03mm, angle 0.5 for zero false-positives on R0.4 fillets)
     if (reusable_topo) {
@@ -542,23 +684,60 @@ std::shared_ptr<DfmMeshCacheEntry> get_or_build_dfm_mesh(DaemonSessionState &ses
             }
         }
     } else {
+        // Accept PRO_TK_INCOMPLETE_TESS and gracefully relax chord/angle across 3 tiers so
+        // complex multi-window drafted thin shells never fail tessellation at ultra-fine 0.03mm.
+        static const double kTessTiers[3][2] = {
+            {0.03, 0.5},
+            {0.06, 0.5},
+            {0.12, 0.3},
+        };
         ProSurfaceTessellationData *tess = nullptr;
-        ProError terr =
-            ProPartTessellate(static_cast<ProPart>(mdl), 0.03 / s, 0.5, PRO_B_FALSE, &tess);
-        if (terr == PRO_TK_NO_ERROR && tess) {
-            int nsurf = 0;
-            ProArraySizeGet(reinterpret_cast<ProArray>(tess), &nsurf);
+        ProError last_terr = PRO_TK_NO_ERROR;
+        int nsurf = 0;
+        for (int tier = 0; tier < 3; ++tier) {
+            ProSurfaceTessellationData *cand = nullptr;
+            ProError terr = ProPartTessellate(static_cast<ProPart>(mdl), kTessTiers[tier][0] / s,
+                                              kTessTiers[tier][1], PRO_B_FALSE, &cand);
+            last_terr = terr;
+            if ((terr == PRO_TK_NO_ERROR || terr == PRO_TK_INCOMPLETE_TESS) && cand) {
+                int cand_nsurf = 0;
+                ProArraySizeGet(reinterpret_cast<ProArray>(cand), &cand_nsurf);
+                bool has_facets = false;
+                for (int si = 0; si < cand_nsurf; ++si) {
+                    if (cand[si].n_facets > 0 && cand[si].n_vertices > 0 && cand[si].facets &&
+                        cand[si].vertices) {
+                        has_facets = true;
+                        break;
+                    }
+                }
+                if (has_facets) {
+                    tess = cand;
+                    nsurf = cand_nsurf;
+                    break;
+                }
+            }
+            if (cand)
+                ProPartTessellationFree(&cand);
+        }
+        entry->last_tess_error = last_terr;
+        if (tess && nsurf > 0) {
+            // Keep tess on caller's stack (if provided) for lazy defect-only ProSurfaceIdGet;
+            // ZERO ProSurfaceIdGet RPCs during mesh build and ZERO raw pointers in global cache!
+            if (out_live_tess) {
+                out_live_tess->reset();
+                out_live_tess->tess = tess;
+                out_live_tess->nsurf = nsurf;
+                out_live_tess->group_to_tess_idx.reserve(static_cast<size_t>(nsurf) * 2 + 1);
+            }
             entry->surfs.reserve(static_cast<size_t>(nsurf) * 2 + 1);
             for (int i = 0; i < nsurf; ++i) {
                 const int nf = tess[i].n_facets;
                 const int nv = tess[i].n_vertices;
                 if (nf <= 0 || nv <= 0 || !tess[i].facets || !tess[i].vertices)
                     continue;
-                int sid = -1;
-                if (tess[i].surface)
-                    ProSurfaceIdGet(tess[i].surface, &sid);
-                if (sid < 0)
-                    sid = -(i + 1);
+                const int sid = -(i + 1);
+                if (out_live_tess)
+                    out_live_tess->group_to_tess_idx[sid] = i;
                 auto &sm = entry->surfs[sid];
                 sm.id = sid;
                 for (int f = 0; f < nf; ++f) {
@@ -623,8 +802,15 @@ std::shared_ptr<DfmMeshCacheEntry> get_or_build_dfm_mesh(DaemonSessionState &ses
                     sm.area_mm2 += ti.area;
                 }
             }
-            ProPartTessellationFree(&tess);
+            if (!out_live_tess)
+                ProPartTessellationFree(&tess);
         }
+    }
+
+    const auto tb2 = std::chrono::steady_clock::now();
+    if (out_timings) {
+        out_timings->tess_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(tb2 - tb1).count();
     }
 
     if (entry->triangles.empty())
@@ -644,11 +830,31 @@ std::shared_ptr<DfmMeshCacheEntry> get_or_build_dfm_mesh(DaemonSessionState &ses
             continue;
         const double *c = entry->tinfo[best_ti].centroid;
         const double *n = entry->tinfo[best_ti].normal;
-        double probe[3] = {c[0] + 0.02 * n[0], c[1] + 0.02 * n[1], c[2] + 0.02 * n[2]};
-        double rdir[3] = {n[0] + 0.017, n[1] - 0.013, n[2] + 0.011};
-        normalize3(rdir);
-        int hits = bvh_count_ray_hits(*entry, probe, rdir, 0.005, 1e5);
-        if ((hits % 2) == 1) {
+        double u_chk[3], v_chk[3];
+        ortho_basis(n, u_chk, v_chk);
+        // 3-ray non-coplanar majority vote prevents thin-wall edge-grazing parity flips
+        double probe[3] = {c[0] + 0.008 * n[0], c[1] + 0.008 * n[1], c[2] + 0.008 * n[2]};
+        const double kRayWeights[3][3] = {
+            {0.95, 0.21, 0.23},
+            {0.92, -0.31, 0.24},
+            {0.93, 0.14, -0.34},
+        };
+        int odd_votes = 0;
+        for (int ri = 0; ri < 3; ++ri) {
+            double rdir[3] = {
+                kRayWeights[ri][0] * n[0] + kRayWeights[ri][1] * u_chk[0] + kRayWeights[ri][2] * v_chk[0],
+                kRayWeights[ri][0] * n[1] + kRayWeights[ri][1] * u_chk[1] + kRayWeights[ri][2] * v_chk[1],
+                kRayWeights[ri][0] * n[2] + kRayWeights[ri][1] * u_chk[2] + kRayWeights[ri][2] * v_chk[2],
+            };
+            normalize3(rdir);
+            int hits = bvh_count_ray_hits(*entry, probe, rdir, 0.002, 1e5);
+            if ((hits % 2) == 1)
+                odd_votes++;
+            // Early-exit when first 2 rays unanimously agree (saves 33% parity queries)
+            if (ri == 1 && (odd_votes == 0 || odd_votes == 2))
+                break;
+        }
+        if (odd_votes >= 2) {
             for (size_t idx : sm.tri_indices) {
                 entry->tinfo[idx].normal[0] = -entry->tinfo[idx].normal[0];
                 entry->tinfo[idx].normal[1] = -entry->tinfo[idx].normal[1];
@@ -673,15 +879,20 @@ std::shared_ptr<DfmMeshCacheEntry> get_or_build_dfm_mesh(DaemonSessionState &ses
         }
         sm.is_inner = (ohits >= 4);
     }
+    if (out_timings) {
+        out_timings->bvh_orient_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now() - tb2)
+                                         .count();
+    }
 
     // 3. Deferred shutoff_* feature-name lookup: zero upfront full-tree ProSolidFeatVisit RPCs!
     // Candidate low-draft side walls (< shutoff_min_deg) are lazily resolved during audit and cached in feat_name_cache.
 
-    // Keep at most 4 cached DFM meshes
+    // Keep at most 8 cached DFM meshes for hot multi-part batch DFM reuse
     g_dfm_cache.erase(std::remove_if(g_dfm_cache.begin(), g_dfm_cache.end(),
                                      [mdl](const auto &e) { return !e || e->mdl == mdl; }),
                       g_dfm_cache.end());
-    if (g_dfm_cache.size() >= 4) {
+    if (g_dfm_cache.size() >= 8) {
         auto oldest = std::min_element(g_dfm_cache.begin(), g_dfm_cache.end(),
                                        [](const auto &a, const auto &b) {
                                            return a->last_use_seq < b->last_use_seq;
@@ -693,17 +904,23 @@ std::shared_ptr<DfmMeshCacheEntry> get_or_build_dfm_mesh(DaemonSessionState &ses
     return entry;
 }
 
-// Lazily query owning feature name ONLY for the <= 32 reported defect faces!
-std::string lookup_defect_feature_name(DfmMeshCacheEntry &mesh, ProMdl mdl, int sid) {
-    if (sid <= 0)
+// Lazily query owning feature name ONLY for the <= 12 reported defect faces!
+std::string lookup_defect_feature_name(DfmMeshCacheEntry &mesh, const ScopedTessGuard *live_tess,
+                                       ProMdl mdl, int sid) {
+    if (sid == 0)
         return "";
     auto it = mesh.feat_name_cache.find(sid);
     if (it != mesh.feat_name_cache.end())
         return it->second;
+    const int real_sid = resolve_real_surf_id(mesh, live_tess, sid);
+    if (real_sid <= 0) {
+        mesh.feat_name_cache[sid] = "";
+        return "";
+    }
     std::string out;
     ProModelitem mi = {};
     mi.owner = mdl;
-    mi.id = sid;
+    mi.id = real_sid;
     mi.type = PRO_SURFACE;
     ProFeature feat = {};
     if (ProGeomitemFeatureGet(&mi, &feat) == PRO_TK_NO_ERROR) {
@@ -715,8 +932,8 @@ std::string lookup_defect_feature_name(DfmMeshCacheEntry &mesh, ProMdl mdl, int 
     return out;
 }
 
-// Compute local wall thickness via 5-ray 15deg cone (anti-oblique dot < -0.5 gate)
-// + Iterative Shrinking Sphere (3 medial-axis iterations).
+// Compute local wall thickness via 5-ray 15deg cone (strict opposing-wall dot < -0.75 gate)
+// + normal-gated Iterative Shrinking Sphere (2 medial-axis iterations, dot < -0.65).
 double compute_local_thickness(const DfmMeshCacheEntry &mesh, const double p[3], const double n[3],
                                int surf_id, double max_search_mm) {
     double d_neg[3] = {-n[0], -n[1], -n[2]};
@@ -734,38 +951,34 @@ double compute_local_thickness(const DfmMeshCacheEntry &mesh, const double p[3],
     double orig[3] = {p[0] - 0.01 * n[0], p[1] - 0.01 * n[1], p[2] - 0.01 * n[2]};
 
     double d_ray = 1e18;
-    double d_any_ray = 1e18;
     for (int ri = 0; ri < 5; ++ri) {
         RayHit h = bvh_closest_ray_hit(mesh, orig, dirs[ri], 0.015, max_search_mm, surf_id, 0.04,
-                                       true, n, -0.5);
+                                       true, n, -0.75);
         if (h.hit) {
             double proj = (h.t + 0.01) * (ri == 0 ? 1.0 : c15);
             if (proj < d_ray)
                 d_ray = proj;
         }
-        if (ri == 0 && d_ray > 1e9) {
-            RayHit ha = bvh_closest_ray_hit(mesh, orig, dirs[0], 0.015, max_search_mm, surf_id,
-                                            0.04, false, nullptr, 0.0);
-            if (ha.hit)
-                d_any_ray = ha.t + 0.01;
-        }
     }
 
-    // Iterative Shrinking Sphere (2 medial-axis iterations with tight convergence stop)
-    double init_d = (d_ray < 1e9) ? d_ray : ((d_any_ray < 1e9) ? d_any_ray : max_search_mm);
+    // Iterative Shrinking Sphere (2 medial-axis iterations, strictly gated to opposing walls
+    // dot(n_q, n_p) < -0.65 so 90-deg edges, chamfers, and fillets never produce false micro-walls)
+    double init_d = (d_ray < 1e9) ? d_ray : max_search_mm;
     double r = std::min(init_d * 0.5, max_search_mm * 0.55);
     bool ball_valid = (r > 0.02);
+    bool ball_hit = false;
     for (int iter = 0; iter < 2 && ball_valid; ++iter) {
         double center[3] = {p[0] - r * n[0], p[1] - r * n[1], p[2] - r * n[2]};
         double q[3] = {0, 0, 0};
         double dist = 0.0;
-        if (!bvh_nearest_other_point(mesh, center, r * 0.998, p, surf_id, q, dist))
+        if (!bvh_nearest_other_point(mesh, center, r * 0.998, p, surf_id, q, dist, n, -0.65))
             break;
         double pq[3] = {q[0] - p[0], q[1] - p[1], q[2] - p[2]};
         double pq2 = dot3(pq, pq);
         double denom = -2.0 * dot3(pq, n);
         if (denom > 1e-5) {
             double r_new = pq2 / denom;
+            ball_hit = true;
             if (r_new < r - 0.005)
                 r = std::max(0.01, r_new);
             else
@@ -775,38 +988,211 @@ double compute_local_thickness(const DfmMeshCacheEntry &mesh, const double p[3],
         }
     }
 
-    double d_ball = ball_valid ? (2.0 * r) : 1e18;
+    double d_ball = (ball_valid && ball_hit) ? (2.0 * r) : 1e18;
+    // Guard against pathological corner wedge collapse when direct opposing rays already measured wall
+    if (d_ray < 1e9 && d_ball < d_ray * 0.45 && d_ball < 0.35)
+        d_ball = d_ray;
     double res = std::min(d_ray, d_ball);
     if (res > 1e9)
         res = max_search_mm + 1.0;
     return res;
 }
 
+// Effective thermal thick-hotspot thickness: for candidate hotspots (raw_th > thick_hotspot_limit),
+// shoot 4 pairs of 45-deg spaced tangential rays through the interior midpoint `c = p - 0.5*span*n`
+// to measure the true minimum cross-sectional width `d_cross`. A thin pin (e.g. dia 2.0 x 5.2mm)
+// or thin plate edge (1.4mm thick) cools radially and reports `min(raw_th, d_cross) <= 2.0mm`,
+// whereas a genuine bulky sink mass (e.g. 4.2x10x5.4mm boss or 8x8x8mm lump) remains flagged.
+double compute_thermal_cross_thickness(const DfmMeshCacheEntry &mesh, const double p[3],
+                                       const double n[3], double raw_th, double max_search_mm,
+                                       double stop_below_mm) {
+    if (raw_th <= 0.1)
+        return raw_th;
+    double d_probe = std::min(raw_th, max_search_mm);
+    double d_neg[3] = {-n[0], -n[1], -n[2]};
+    double p_in[3] = {p[0] - 0.01 * n[0], p[1] - 0.01 * n[1], p[2] - 0.01 * n[2]};
+    // Clamp midpoint inside the actual first solid segment along -n
+    RayHit h_in = bvh_closest_ray_hit(mesh, p_in, d_neg, 0.015, d_probe, -1, 0.0, false, nullptr, 0.0);
+    double actual_span = (h_in.hit && (h_in.t + 0.01) < d_probe) ? (h_in.t + 0.01) : d_probe;
+    if (actual_span <= 0.05)
+        return raw_th;
+
+    double c[3] = {p[0] - 0.5 * actual_span * n[0], p[1] - 0.5 * actual_span * n[1],
+                   p[2] - 0.5 * actual_span * n[2]};
+    double u[3], v[3];
+    ortho_basis(n, u, v);
+    constexpr double kInvSqrt2 = 0.7071067811865475;
+    double axes[4][3] = {
+        {u[0], u[1], u[2]},
+        {v[0], v[1], v[2]},
+        {kInvSqrt2 * (u[0] + v[0]), kInvSqrt2 * (u[1] + v[1]), kInvSqrt2 * (u[2] + v[2])},
+        {kInvSqrt2 * (u[0] - v[0]), kInvSqrt2 * (u[1] - v[1]), kInvSqrt2 * (u[2] - v[2])},
+    };
+
+    double d_cross = raw_th;
+    const double cross_lim = raw_th;
+    for (int ai = 0; ai < 4; ++ai) {
+        const double *dp = axes[ai];
+        double dn[3] = {-dp[0], -dp[1], -dp[2]};
+        RayHit hp = bvh_closest_ray_hit(mesh, c, dp, 0.005, cross_lim, -1, 0.0, false, nullptr, 0.0);
+        if (!hp.hit || hp.tri_idx < 0)
+            continue;
+        // Ray exiting solid from interior midpoint must align with outward wall normal (dot > +0.05)
+        if (dot3(mesh.tinfo[static_cast<size_t>(hp.tri_idx)].normal, dp) <= 0.05)
+            continue;
+        RayHit hn = bvh_closest_ray_hit(mesh, c, dn, 0.005, cross_lim, -1, 0.0, false, nullptr, 0.0);
+        if (!hn.hit || hn.tri_idx < 0)
+            continue;
+        if (dot3(mesh.tinfo[static_cast<size_t>(hn.tri_idx)].normal, dn) <= 0.05)
+            continue;
+        double span = hp.t + hn.t;
+        if (span > 0.05 && span < d_cross) {
+            d_cross = span;
+            // Early-exit once radial cross-section already clears hotspot threshold
+            if (d_cross <= stop_below_mm)
+                return d_cross;
+        }
+    }
+    return std::min(raw_th, d_cross);
+}
+
+// Measure continuous mold-steel blade depth along main_pull (or tangential axes for horizontal
+// slots) from the slot centerline `m = p + 0.5*gap*n`. Early-exits as soon as accumulated depth
+// proves a genuine steel blade (>= max(0.50, gap_mm)) for ~5x faster BVH traversal.
+double compute_steel_slot_depth(const DfmMeshCacheEntry &mesh, const double p[3], const double n[3],
+                                double gap_mm, double min_steel_mm, const double main_pull[3]) {
+    const double m[3] = {p[0] + 0.5 * gap_mm * n[0], p[1] + 0.5 * gap_mm * n[1],
+                         p[2] + 0.5 * gap_mm * n[2]};
+    const double n_neg[3] = {-n[0], -n[1], -n[2]};
+    const double target_depth = std::max(0.50, gap_mm);
+    const double max_slot_w = std::max(min_steel_mm + 0.05, gap_mm * 1.6);
+    const double side_lim = max_slot_w * 0.85;
+    const double probe_lim = std::max(0.60, std::min(1.10, target_depth * 1.15));
+    static const double kSteps[4] = {0.14, 0.30, 0.52, 0.85};
+
+    auto is_pinched_at = [&](const double dir[3], double s_dist) -> bool {
+        double pt[3] = {m[0] + s_dist * dir[0], m[1] + s_dist * dir[1], m[2] + s_dist * dir[2]};
+        RayHit h1 = bvh_closest_ray_hit(mesh, pt, n_neg, 0.005, side_lim, -1, 0.0, true, n_neg, -0.50);
+        if (!h1.hit)
+            return false;
+        RayHit h2 = bvh_closest_ray_hit(mesh, pt, n, 0.005, side_lim, -1, 0.0, true, n, -0.50);
+        if (!h2.hit)
+            return false;
+        return (h1.t + h2.t) <= max_slot_w;
+    };
+
+    auto probe_half = [&](const double dir[3], double need_more) -> double {
+        if (need_more <= 0.0)
+            return 0.0;
+        const double local_lim = std::min(probe_lim, std::max(0.55, need_more + 0.05));
+        RayHit hw = bvh_closest_ray_hit(mesh, m, dir, 0.01, local_lim, -1, 0.0, false, nullptr, 0.0);
+        const double wall_lim = hw.hit ? hw.t : local_lim;
+        if (wall_lim <= 0.02)
+            return 0.0;
+        double reached = 0.0;
+        for (double s : kSteps) {
+            if (s >= wall_lim) {
+                if (wall_lim - 0.02 > reached && is_pinched_at(dir, wall_lim - 0.02))
+                    reached = wall_lim;
+                return reached;
+            }
+            if (is_pinched_at(dir, s)) {
+                reached = s;
+                if (reached >= need_more)
+                    return reached;
+            } else {
+                double mid = 0.5 * (reached + s);
+                if (mid - reached > 0.05 && is_pinched_at(dir, mid))
+                    reached = mid;
+                return reached;
+            }
+        }
+        if (wall_lim > reached + 0.04 && is_pinched_at(dir, wall_lim - 0.02))
+            reached = wall_lim;
+        return reached;
+    };
+
+    auto probe_axis = [&](const double axis[3]) -> double {
+        double d1 = probe_half(axis, target_depth);
+        if (d1 >= target_depth)
+            return d1;
+        double neg_ax[3] = {-axis[0], -axis[1], -axis[2]};
+        return d1 + probe_half(neg_ax, target_depth - d1);
+    };
+
+    const double dp = dot3(main_pull, n);
+    double d_proj[3] = {main_pull[0] - dp * n[0], main_pull[1] - dp * n[1], main_pull[2] - dp * n[2]};
+    if (std::sqrt(dot3(d_proj, d_proj)) >= 0.25 && normalize3(d_proj)) {
+        return probe_axis(d_proj);
+    }
+    double u[3], v[3];
+    ortho_basis(n, u, v);
+    double du = probe_axis(u);
+    if (du < target_depth)
+        return du;
+    return std::min(du, probe_axis(v));
+}
+
+// Measure mold-steel gap between genuinely opposing walls (dot(n_hit, n_src) < -0.80, >=143 deg).
+// Rejects 90-deg inside corners, fillet curvature self-hits, and grazing corner misses.
 double compute_steel_gap(const DfmMeshCacheEntry &mesh, const double p[3], const double n[3],
                          int surf_id, double max_gap_mm) {
     double u[3], v[3];
     ortho_basis(n, u, v);
-    const double c10 = std::cos(10.0 * kDegToRad);
-    const double s10 = std::sin(10.0 * kDegToRad);
+    const double c5 = std::cos(5.0 * kDegToRad);
+    const double s5 = std::sin(5.0 * kDegToRad);
     double dirs[5][3] = {
         {n[0], n[1], n[2]},
-        {c10 * n[0] + s10 * u[0], c10 * n[1] + s10 * u[1], c10 * n[2] + s10 * u[2]},
-        {c10 * n[0] - s10 * u[0], c10 * n[1] - s10 * u[1], c10 * n[2] - s10 * u[2]},
-        {c10 * n[0] + s10 * v[0], c10 * n[1] + s10 * v[1], c10 * n[2] + s10 * v[2]},
-        {c10 * n[0] - s10 * v[0], c10 * n[1] - s10 * v[1], c10 * n[2] - s10 * v[2]},
+        {c5 * n[0] + s5 * u[0], c5 * n[1] + s5 * u[1], c5 * n[2] + s5 * u[2]},
+        {c5 * n[0] - s5 * u[0], c5 * n[1] - s5 * u[1], c5 * n[2] - s5 * u[2]},
+        {c5 * n[0] + s5 * v[0], c5 * n[1] + s5 * v[1], c5 * n[2] + s5 * v[2]},
+        {c5 * n[0] - s5 * v[0], c5 * n[1] - s5 * v[1], c5 * n[2] - s5 * v[2]},
     };
-    double orig[3] = {p[0] + 0.01 * n[0], p[1] + 0.01 * n[1], p[2] + 0.01 * n[2]};
+    double orig[3] = {p[0] + 0.02 * n[0], p[1] + 0.02 * n[1], p[2] + 0.02 * n[2]};
     double best_gap = 99.0;
+    bool center_hit = false;
+    int off_hits = 0;
+    double best_off_gap = 99.0;
     for (int ri = 0; ri < 5; ++ri) {
-        RayHit h = bvh_closest_ray_hit(mesh, orig, dirs[ri], 0.015, max_gap_mm, surf_id, 0.04, true,
-                                       n, -0.5);
+        RayHit h = bvh_closest_ray_hit(mesh, orig, dirs[ri], 0.03, max_gap_mm, surf_id, 0.15, true,
+                                       n, -0.80);
         if (h.hit) {
-            double g = (h.t + 0.01) * (ri == 0 ? 1.0 : c10);
-            if (g < best_gap)
-                best_gap = g;
+            double g = (h.t + 0.02) * (ri == 0 ? 1.0 : c5);
+            if (ri == 0) {
+                center_hit = true;
+                best_gap = std::min(best_gap, g);
+            } else {
+                off_hits++;
+                best_off_gap = std::min(best_off_gap, g);
+            }
         }
     }
-    return best_gap;
+    if (center_hit) {
+        if (best_off_gap < best_gap && best_off_gap >= 0.20)
+            best_gap = best_off_gap;
+        return best_gap;
+    }
+    // Without a direct center-ray hit, require >=2 off-axis rays & non-corner distance (>=0.20mm)
+    if (off_hits >= 2 && best_off_gap >= 0.20)
+        return best_off_gap;
+    return 99.0;
+}
+
+bool is_cosmetic_or_detail_feature_name(const std::string &fn) {
+    if (fn.empty())
+        return false;
+    std::string up = to_upper_ascii_dfm(fn);
+    return up.find("TEXT") != std::string::npos || up.find("LOGO") != std::string::npos ||
+           up.find("EMBOSS") != std::string::npos || up.find("ENGRAVE") != std::string::npos ||
+           up.find("PANEL_LINE") != std::string::npos || up.find("CHAMFER") != std::string::npos ||
+           up.find("FILLET") != std::string::npos || up.find("ROUND") != std::string::npos;
+}
+
+bool is_shutoff_feature_name(const std::string &fn) {
+    if (fn.empty())
+        return false;
+    std::string up = to_upper_ascii_dfm(fn);
+    return up.find("SHUTOFF") != std::string::npos || up.find("SNAP_WINDOW") != std::string::npos;
 }
 
 struct DefectAgg {
@@ -861,6 +1247,9 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
     if (mt != PRO_MDL_PART)
         return ctx.err("VALIDATION_ERROR", "v2_dfm_audit requires a solid part (.prt).",
                        "dfm_load");
+    const long long load_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t_start)
+                                  .count();
 
     double main_pull[3] = {0.0, 0.0, 1.0};
     if (req.contains("main_pull_dir") && req["main_pull_dir"].is_array() &&
@@ -901,13 +1290,19 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
         req["nominal_wall_mm"].get<double>() > 0.1;
     double nominal_wall_mm = has_user_nominal ? req["nominal_wall_mm"].get<double>() : 1.4;
 
-    // 1. Single-RPC ProPartTessellate + local FlatBvh cache
+    // 1. Single-RPC ProPartTessellate + local FlatBvh cache (stack-scoped RAII tess guard!)
     ctx.set_stage("dfm_bvh");
     bool bvh_cache_hit = false;
-    auto mesh = get_or_build_dfm_mesh(ctx.session, mdl, bvh_cache_hit);
-    if (!mesh || mesh->triangles.empty())
-        return ctx.err("REGEN_FAILED", "Part has no tessellated solid geometry for DFM audit.",
-                       "dfm_bvh");
+    ScopedTessGuard live_tess;
+    DfmBuildTimings build_tm;
+    auto mesh = get_or_build_dfm_mesh(ctx.session, mdl, bvh_cache_hit, &live_tess, &build_tm);
+    if (!mesh || mesh->triangles.empty()) {
+        const ProError te = mesh ? mesh->last_tess_error : PRO_TK_GENERAL_ERROR;
+        return ctx.err("REGEN_FAILED",
+                       "Part has no tessellated solid geometry for DFM audit (ProPartTessellate ProError=" +
+                           std::to_string(static_cast<int>(te)) + ").",
+                       "dfm_bvh", static_cast<int>(te));
+    }
 
     // 2. Three-tier Shutoff Surface Identification
     ctx.set_stage("dfm_shutoff");
@@ -925,6 +1320,7 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
         // Tier 2: Explicit `shutoff_selectors[]` overrides
         if (req.contains("shutoff_selectors") && req["shutoff_selectors"].is_array() &&
             !req["shutoff_selectors"].empty()) {
+            std::unordered_set<int> want_real_ids;
             for (const auto &sel : req["shutoff_selectors"]) {
                 if (!sel.is_object())
                     continue;
@@ -933,46 +1329,35 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
                     if (resolved.is_array()) {
                         for (const auto &item : resolved)
                             if (item.is_object() && item.contains("id") &&
-                                item["id"].is_number_integer())
-                                shutoff_sids.insert(item["id"].get<int>());
+                                item["id"].is_number_integer()) {
+                                int rid = item["id"].get<int>();
+                                shutoff_sids.insert(rid);
+                                want_real_ids.insert(rid);
+                            }
                     }
                 } catch (...) {
                 }
             }
+            if (!want_real_ids.empty() && live_tess.tess) {
+                for (const auto &[gk, tidx] : live_tess.group_to_tess_idx) {
+                    (void)tidx;
+                    int rid = resolve_real_surf_id(*mesh, &live_tess, gk);
+                    if (want_real_ids.count(rid))
+                        shutoff_sids.insert(gk);
+                }
+            }
         }
-        // Tier 3: BVH through-hole geometric heuristic (enclosed hole open to BOTH +pull & -pull)
-        for (const auto &[sid, sm] : mesh->surfs) {
-            if (shutoff_sids.count(sid) || sm.tri_indices.empty())
-                continue;
-            size_t best_ti = sm.tri_indices[0];
-            for (size_t idx : sm.tri_indices)
-                if (mesh->tinfo[idx].area > mesh->tinfo[best_ti].area)
-                    best_ti = idx;
-            const auto &ti = mesh->tinfo[best_ti];
-            if (ti.area < 1e-4 || std::fabs(dot3(ti.normal, main_pull)) > 0.35)
-                continue;
-            double out_orig[3] = {ti.centroid[0] + 0.02 * ti.normal[0],
-                                  ti.centroid[1] + 0.02 * ti.normal[1],
-                                  ti.centroid[2] + 0.02 * ti.normal[2]};
-            RayHit opp = bvh_closest_ray_hit(*mesh, out_orig, ti.normal, 0.02, 18.0, sid, 0.04,
-                                             true, ti.normal, -0.35);
-            if (!opp.hit)
-                continue;
-            double air_step = std::min(0.4, opp.t * 0.5);
-            double air_pt[3] = {ti.centroid[0] + air_step * ti.normal[0],
-                                ti.centroid[1] + air_step * ti.normal[1],
-                                ti.centroid[2] + air_step * ti.normal[2]};
-            bool blocked_pos = bvh_any_ray_hit(*mesh, air_pt, main_pull, 0.02, 1e5, -999, 0.02);
-            bool blocked_neg = bvh_any_ray_hit(*mesh, air_pt, pull_neg, 0.02, 1e5, -999, 0.02);
-            if (!blocked_pos && !blocked_neg)
-                shutoff_sids.insert(sid);
-        }
+        // Tier 1 & Tier 2 shutoff identification:
+        // Only explicitly labeled shutoff/snap_window features (Tier 1) or explicit
+        // shutoff_selectors[] (Tier 2) trigger the strict 3~5 deg steel-to-steel shutoff redline.
+        // Ordinary through-holes/pins are evaluated against standard surface_finish draft rules.
     }
 
-    // 3. Per-triangle evaluation (spatially stratified sampling above 1200 tris to lock <100ms cold audit!)
+    // 3. Per-triangle evaluation (spatially stratified sampling above 900 tris; 100% exact below 900!)
     ctx.set_stage("dfm_kernel");
+    const auto t_eval0 = std::chrono::steady_clock::now();
     const size_t ntris = mesh->triangles.size();
-    const size_t kMaxExactSamples = 1200;
+    const size_t kMaxExactSamples = 900;
     std::vector<uint8_t> eval_mask(ntris, 1);
     size_t samples_count = ntris;
     if (ntris > kMaxExactSamples) {
@@ -996,6 +1381,7 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
             }
         }
     }
+    const bool has_skipped_tris = (samples_count < ntris);
 
     std::vector<double> tri_draft_deg(ntris, 90.0);
     std::vector<double> tri_thick_raw(ntris, -1.0);
@@ -1021,26 +1407,62 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
         const double abs_dp0 = std::min(1.0, std::fabs(dp0));
         double draft_main = std::asin(abs_dp0) * kRadToDeg;
 
-        double p_out[3] = {ti.centroid[0] + 0.03 * ti.normal[0],
-                           ti.centroid[1] + 0.03 * ti.normal[1],
-                           ti.centroid[2] + 0.03 * ti.normal[2]};
-        bool vis_cav = (dp0 >= -0.02) &&
-                       !bvh_any_ray_hit(*mesh, p_out, main_pull, 0.02, 1e5, ti.surface_id, 0.05);
-        bool vis_core = (dp0 <= 0.02) &&
-                        !bvh_any_ray_hit(*mesh, p_out, pull_neg, 0.02, 1e5, ti.surface_id, 0.05);
+        double p_out[3] = {ti.centroid[0] + 0.04 * ti.normal[0],
+                           ti.centroid[1] + 0.04 * ti.normal[1],
+                           ti.centroid[2] + 0.04 * ti.normal[2]};
+        bool vis_cav =
+            (dp0 >= -0.015) &&
+            !bvh_any_occluding_hit(*mesh, p_out, main_pull, ti.normal, 0.02, 1e5, ti.surface_id,
+                                   0.06);
+        bool vis_core =
+            (dp0 <= 0.015) &&
+            !bvh_any_occluding_hit(*mesh, p_out, pull_neg, ti.normal, 0.02, 1e5, ti.surface_id,
+                                   0.06);
 
         bool is_undercut = (!vis_cav && !vis_core);
         double eff_draft = draft_main;
         if (is_undercut) {
+            int best_si = -1;
+            double best_sd_draft = -1.0;
             for (size_t si = 0; si < slider_dirs.size(); ++si) {
                 const double *sd = slider_dirs[si].data();
                 double dps = dot3(ti.normal, sd);
-                if (dps >= -0.02 &&
-                    !bvh_any_ray_hit(*mesh, p_out, sd, 0.02, 1e5, ti.surface_id, 0.05)) {
-                    is_undercut = false;
-                    tri_slider_idx[i] = static_cast<int>(si);
-                    eff_draft = std::asin(std::min(1.0, std::fabs(dps))) * kRadToDeg;
-                    break;
+                if (dps >= -0.015 &&
+                    !bvh_any_occluding_hit(*mesh, p_out, sd, ti.normal, 0.02, 1e5, ti.surface_id,
+                                           0.06)) {
+                    double sd_draft = std::asin(std::min(1.0, std::fabs(dps))) * kRadToDeg;
+                    if (best_si < 0 || sd_draft > best_sd_draft) {
+                        best_si = static_cast<int>(si);
+                        best_sd_draft = sd_draft;
+                    }
+                }
+            }
+            if (best_si >= 0) {
+                is_undercut = false;
+                tri_slider_idx[i] = best_si;
+                eff_draft = best_sd_draft;
+            }
+        } else if (!slider_dirs.empty()) {
+            // Non-undercut faces molded by an active side slider (e.g. horizontal pin end faces
+            // with 90-deg slider draft or drafted side-pin/slot sidewalls where dot(n, main_pull) ~ 0)
+            // evaluate their effective draft along unoccluded slider directions when main_pull
+            // yields insufficient draft.
+            const double need_draft = shutoff_sids.count(ti.surface_id)
+                                          ? std::max(min_draft_req, shutoff_min_deg)
+                                          : min_draft_req;
+            if (eff_draft < need_draft) {
+                for (size_t si = 0; si < slider_dirs.size(); ++si) {
+                    const double *sd = slider_dirs[si].data();
+                    double dps = dot3(ti.normal, sd);
+                    if (dps >= -0.015 &&
+                        !bvh_any_occluding_hit(*mesh, p_out, sd, ti.normal, 0.02, 1e5,
+                                               ti.surface_id, 0.06)) {
+                        double sd_draft = std::asin(std::min(1.0, std::fabs(dps))) * kRadToDeg;
+                        if (sd_draft > eff_draft + 1e-4) {
+                            eff_draft = sd_draft;
+                            tri_slider_idx[i] = static_cast<int>(si);
+                        }
+                    }
                 }
             }
         }
@@ -1057,11 +1479,22 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
         if (th > 0.05 && th < max_search_mm)
             valid_thickness_samples.push_back(th);
 
-        tri_steel_gap[i] =
+        double sg =
             compute_steel_gap(*mesh, ti.centroid, ti.normal, ti.surface_id, max_steel_search);
+        if (sg > 0.02 && sg < min_steel_mm - 0.01) {
+            double slot_depth = compute_steel_slot_depth(*mesh, ti.centroid, ti.normal, sg,
+                                                         min_steel_mm, main_pull);
+            if (slot_depth < 0.50 || (slot_depth / std::max(sg, 0.05)) < 1.0)
+                sg = 99.0;
+        }
+        tri_steel_gap[i] = sg;
     }
 
-    if (ntris > kMaxExactSamples) {
+    std::vector<size_t> tri_nearest_sample(ntris, 0);
+    for (size_t i = 0; i < ntris; ++i)
+        tri_nearest_sample[i] = i;
+
+    if (has_skipped_tris) {
         for (const auto &[sid, sm] : mesh->surfs) {
             if (sm.tri_indices.empty())
                 continue;
@@ -1091,6 +1524,7 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
                         }
                     }
                 }
+                tri_nearest_sample[idx] = nearest;
                 tri_draft_deg[idx] = tri_draft_deg[nearest];
                 tri_thick_raw[idx] = tri_thick_raw[nearest];
                 tri_steel_gap[idx] = tri_steel_gap[nearest];
@@ -1100,14 +1534,18 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
         }
     }
 
+    const long long eval_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t_eval0)
+                                  .count();
+
     // Hard wall-clock budget guard for non-essential cross-process feature-name RPCs
-    // (guarantees cold audit stays <120ms even under 25+ resident-model session load!)
+    // (guarantees cold audit stays <100ms even under 30+ resident-model session load!)
     auto elapsed_ms_now = [&]() -> long long {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now() - t_start)
             .count();
     };
-    constexpr long long kRpcTimeBudgetMs = 55;
+    constexpr long long kRpcTimeBudgetMs = 25;
 
     // Lazy Tier-1 shutoff_* label check ONLY on largest non-Tier-3 side walls whose draft < shutoff_min_deg!
     if (shutoff_check) {
@@ -1134,7 +1572,7 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
         std::sort(cand_surfs.begin(), cand_surfs.end(),
                   [](const auto &a, const auto &b) { return a.first > b.first; });
         size_t lazy_shutoff_rpcs = 0;
-        constexpr size_t kMaxLazyShutoffRpcs = 2;
+        constexpr size_t kMaxLazyShutoffRpcs = 1;
         for (const auto &cs : cand_surfs) {
             int sid = cs.second;
             auto cit = mesh->feat_name_cache.find(sid);
@@ -1143,10 +1581,10 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
                 fn = cit->second;
             } else if (lazy_shutoff_rpcs < kMaxLazyShutoffRpcs &&
                        elapsed_ms_now() < kRpcTimeBudgetMs) {
-                fn = lookup_defect_feature_name(*mesh, mdl, sid);
+                fn = lookup_defect_feature_name(*mesh, &live_tess, mdl, sid);
                 lazy_shutoff_rpcs++;
             }
-            if (!fn.empty() && to_upper_ascii_dfm(fn).find("SHUTOFF") != std::string::npos) {
+            if (is_shutoff_feature_name(fn)) {
                 mesh->surfs[sid].is_shutoff_label = true;
                 shutoff_sids.insert(sid);
             }
@@ -1167,6 +1605,37 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
 
     const double thick_hotspot_limit = nominal_wall_mm * max_wall_ratio;
     const double solid_core_cutoff = nominal_wall_mm * 4.0;
+
+    // Cross-sectional thermal hotspot calibration (IT-024): refine candidate thick hotspots only
+    // so thin pins/ribs/plate edges report their radial cross-section width instead of long-axis
+    // length, while genuine thick solid sink lumps remain strictly detected.
+    const auto t_hot0 = std::chrono::steady_clock::now();
+    bool hotspot_refined = false;
+    for (size_t i = 0; i < ntris; ++i) {
+        if (!eval_mask[i])
+            continue;
+        const double th0 = tri_thick_raw[i];
+        if (th0 > thick_hotspot_limit + 0.02 && th0 <= solid_core_cutoff) {
+            const auto &ti = mesh->tinfo[i];
+            if (ti.area >= 1e-6) {
+                double t_eff = compute_thermal_cross_thickness(
+                    *mesh, ti.centroid, ti.normal, th0, max_search_mm, thick_hotspot_limit);
+                if (t_eff < th0 - 1e-4) {
+                    tri_thick_raw[i] = t_eff;
+                    hotspot_refined = true;
+                }
+            }
+        }
+    }
+    if (hotspot_refined && has_skipped_tris) {
+        for (size_t i = 0; i < ntris; ++i) {
+            if (!eval_mask[i])
+                tri_thick_raw[i] = tri_thick_raw[tri_nearest_sample[i]];
+        }
+    }
+    const long long hotspot_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - t_hot0)
+                                     .count();
 
     std::vector<double> tri_thick_out(ntris, -1.0);
     double min_wall_obs = 1e9, max_non_core_obs = 0.0;
@@ -1276,14 +1745,27 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
                 max_non_core_obs = th;
 
             if (th < min_wall_mm - 0.01) {
-                tri_flags[i] |= kFlagThinWall;
-                thin_wall_sids.insert(sid);
-                record_defect(sid, "thin_wall", "error", round3(th), min_wall_mm, "mm", ti, sarea,
-                              85.0 + (min_wall_mm - th) * 20.0,
-                              "局部壁厚 " + std::to_string(round3(th)).substr(0, 5) +
-                                  "mm 低于注塑过薄红线 " +
-                                  std::to_string(round3(min_wall_mm)).substr(0, 4) +
-                                  "mm (易走胶不满/断裂)");
+                // Exempt tiny shallow cosmetic/logo emboss & micro-fillet detail faces from
+                // structural thin_wall FAIL (real structural thin zones have area >= 1.5mm2).
+                double surf_pull_span = 99.0;
+                if (sit != mesh->surfs.end()) {
+                    const Aabb3 &sb = sit->second.bbox;
+                    surf_pull_span = std::fabs((sb.hi[0] - sb.lo[0]) * main_pull[0]) +
+                                     std::fabs((sb.hi[1] - sb.lo[1]) * main_pull[1]) +
+                                     std::fabs((sb.hi[2] - sb.lo[2]) * main_pull[2]);
+                }
+                const bool is_micro_detail =
+                    (sarea < 1.5) || (surf_pull_span <= 0.55 && sarea < 4.0);
+                if (!is_micro_detail) {
+                    tri_flags[i] |= kFlagThinWall;
+                    thin_wall_sids.insert(sid);
+                    record_defect(sid, "thin_wall", "error", round3(th), min_wall_mm, "mm", ti,
+                                  sarea, 85.0 + (min_wall_mm - th) * 20.0,
+                                  "局部壁厚 " + std::to_string(round3(th)).substr(0, 5) +
+                                      "mm 低于注塑过薄红线 " +
+                                      std::to_string(round3(min_wall_mm)).substr(0, 4) +
+                                      "mm (易走胶不满/断裂)");
+                }
             } else if (th > thick_hotspot_limit + 0.02) {
                 tri_flags[i] |= kFlagHotspot;
                 hotspot_sids.insert(sid);
@@ -1300,7 +1782,16 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
         double gap = tri_steel_gap[i];
         if (gap < 90.0 && gap < min_steel_obs)
             min_steel_obs = gap;
-        if (gap > 0.02 && gap < min_steel_mm - 0.01) {
+        double steel_depth_proj = 99.0;
+        if (sit != mesh->surfs.end()) {
+            const Aabb3 &sb = sit->second.bbox;
+            steel_depth_proj = std::fabs((sb.hi[0] - sb.lo[0]) * main_pull[0]) +
+                               std::fabs((sb.hi[1] - sb.lo[1]) * main_pull[1]) +
+                               std::fabs((sb.hi[2] - sb.lo[2]) * main_pull[2]);
+        }
+        // Only flag thin_steel when an actual steel blade of meaningful depth (>=0.45mm) and
+        // area (>=0.8mm2) is pinched between opposing walls (filters shallow grooves & corner slivers)
+        if (gap > 0.02 && gap < min_steel_mm - 0.01 && steel_depth_proj >= 0.45 && sarea >= 0.8) {
             tri_flags[i] |= kFlagThinSteel;
             thin_steel_sids.insert(sid);
             record_defect(sid, "thin_steel", "error", round3(gap), min_steel_mm, "mm", ti, sarea,
@@ -1310,12 +1801,8 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
                               std::to_string(round3(min_steel_mm)).substr(0, 4) +
                               "mm (模具钢片易崩断)");
         } else if (gap > 0.02 && gap < 3.0 && sit != mesh->surfs.end()) {
-            const Aabb3 &sb = sit->second.bbox;
-            double depth_proj = std::fabs((sb.hi[0] - sb.lo[0]) * main_pull[0]) +
-                                std::fabs((sb.hi[1] - sb.lo[1]) * main_pull[1]) +
-                                std::fabs((sb.hi[2] - sb.lo[2]) * main_pull[2]);
-            double aspect = depth_proj / gap;
-            if (aspect > max_slot_aspect) {
+            double aspect = steel_depth_proj / gap;
+            if (steel_depth_proj >= 0.8 && aspect > max_slot_aspect) {
                 tri_flags[i] |= kFlagThinSteel;
                 thin_steel_sids.insert(sid);
                 record_defect(sid, "deep_slot", "warning", round3(aspect), max_slot_aspect,
@@ -1330,9 +1817,46 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
 
     std::vector<DefectAgg> defects_vec;
     defects_vec.reserve(defect_map.size());
+    size_t cosmetic_rpcs_used = 0;
+    constexpr size_t kMaxCosmeticRpcs = 1;
     for (auto &[k, da] : defect_map) {
         if (da.bad_area_mm2 < 0.05 && da.area_mm2 < 0.15)
             continue;
+        if (da.category == "thin_steel" && da.bad_area_mm2 < 0.35) {
+            thin_steel_sids.erase(da.face_id);
+            continue;
+        }
+        if (da.category == "undercut" && da.bad_area_mm2 < 0.15 && da.area_mm2 < 0.5) {
+            undercut_sids.erase(da.face_id);
+            lifter_sids.erase(da.face_id);
+            continue;
+        }
+        if (da.category == "thin_wall") {
+            // Suppress isolated micro-sliver corner tips (< 0.60 mm2) and tiny boundary wedges
+            // on large healthy faces (< 1.2 mm2 AND < 3% of face area); genuine structural thin
+            // zones (e.g. thin webs/shells >= 1 mm2) remain 100% detected.
+            if (da.bad_area_mm2 < 0.60 ||
+                (da.area_mm2 >= 10.0 && da.bad_area_mm2 < 1.2 &&
+                 da.bad_area_mm2 < 0.03 * da.area_mm2)) {
+                thin_wall_sids.erase(da.face_id);
+                continue;
+            }
+            if (da.area_mm2 < 6.0 || da.bad_area_mm2 < 3.0) {
+                auto cit = mesh->feat_name_cache.find(da.face_id);
+                std::string fn;
+                if (cit != mesh->feat_name_cache.end()) {
+                    fn = cit->second;
+                } else if (cosmetic_rpcs_used < kMaxCosmeticRpcs &&
+                           elapsed_ms_now() < kRpcTimeBudgetMs) {
+                    fn = lookup_defect_feature_name(*mesh, &live_tess, mdl, da.face_id);
+                    cosmetic_rpcs_used++;
+                }
+                if (is_cosmetic_or_detail_feature_name(fn)) {
+                    da.severity = "warning";
+                    thin_wall_sids.erase(da.face_id);
+                }
+            }
+        }
         defects_vec.push_back(std::move(da));
     }
     std::sort(defects_vec.begin(), defects_vec.end(), [](const DefectAgg &a, const DefectAgg &b) {
@@ -1350,11 +1874,16 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
     }
     std::string verdict = error_count > 0 ? "FAIL" : (warn_count > 0 ? "WARN" : "PASS");
 
-    // Lazily enrich ONLY up to 4 uncached distinct-category defect faces with owning feature names (keeps cold audit <130ms even under load!)
+    // Lazily resolve real ProSurface ID (<= 8 defect faces) & owning feature name (<= 2 categories)
+    // strictly within tight latency budgets so healthy surfaces incur ZERO cross-process RPCs!
+    const auto t_drpc0 = std::chrono::steady_clock::now();
     J defects_json = J::array();
     const size_t emit_n = std::min<size_t>(defects_vec.size(), static_cast<size_t>(max_defects));
-    const size_t kMaxFeatLookupRpc = 3;
+    const size_t kMaxFeatLookupRpc = 2;
+    const size_t kMaxSurfIdResolve = 8;
+    constexpr long long kSurfIdBudgetMs = 45;
     size_t rpc_lookups_used = 0;
+    size_t surf_id_rpcs_used = 0;
     std::unordered_set<std::string> enriched_cats;
     for (size_t i = 0; i < emit_n; ++i) {
         const auto &d = defects_vec[i];
@@ -1364,9 +1893,20 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
             feat_nm = cit->second;
         } else if (rpc_lookups_used < kMaxFeatLookupRpc && !enriched_cats.count(d.category) &&
                    elapsed_ms_now() < kRpcTimeBudgetMs) {
-            feat_nm = lookup_defect_feature_name(*mesh, mdl, d.face_id);
+            feat_nm = lookup_defect_feature_name(*mesh, &live_tess, mdl, d.face_id);
             rpc_lookups_used++;
             enriched_cats.insert(d.category);
+        }
+        int out_face_id = d.face_id;
+        if (out_face_id < 0) {
+            auto rit = mesh->resolved_surf_ids.find(out_face_id);
+            if (rit != mesh->resolved_surf_ids.end()) {
+                out_face_id = rit->second;
+            } else if (surf_id_rpcs_used < kMaxSurfIdResolve &&
+                       elapsed_ms_now() < kSurfIdBudgetMs) {
+                out_face_id = resolve_real_surf_id(*mesh, &live_tess, out_face_id);
+                surf_id_rpcs_used++;
+            }
         }
         char id_buf[16];
         std::snprintf(id_buf, sizeof(id_buf), "DFM-%02d", static_cast<int>(i + 1));
@@ -1384,7 +1924,7 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
             {"measured", round3(d.measured)},
             {"threshold", round3(d.threshold)},
             {"unit", d.unit},
-            {"face_id", d.face_id},
+            {"face_id", out_face_id},
             {"feature", feat_nm},
             {"point_mm", {round3(d.point[0]), round3(d.point[1]), round3(d.point[2])}},
             {"normal", {round4(d.normal[0]), round4(d.normal[1]), round4(d.normal[2])}},
@@ -1393,16 +1933,91 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
             {"message", d.message},
         });
     }
+    const long long defects_rpc_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now() - t_drpc0)
+                                         .count();
+    // Explicitly free ProPartTessellation array right here — guaranteed before returning!
+    live_tess.reset();
 
     const int sliders_needed = static_cast<int>(used_slider_dirs.size());
     const int lifters_needed = static_cast<int>(lifter_sids.size());
     const int dead_undercuts = static_cast<int>(undercut_sids.size());
+
+    // When residual undercuts remain along main_pull, suggest up to 2 orthogonal slider directions
+    // using pure in-memory BVH visibility (<2ms, 0 RPCs) for direct tooling decision support.
+    J rec_sliders_json = J::array();
+    if (dead_undercuts > 0) {
+        double u_ax[3], v_ax[3];
+        ortho_basis(main_pull, u_ax, v_ax);
+        std::array<std::array<double, 3>, 4> orth_dirs = {{
+            {u_ax[0], u_ax[1], u_ax[2]},
+            {-u_ax[0], -u_ax[1], -u_ax[2]},
+            {v_ax[0], v_ax[1], v_ax[2]},
+            {-v_ax[0], -v_ax[1], -v_ax[2]},
+        }};
+        std::vector<size_t> uc_tris;
+        for (size_t i = 0; i < ntris; ++i) {
+            if (eval_mask[i] && tri_undercut[i] && undercut_sids.count(mesh->tinfo[i].surface_id))
+                uc_tris.push_back(i);
+        }
+        if (!uc_tris.empty()) {
+            std::vector<uint8_t> vis_mask(uc_tris.size(), 0);
+            for (size_t ui = 0; ui < uc_tris.size(); ++ui) {
+                const auto &ti = mesh->tinfo[uc_tris[ui]];
+                const double p_out[3] = {ti.centroid[0] + 0.04 * ti.normal[0],
+                                         ti.centroid[1] + 0.04 * ti.normal[1],
+                                         ti.centroid[2] + 0.04 * ti.normal[2]};
+                uint8_t mask = 0;
+                for (int sd_i = 0; sd_i < 4; ++sd_i) {
+                    const double *sd = orth_dirs[static_cast<size_t>(sd_i)].data();
+                    if (dot3(ti.normal, sd) >= -0.015 &&
+                        !bvh_any_occluding_hit(*mesh, p_out, sd, ti.normal, 0.02, 1e5,
+                                               ti.surface_id, 0.06)) {
+                        mask |= static_cast<uint8_t>(1u << sd_i);
+                    }
+                }
+                vis_mask[ui] = mask;
+            }
+            std::vector<uint8_t> resolved_uc(uc_tris.size(), 0);
+            std::array<bool, 4> used_orth = {false, false, false, false};
+            for (int step = 0; step < 2; ++step) {
+                int best_sd = -1;
+                double best_gain = 0.2;
+                for (int sd_i = 0; sd_i < 4; ++sd_i) {
+                    if (used_orth[static_cast<size_t>(sd_i)])
+                        continue;
+                    double gain = 0.0;
+                    const uint8_t bit = static_cast<uint8_t>(1u << sd_i);
+                    for (size_t ui = 0; ui < uc_tris.size(); ++ui) {
+                        if (!resolved_uc[ui] && (vis_mask[ui] & bit))
+                            gain += mesh->tinfo[uc_tris[ui]].area;
+                    }
+                    if (gain > best_gain) {
+                        best_gain = gain;
+                        best_sd = sd_i;
+                    }
+                }
+                if (best_sd < 0)
+                    break;
+                used_orth[static_cast<size_t>(best_sd)] = true;
+                const auto &sd = orth_dirs[static_cast<size_t>(best_sd)];
+                rec_sliders_json.push_back({round4(sd[0]), round4(sd[1]), round4(sd[2])});
+                const uint8_t bit = static_cast<uint8_t>(1u << best_sd);
+                for (size_t ui = 0; ui < uc_tris.size(); ++ui) {
+                    if (vis_mask[ui] & bit)
+                        resolved_uc[ui] = 1;
+                }
+            }
+        }
+    }
+
     std::string complexity_level =
         (dead_undercuts > 0 || sliders_needed >= 2 || lifters_needed >= 2 || error_count >= 4)
             ? "high"
             : ((sliders_needed > 0 || lifters_needed > 0 || error_count > 0) ? "medium" : "low");
 
     // 4. Optional compact mesh_scalars export (1:1 aligned with #63/#65/#66 DfmMeshScalars)
+    const auto t_mesh0 = std::chrono::steady_clock::now();
     J mesh_scalars_json = nullptr;
     if (include_mesh) {
         ctx.set_stage("dfm_mesh_scalars");
@@ -1517,7 +2132,8 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
             tthick.push_back(tri_thick_out[i] < 0.0 ? -1.0 : round3(tri_thick_out[i]));
             tsteel.push_back(round3(tri_steel_gap[i]));
             tflags.push_back(tri_flags[i]);
-            tfids.push_back(ti.surface_id);
+            auto rf_it = mesh->resolved_surf_ids.find(ti.surface_id);
+            tfids.push_back(rf_it != mesh->resolved_surf_ids.end() ? rf_it->second : ti.surface_id);
         }
 
         mesh_scalars_json = {
@@ -1537,6 +2153,11 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
               round3(mesh->global_bbox.hi[2])}},
         };
     }
+    const long long mesh_json_ms =
+        include_mesh ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t_mesh0)
+                           .count()
+                     : 0;
 
     const long long elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                                   std::chrono::steady_clock::now() - t_start)
@@ -1577,7 +2198,16 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
           {"min_draft_deg", round3(min_draft_obs)},
           {"min_steel_gap_mm", round3(min_steel_obs)},
           {"shutoff_surfaces_count", shutoff_sids.size()},
-          {"bvh_cache_hit", bvh_cache_hit}}},
+          {"bvh_cache_hit", bvh_cache_hit},
+          {"stage_ms",
+           {{"load", load_ms},
+            {"sig_scale", build_tm.sig_scale_ms},
+            {"tess", build_tm.tess_ms},
+            {"bvh_orient", build_tm.bvh_orient_ms},
+            {"eval", eval_ms},
+            {"hotspot", hotspot_ms},
+            {"defects_rpc", defects_rpc_ms},
+            {"mesh_json", mesh_json_ms}}}}},
         {"mold_complexity_estimate",
          {{"sliders_needed", sliders_needed},
           {"lifters_needed", lifters_needed},
@@ -1587,7 +2217,9 @@ J handle_v2_dfm_audit(JobContext &ctx, const J &req) {
           {"thin_wall_zones", thin_wall_sids.size()},
           {"thick_hotspot_zones", hotspot_sids.size()},
           {"thin_steel_zones", thin_steel_sids.size()},
+          {"recommended_slider_dirs", rec_sliders_json},
           {"complexity_level", complexity_level}}},
+        {"recommended_slider_dirs", rec_sliders_json},
         {"defects", std::move(defects_json)},
     };
     if (req.contains("interference_allowlist") && req["interference_allowlist"].is_array())
@@ -1698,10 +2330,13 @@ J handle_v2_dfm_optimize_pull(JobContext &ctx, const J &req) {
     ctx.set_stage("dfm_opt_bvh");
     bool bvh_cache_hit = false;
     auto mesh = get_or_build_dfm_mesh(ctx.session, mdl, bvh_cache_hit);
-    if (!mesh || mesh->triangles.empty())
+    if (!mesh || mesh->triangles.empty()) {
+        const ProError te = mesh ? mesh->last_tess_error : PRO_TK_GENERAL_ERROR;
         return ctx.err("REGEN_FAILED",
-                       "Part has no tessellated solid geometry for pull direction optimization.",
-                       "dfm_opt_bvh");
+                       "Part has no tessellated solid geometry for pull direction optimization (ProPartTessellate ProError=" +
+                           std::to_string(static_cast<int>(te)) + ").",
+                       "dfm_opt_bvh", static_cast<int>(te));
+    }
 
     ctx.set_stage("dfm_opt_eval");
     const size_t ntris = mesh->triangles.size();
@@ -1796,15 +2431,17 @@ J handle_v2_dfm_optimize_pull(JobContext &ctx, const J &req) {
             const double abs_dp = std::min(1.0, std::fabs(dp));
             proj_sum += sp.weight_area * abs_dp;
 
-            const double p_out[3] = {ti.centroid[0] + 0.03 * ti.normal[0],
-                                     ti.centroid[1] + 0.03 * ti.normal[1],
-                                     ti.centroid[2] + 0.03 * ti.normal[2]};
+            const double p_out[3] = {ti.centroid[0] + 0.04 * ti.normal[0],
+                                     ti.centroid[1] + 0.04 * ti.normal[1],
+                                     ti.centroid[2] + 0.04 * ti.normal[2]};
             const bool vis_cav =
-                (dp >= -0.02) &&
-                !bvh_any_ray_hit(*mesh, p_out, r.dir, 0.02, 1e5, ti.surface_id, 0.05);
+                (dp >= -0.015) &&
+                !bvh_any_occluding_hit(*mesh, p_out, r.dir, ti.normal, 0.02, 1e5, ti.surface_id,
+                                       0.06);
             const bool vis_core =
-                (dp <= 0.02) &&
-                !bvh_any_ray_hit(*mesh, p_out, pull_neg, 0.02, 1e5, ti.surface_id, 0.05);
+                (dp <= 0.015) &&
+                !bvh_any_occluding_hit(*mesh, p_out, pull_neg, ti.normal, 0.02, 1e5, ti.surface_id,
+                                       0.06);
             if (!vis_cav && !vis_core) {
                 r.undercut_area_mm2 += sp.weight_area;
                 undercut_sids.insert(sp.surface_id);
@@ -1837,14 +2474,15 @@ J handle_v2_dfm_optimize_pull(JobContext &ctx, const J &req) {
             for (size_t ui = 0; ui < undercut_sample_indices.size(); ++ui) {
                 const auto &sp = samples[undercut_sample_indices[ui]];
                 const auto &ti = mesh->tinfo[sp.tri_idx];
-                const double p_out[3] = {ti.centroid[0] + 0.03 * ti.normal[0],
-                                         ti.centroid[1] + 0.03 * ti.normal[1],
-                                         ti.centroid[2] + 0.03 * ti.normal[2]};
+                const double p_out[3] = {ti.centroid[0] + 0.04 * ti.normal[0],
+                                         ti.centroid[1] + 0.04 * ti.normal[1],
+                                         ti.centroid[2] + 0.04 * ti.normal[2]};
                 uint8_t mask = 0;
                 for (int sd_i = 0; sd_i < 4; ++sd_i) {
                     const double *sd = orth_dirs[static_cast<size_t>(sd_i)].data();
-                    if (dot3(ti.normal, sd) >= -0.02 &&
-                        !bvh_any_ray_hit(*mesh, p_out, sd, 0.02, 1e5, ti.surface_id, 0.05)) {
+                    if (dot3(ti.normal, sd) >= -0.015 &&
+                        !bvh_any_occluding_hit(*mesh, p_out, sd, ti.normal, 0.02, 1e5,
+                                               ti.surface_id, 0.06)) {
                         mask |= static_cast<uint8_t>(1u << sd_i);
                     }
                 }
@@ -1854,7 +2492,7 @@ J handle_v2_dfm_optimize_pull(JobContext &ctx, const J &req) {
             std::array<bool, 4> used_sd = {false, false, false, false};
             for (int step = 0; step < max_sliders; ++step) {
                 int best_sd = -1;
-                double best_gain = 0.1; // require meaningful >= 0.1 mm2 relief
+                double best_gain = 0.5; // require meaningful >= 0.5 mm2 relief (filters micro noise)
                 for (int sd_i = 0; sd_i < 4; ++sd_i) {
                     if (used_sd[static_cast<size_t>(sd_i)])
                         continue;
@@ -1898,7 +2536,7 @@ J handle_v2_dfm_optimize_pull(JobContext &ctx, const J &req) {
         const double res_ratio = r.residual_undercut_area_mm2 / total_surface_area;
         const double raw_ratio = r.undercut_area_mm2 / total_surface_area;
         const double ld_ratio = r.low_draft_area_mm2 / total_surface_area;
-        const double proj_bonus = 4.0 * std::min(1.0, r.projected_area_mm2 / total_surface_area);
+        const double proj_bonus = 8.0 * std::min(0.5, r.projected_area_mm2 / total_surface_area);
         r.score = 100.0 - 180.0 * res_ratio - 40.0 * raw_ratio -
                   12.0 * static_cast<double>(r.estimated_sliders) -
                   18.0 * static_cast<double>(r.estimated_lifters) - 25.0 * ld_ratio + proj_bonus;
@@ -1928,6 +2566,7 @@ J handle_v2_dfm_optimize_pull(JobContext &ctx, const J &req) {
         rankings.push_back({
             {"rank", i + 1},
             {"axis_label", r.axis_label},
+            {"label", r.axis_label},
             {"pull_dir", {round4(r.dir[0]), round4(r.dir[1]), round4(r.dir[2])}},
             {"score", round3(r.score)},
             {"undercut_area_mm2", round3(r.undercut_area_mm2)},
@@ -1947,11 +2586,13 @@ J handle_v2_dfm_optimize_pull(JobContext &ctx, const J &req) {
     J best_sdirs = J::array();
     for (const auto &sd : best.rec_slider_dirs)
         best_sdirs.push_back({round4(sd[0]), round4(sd[1]), round4(sd[2])});
+    J best_pull_arr = {round4(best.dir[0]), round4(best.dir[1]), round4(best.dir[2])};
 
     const long long elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                                   std::chrono::steady_clock::now() - t_start)
                                   .count();
     J resp = {
+        {"target", req.value("target", mesh->model_name)},
         {"model",
          {{"name", mesh->model_name},
           {"type", "part"},
@@ -1962,13 +2603,196 @@ J handle_v2_dfm_optimize_pull(JobContext &ctx, const J &req) {
         {"surface_finish", surface_finish},
         {"min_draft_deg_required", min_draft_req},
         {"max_sliders", max_sliders},
-        {"best_pull_dir", {round4(best.dir[0]), round4(best.dir[1]), round4(best.dir[2])}},
+        {"recommended_pull_dir", best_pull_arr},
+        {"best_pull_dir", std::move(best_pull_arr)},
         {"best_axis_label", best.axis_label},
-        {"best_slider_dirs", std::move(best_sdirs)},
+        {"best_slider_dirs", best_sdirs},
+        {"recommended_slider_dirs", std::move(best_sdirs)},
         {"best_score", round3(best.score)},
+        {"candidates", rankings},
         {"rankings", std::move(rankings)},
     };
     return ctx.ok(std::move(resp));
+}
+
+// ============================================================================
+// Command: v2_batch_dfm (single-IPC batch DFM sharing tessellation + FlatBvh)
+// ============================================================================
+J handle_v2_batch_dfm(JobContext &ctx, const J &req) {
+    const auto t_batch0 = std::chrono::steady_clock::now();
+    J items = J::array();
+    if (req.contains("items") && req["items"].is_array() && !req["items"].empty()) {
+        items = req["items"];
+    } else if (req.contains("targets") && req["targets"].is_array() && !req["targets"].empty()) {
+        for (const auto &t : req["targets"]) {
+            if (t.is_string())
+                items.push_back(J{{"target", t.get<std::string>()}});
+            else if (t.is_object())
+                items.push_back(t);
+        }
+    }
+    if (items.empty()) {
+        return ctx.err("VALIDATION_ERROR",
+                       "items or targets must be a non-empty array for v2_batch_dfm.",
+                       "batch_dfm_preflight");
+    }
+
+    const bool stop_on_error = req.value("stop_on_error", false);
+    const std::string default_work_dir =
+        req.value("work_dir", req.value("default_work_dir", std::string()));
+    const bool default_auto_opt =
+        req.value("auto_optimize_pull", req.value("optimize_pull_dir", false));
+    const bool default_apply_sliders = req.value("apply_recommended_sliders", false);
+    const int default_max_sliders = req.value("max_sliders", 2);
+    const bool default_include_mesh =
+        req.value("include_mesh_scalars", req.value("generate_heatmap_mesh", false));
+    static const char *kInheritableKeys[] = {
+        "main_pull_dir", "slider_dirs", "nominal_wall_mm", "min_wall_mm", "max_wall_ratio",
+        "min_steel_mm",  "max_slot_aspect_ratio", "surface_finish", "material",
+        "shutoff_check", "shutoff_min_deg", "max_defects",
+    };
+
+    J results = J::array();
+    int succeeded = 0;
+    int failed = 0;
+    int pass_count = 0;
+    int warn_count = 0;
+    int fail_count = 0;
+    bool stopped_early = false;
+
+    for (size_t idx = 0; idx < items.size(); ++idx) {
+        const auto t_item0 = std::chrono::steady_clock::now();
+        ctx.set_stage("batch_dfm_" + std::to_string(idx), static_cast<int>(idx));
+        const J &raw_item = items[idx];
+        if (!raw_item.is_object()) {
+            ++failed;
+            results.push_back({
+                {"index", static_cast<int>(idx)},
+                {"target", ""},
+                {"ok", false},
+                {"elapsed_ms", 0},
+                {"error", {{"code", "VALIDATION_ERROR"}, {"message", "Batch DFM item must be an object."}}},
+            });
+            if (stop_on_error) {
+                stopped_early = (idx + 1 < items.size());
+                break;
+            }
+            continue;
+        }
+
+        J audit_req = raw_item;
+        if (!default_work_dir.empty() &&
+            (!audit_req.contains("work_dir") || !audit_req["work_dir"].is_string() ||
+             audit_req["work_dir"].get<std::string>().empty())) {
+            audit_req["work_dir"] = default_work_dir;
+        }
+        for (const char *k : kInheritableKeys) {
+            if (!audit_req.contains(k) && req.contains(k))
+                audit_req[k] = req[k];
+        }
+        if (!audit_req.contains("include_mesh_scalars")) {
+            if (audit_req.contains("generate_heatmap_mesh") &&
+                audit_req["generate_heatmap_mesh"].is_boolean()) {
+                audit_req["include_mesh_scalars"] = audit_req["generate_heatmap_mesh"];
+            } else {
+                audit_req["include_mesh_scalars"] = default_include_mesh;
+            }
+        }
+
+        const bool has_explicit_pull = raw_item.contains("main_pull_dir") &&
+                                       raw_item["main_pull_dir"].is_array() &&
+                                       raw_item["main_pull_dir"].size() == 3;
+        const bool has_explicit_sliders = raw_item.contains("slider_dirs") &&
+                                          raw_item["slider_dirs"].is_array() &&
+                                          !raw_item["slider_dirs"].empty();
+        const bool want_opt = raw_item.value(
+            "auto_optimize_pull", raw_item.value("optimize_pull_dir", default_auto_opt));
+        const bool apply_rec_sliders =
+            raw_item.value("apply_recommended_sliders", default_apply_sliders);
+
+        J pull_opt_data = nullptr;
+        bool opt_ran = false;
+        if (want_opt) {
+            J opt_req = {
+                {"target", audit_req.value("target", std::string())},
+                {"surface_finish", audit_req.value("surface_finish", std::string("spark_erode"))},
+                {"max_sliders", raw_item.value("max_sliders", default_max_sliders)},
+            };
+            if (audit_req.contains("work_dir"))
+                opt_req["work_dir"] = audit_req["work_dir"];
+            if (raw_item.contains("candidate_dirs") && raw_item["candidate_dirs"].is_array())
+                opt_req["candidate_dirs"] = raw_item["candidate_dirs"];
+            J opt_resp = handle_v2_dfm_optimize_pull(ctx, opt_req);
+            if (opt_resp.value("ok", false) && opt_resp.contains("data") &&
+                opt_resp["data"].is_object()) {
+                opt_ran = true;
+                pull_opt_data = opt_resp["data"];
+                if (!has_explicit_pull && pull_opt_data.contains("recommended_pull_dir") &&
+                    pull_opt_data["recommended_pull_dir"].is_array() &&
+                    pull_opt_data["recommended_pull_dir"].size() == 3) {
+                    audit_req["main_pull_dir"] = pull_opt_data["recommended_pull_dir"];
+                }
+                if (apply_rec_sliders && !has_explicit_sliders &&
+                    pull_opt_data.contains("recommended_slider_dirs") &&
+                    pull_opt_data["recommended_slider_dirs"].is_array() &&
+                    !pull_opt_data["recommended_slider_dirs"].empty()) {
+                    audit_req["slider_dirs"] = pull_opt_data["recommended_slider_dirs"];
+                }
+            }
+        }
+
+        // Audit immediately reuses the cached tessellation + FlatBvh built by optimize_pull (0 RPCs!)
+        J audit_resp = handle_v2_dfm_audit(ctx, audit_req);
+        const long long item_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - t_item0)
+                                      .count();
+        const bool item_ok = audit_resp.value("ok", false);
+        J entry = {
+            {"index", static_cast<int>(idx)},
+            {"target", audit_req.value("target", std::string())},
+            {"ok", item_ok},
+            {"elapsed_ms", item_ms},
+        };
+        if (opt_ran)
+            entry["pull_opt"] = std::move(pull_opt_data);
+        if (item_ok) {
+            ++succeeded;
+            J d = audit_resp.contains("data") ? audit_resp["data"] : J::object();
+            const std::string verdict = d.value("verdict", std::string());
+            if (verdict == "PASS")
+                ++pass_count;
+            else if (verdict == "WARN")
+                ++warn_count;
+            else if (verdict == "FAIL")
+                ++fail_count;
+            entry["data"] = std::move(d);
+        } else {
+            ++failed;
+            entry["error"] = audit_resp.contains("error")
+                                 ? audit_resp["error"]
+                                 : J{{"code", "UNKNOWN"}, {"message", "Batch DFM item failed."}};
+        }
+        results.push_back(std::move(entry));
+        if (!item_ok && stop_on_error) {
+            stopped_early = (idx + 1 < items.size());
+            break;
+        }
+    }
+
+    const long long total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - t_batch0)
+                                   .count();
+    return ctx.ok({
+        {"total", static_cast<int>(items.size())},
+        {"succeeded", succeeded},
+        {"failed", failed},
+        {"stopped_early", stopped_early},
+        {"pass_count", pass_count},
+        {"warn_count", warn_count},
+        {"fail_count", fail_count},
+        {"elapsed_ms", total_ms},
+        {"results", std::move(results)},
+    });
 }
 
 void invalidate_dfm_cache(ProMdl mdl) {

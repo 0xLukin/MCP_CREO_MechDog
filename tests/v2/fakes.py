@@ -55,6 +55,14 @@ from creo_v2.ports import (
     SkeletonActionResult,
     TransformSequenceResult,
 )
+from creo_v2.ports.creo_engine import (
+    BatchDfmItemResult,
+    BatchExecItemResult,
+    BatchInspectItemResult,
+    EngineBatchDfmResult,
+    EngineBatchExecResult,
+    EngineBatchInspectResult,
+)
 
 
 class FakeCreoEngine(CreoEnginePort):
@@ -227,8 +235,10 @@ class FakeCreoEngine(CreoEnginePort):
         verify: dict[str, Any] | None = None,
         work_dir: str | None = None,
         render_preview_path: str | None = None,
+        verify_mode: str = "reload",
         timeout_s: float = 25.0,
     ) -> EngineExecResult:
+        _ = verify_mode
         self.exec_calls += 1
         self.executed_ops_history.append([dict(op) for op in ops])
         if self.exec_delay_s > 0:
@@ -286,12 +296,20 @@ class FakeCreoEngine(CreoEnginePort):
     def mirror_part(
         self, target: ModelRef, *, output_path: str, mirror_plane: str | dict[str, Any] = "RIGHT",
         mode: str = "shell_pair_mirror", strategy: str = "auto", break_dependency: bool = False,
-        overwrite: bool = False, timeout_s: float = 25.0,
+        overwrite: bool = False, work_dir: str | None = None, timeout_s: float = 25.0,
     ) -> EngineExecResult:
         self.exec_calls += 1
         out_ref = ModelRef.parse(output_path)
         out_hash = f"h_{out_ref.model_name}_mir_{self.exec_calls}"
         self.model_hashes[out_ref.normalized_key] = out_hash
+        if work_dir:
+            try:
+                rel = Path(output_path).resolve().relative_to(Path(work_dir).resolve()).as_posix()
+                rel_ref = ModelRef.parse(rel)
+                self.model_hashes[rel_ref.normalized_key] = out_hash
+                out_ref = rel_ref
+            except ValueError:
+                pass
         self.session_models.add(out_ref.model_name.lower())
         summary = ModelSummary(solid=True, volume_mm3=3500.0, area_mm2=2200.0, bbox_mm=(26.8, 31.1, 14.0), features=3, accuracy_mm=0.001)
         return EngineExecResult(
@@ -854,6 +872,163 @@ class FakeCreoEngine(CreoEnginePort):
             files=files, file_bytes=fbytes,
             drw_path=files.get("drw"), pdf_path=files.get("pdf"), dxf_path=files.get("dxf"),
             exported_files=list(files.values()), elapsed_ms=210,
+        )
+
+    def batch_exec(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        work_dir: str | None = None,
+        verify_mode: str = "memory_fast",
+        save: bool = True,
+        stop_on_error: bool = False,
+        timeout_s: float = 600.0,
+    ) -> EngineBatchExecResult:
+        _ = (save, timeout_s)
+        results: list[BatchExecItemResult] = []
+        ok_n = fail_n = 0
+        stopped = False
+        for idx, it in enumerate(items):
+            tgt = str(it.get("target") or f"batch_{idx}.prt")
+            ref = ModelRef.parse(tgt)
+            try:
+                if it.get("cmd") == "v2_mirror_part":
+                    er = self.mirror_part(
+                        ref,
+                        output_path=str(it.get("output_path") or f"{ref.model_name}_r.prt"),
+                        mirror_plane=it.get("mirror_plane", "RIGHT"),
+                        mode=str(it.get("mode", "shell_pair_mirror")),
+                        work_dir=str(it.get("work_dir") or work_dir or ""),
+                    )
+                else:
+                    er = self.execute_plan(
+                        ref,
+                        create=bool(it.get("create", False)),
+                        model_type=ref.model_type,
+                        ops=list(it.get("ops") or []),
+                        verify=it.get("verify"),
+                        work_dir=str(it.get("work_dir") or work_dir or ""),
+                        verify_mode=str(it.get("verify_mode") or verify_mode),
+                    )
+                ok_n += 1
+                results.append(
+                    BatchExecItemResult(
+                        index=idx,
+                        target=tgt,
+                        cmd=str(it.get("cmd") or "v2_exec_plan"),
+                        ok=True,
+                        elapsed_ms=er.elapsed_ms,
+                        result=er,
+                    )
+                )
+            except Exception as exc:
+                fail_n += 1
+                results.append(
+                    BatchExecItemResult(index=idx, target=tgt, cmd="v2_exec_plan", ok=False, error={"message": str(exc)})
+                )
+                if stop_on_error:
+                    stopped = True
+                    break
+        return EngineBatchExecResult(
+            total=len(items),
+            succeeded=ok_n,
+            failed=fail_n,
+            stopped_early=stopped,
+            verify_mode=verify_mode if verify_mode in ("reload", "memory_fast") else "memory_fast",
+            elapsed_ms=len(items) * 25,
+            results=results,
+        )
+
+    def batch_dfm(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        work_dir: str | None = None,
+        auto_optimize_pull: bool = False,
+        apply_recommended_sliders: bool = False,
+        include_mesh_scalars: bool = False,
+        stop_on_error: bool = False,
+        timeout_s: float = 300.0,
+    ) -> EngineBatchDfmResult:
+        _ = (work_dir, apply_recommended_sliders, stop_on_error, timeout_s)
+        results: list[BatchDfmItemResult] = []
+        pass_n = warn_n = fail_n = 0
+        for idx, it in enumerate(items):
+            tgt = str(it.get("target") or f"part_{idx}.prt")
+            ref = ModelRef.parse(tgt)
+            pull = tuple(float(v) for v in (it.get("main_pull_dir") or (0.0, 0.0, 1.0)))
+            res = self.dfm_audit(
+                ref,
+                main_pull_dir=(pull[0], pull[1], pull[2]),
+                nominal_wall_mm=float(it.get("nominal_wall_mm") or 1.4),
+                surface_finish=str(it.get("surface_finish") or "spark_erode"),
+                include_mesh_scalars=bool(it.get("include_mesh_scalars", include_mesh_scalars)),
+            )
+            if res.verdict == "PASS":
+                pass_n += 1
+            elif res.verdict == "WARN":
+                warn_n += 1
+            else:
+                fail_n += 1
+            pull_opt = (
+                {"recommended_pull_dir": list(pull), "recommended_label": "+Z", "score": 96.0}
+                if (auto_optimize_pull or it.get("auto_optimize_pull"))
+                else None
+            )
+            results.append(
+                BatchDfmItemResult(
+                    index=idx,
+                    target=tgt,
+                    ok=True,
+                    elapsed_ms=res.elapsed_ms,
+                    pull_opt=pull_opt,
+                    result=res,
+                )
+            )
+        return EngineBatchDfmResult(
+            total=len(items),
+            succeeded=len(results),
+            failed=0,
+            stopped_early=False,
+            pass_count=pass_n,
+            warn_count=warn_n,
+            fail_count=fail_n,
+            elapsed_ms=len(results) * 15,
+            results=results,
+        )
+
+    def batch_inspect(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        level: str = "summary",
+        work_dir: str | None = None,
+        stop_on_error: bool = False,
+        timeout_s: float = 120.0,
+    ) -> EngineBatchInspectResult:
+        _ = (work_dir, stop_on_error, timeout_s)
+        results: list[BatchInspectItemResult] = []
+        for idx, it in enumerate(items):
+            tgt = str(it.get("target") or f"part_{idx}.prt")
+            lvl = str(it.get("level") or level)
+            ir = self.inspect(ModelRef.parse(tgt), level=lvl)
+            results.append(
+                BatchInspectItemResult(
+                    index=idx,
+                    target=tgt,
+                    level=lvl,
+                    ok=True,
+                    elapsed_ms=ir.elapsed_ms,
+                    result=ir,
+                )
+            )
+        return EngineBatchInspectResult(
+            total=len(items),
+            succeeded=len(results),
+            failed=0,
+            stopped_early=False,
+            elapsed_ms=len(results) * 5,
+            results=results,
         )
 
 

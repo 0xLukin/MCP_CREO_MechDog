@@ -939,28 +939,56 @@ struct ScopedKinDrag {
 
     bool begin(ProMdl asm_mdl, std::string &out_err) {
         ProWindowCurrentGet(&prev_win);
+        prev_win = asm_detail::find_non_drawing_window(prev_win);
+        bool used_bare = false;
         if (ProMdlWindowGet(asm_mdl, &win_id) != PRO_TK_NO_ERROR || win_id < 0) {
+            asm_detail::prune_excess_windows_before_create(prev_win);
             ProMdlName mn = {};
             ProMdlType mt = PRO_MDL_ASSEMBLY;
             ProMdlMdlnameGet(asm_mdl, mn);
             ProMdlTypeGet(asm_mdl, &mt);
-            ProError werr =
-                ProObjectwindowMdlnameCreate(mn, static_cast<ProType>(mt), &win_id);
+            ProError werr = ProBarewindowMdlnameCreate(mn, static_cast<ProType>(mt), &win_id);
+            if (werr == PRO_TK_NO_ERROR && win_id >= 0) {
+                used_bare = true;
+            } else {
+                win_id = -1;
+                werr = ProObjectwindowMdlnameCreate(mn, static_cast<ProType>(mt), &win_id);
+            }
             if (werr != PRO_TK_NO_ERROR || win_id < 0) {
-                out_err = "Snapshot requires a GUI session window (ProObjectwindowMdlnameCreate=" +
+                out_err = "Snapshot requires a GUI session window (ProBarewindow/ProObjectwindow=" +
                           std::to_string(static_cast<int>(werr)) + ").";
                 return false;
             }
-            created_win = true;
+            created_win = (win_id != prev_win);
             ProWindowCurrentSet(win_id);
             ProMdlDisplay(asm_mdl);
-            ProWindowActivate(win_id);
         } else {
+            created_win = false;
             ProWindowCurrentSet(win_id);
-            ProWindowActivate(win_id);
         }
 
         ProError derr = ProKinDragStart();
+        if (derr != PRO_TK_NO_ERROR && derr != PRO_TK_CHECKOUT_CONFLICT && used_bare && created_win) {
+            // Automatic fallback if ProKinDragStart requires a full object window (still no async ProWindowActivate).
+            const int bare_id = win_id;
+            if (prev_win >= 0 && prev_win != bare_id)
+                ProWindowCurrentSet(prev_win);
+            asm_detail::safe_delete_window(bare_id, prev_win);
+            win_id = -1;
+            created_win = false;
+
+            ProMdlName mn = {};
+            ProMdlType mt = PRO_MDL_ASSEMBLY;
+            ProMdlMdlnameGet(asm_mdl, mn);
+            ProMdlTypeGet(asm_mdl, &mt);
+            ProError werr = ProObjectwindowMdlnameCreate(mn, static_cast<ProType>(mt), &win_id);
+            if (werr == PRO_TK_NO_ERROR && win_id >= 0) {
+                created_win = (win_id != prev_win);
+                ProWindowCurrentSet(win_id);
+                ProMdlDisplay(asm_mdl);
+                derr = ProKinDragStart();
+            }
+        }
         if (derr != PRO_TK_NO_ERROR && derr != PRO_TK_CHECKOUT_CONFLICT) {
             out_err = "ProKinDragStart failed (ProError=" + std::to_string(static_cast<int>(derr)) +
                       ").";
@@ -976,15 +1004,18 @@ struct ScopedKinDrag {
             ProKinDragStop();
             started = false;
         }
-        if (created_win && win_id >= 0) {
-            ProWindowDelete(win_id);
-            win_id = -1;
-            created_win = false;
-            if (prev_win >= 0) {
-                ProWindowCurrentSet(prev_win);
-                ProWindowActivate(prev_win);
-            }
+        const int closed_id = win_id;
+        const int restore_win = prev_win;
+        const bool should_del = (created_win && closed_id >= 0 && closed_id != restore_win);
+        if (restore_win >= 0 && restore_win != closed_id) {
+            ProWindowCurrentSet(restore_win);
         }
+        if (should_del) {
+            asm_detail::safe_delete_window(closed_id, restore_win);
+        }
+        win_id = -1;
+        prev_win = -1;
+        created_win = false;
     }
 
     ~ScopedKinDrag() {

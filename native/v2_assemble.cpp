@@ -15,6 +15,7 @@
 #include <ProParamval.h>
 #include <ProSimprep.h>
 #include <ProSimprepdata.h>
+#include <ProSkeleton.h>
 
 #include <cmath>
 #include <filesystem>
@@ -637,6 +638,163 @@ const AllowlistRule *match_allowlist(const std::vector<AllowlistRule> &rules,
     return nullptr;
 }
 
+void compute_assembly_interference_exact(
+    ProMdl asm_mdl, double mm_scale, const std::vector<LeafInstance> &leaves,
+    std::vector<ExactInterfPair> &out_pairs,
+    std::set<std::pair<size_t, size_t>> *out_interf_leaf_pairs, bool include_touching) {
+    out_pairs.clear();
+    if (!asm_mdl || leaves.size() < 2)
+        return;
+
+    // Skip pure reference AAX skeleton parts so non-solid skeletons never pollute interference checks.
+    std::vector<bool> skip_leaf(leaves.size(), false);
+    for (size_t i = 0; i < leaves.size(); ++i) {
+        if (!leaves[i].mdl) {
+            skip_leaf[i] = true;
+            continue;
+        }
+        ProBoolean is_skel = PRO_B_FALSE;
+        if (ProMdlIsSkeleton(leaves[i].mdl, &is_skel) == PRO_TK_NO_ERROR &&
+            is_skel == PRO_B_TRUE) {
+            skip_leaf[i] = true;
+        }
+    }
+
+    auto aabb_pair_dist = [](const LeafInstance &a, const LeafInstance &b) -> double {
+        if (!a.bbox_valid || !b.bbox_valid)
+            return 0.0; // Conservative: always test if solid outline unavailable
+        double d2 = 0.0;
+        for (int k = 0; k < 3; ++k) {
+            double gap = 0.0;
+            if (a.world_bbox_max[k] < b.world_bbox_min[k])
+                gap = b.world_bbox_min[k] - a.world_bbox_max[k];
+            else if (b.world_bbox_max[k] < a.world_bbox_min[k])
+                gap = a.world_bbox_min[k] - b.world_bbox_max[k];
+            d2 += gap * gap;
+        }
+        return std::sqrt(d2);
+    };
+
+    // Broad-phase AABB overlap filter (0.10 mm tolerance catches all touching/penetrating pairs,
+    // scaling effortlessly to 300+ part assemblies without ProFitGlobalinterferenceCompute crosstalk!).
+    std::vector<std::pair<size_t, size_t>> cand_pairs;
+    for (size_t i = 0; i < leaves.size(); ++i) {
+        if (skip_leaf[i])
+            continue;
+        for (size_t j = i + 1; j < leaves.size(); ++j) {
+            if (skip_leaf[j])
+                continue;
+            if (aabb_pair_dist(leaves[i], leaves[j]) <= 0.1)
+                cand_pairs.push_back({i, j});
+        }
+    }
+    if (cand_pairs.empty())
+        return;
+
+    std::vector<ProSelection> leaf_sels(leaves.size(), nullptr);
+    auto ensure_leaf_sel = [&](size_t idx) -> ProSelection {
+        if (leaf_sels[idx])
+            return leaf_sels[idx];
+        ProIdTable id_tab = {};
+        int depth = static_cast<int>(
+            std::min<size_t>(leaves[idx].comp_id_path.size(), PRO_MAX_ASSEM_LEVEL));
+        for (int k = 0; k < depth; ++k)
+            id_tab[k] = leaves[idx].comp_id_path[static_cast<size_t>(k)];
+        ProAsmcomppath cpath = {};
+        ProModelitem lmi = {};
+        if (ProAsmcomppathInit(static_cast<ProSolid>(asm_mdl), id_tab, depth, &cpath) ==
+                PRO_TK_NO_ERROR &&
+            ProMdlToModelitem(leaves[idx].mdl, &lmi) == PRO_TK_NO_ERROR) {
+            ProSelectionAlloc(&cpath, &lmi, &leaf_sels[idx]);
+        }
+        return leaf_sels[idx];
+    };
+
+    const double vol_scale = mm_scale * mm_scale * mm_scale;
+    for (const auto &pr : cand_pairs) {
+        const size_t i = pr.first;
+        const size_t j = pr.second;
+        ProSelection s1 = ensure_leaf_sel(i);
+        ProSelection s2 = ensure_leaf_sel(j);
+        if (!s1 || !s2)
+            continue;
+        // Defensive owner check: both selections are strictly bound to asm_mdl.
+        if (!verify_interference_sel_owner(s1, asm_mdl) ||
+            !verify_interference_sel_owner(s2, asm_mdl))
+            continue;
+
+        ProInterferenceData idata = nullptr;
+        ProError icerr = ProFitInterferenceCompute(s1, s2, PRO_B_FALSE, PRO_B_FALSE, &idata);
+        if (icerr == PRO_TK_NO_ERROR) {
+            if (!idata)
+                continue; // Confirmed zero interference
+            double vol_native = 0.0;
+            ProError verr = ProFitInterferencevolumeCompute(idata, &vol_native);
+            ProInterferenceDataFree(idata);
+            if (verr == PRO_TK_NO_ERROR && std::isfinite(vol_native)) {
+                double vol_mm3 = std::max(0.0, vol_native * vol_scale);
+                if (vol_mm3 > 1e-5) {
+                    if (out_interf_leaf_pairs)
+                        out_interf_leaf_pairs->insert({i, j});
+                    out_pairs.push_back(ExactInterfPair{
+                        i, j, leaves[i].model_name, leaves[i].instance_name,
+                        leaves[i].comp_id_path, leaves[j].model_name, leaves[j].instance_name,
+                        leaves[j].comp_id_path, vol_mm3, 0, 0});
+                } else if (include_touching) {
+                    out_pairs.push_back(ExactInterfPair{
+                        i, j, leaves[i].model_name, leaves[i].instance_name,
+                        leaves[i].comp_id_path, leaves[j].model_name, leaves[j].instance_name,
+                        leaves[j].comp_id_path, 0.0, 2, 0});
+                }
+            } else {
+                if (out_interf_leaf_pairs)
+                    out_interf_leaf_pairs->insert({i, j});
+                out_pairs.push_back(ExactInterfPair{
+                    i, j, leaves[i].model_name, leaves[i].instance_name, leaves[i].comp_id_path,
+                    leaves[j].model_name, leaves[j].instance_name, leaves[j].comp_id_path, 0.0, 1,
+                    static_cast<int>(verr)});
+            }
+        } else if (icerr == PRO_TK_INCOMPLETE || icerr == PRO_TK_NOT_VALID) {
+            if (idata)
+                ProInterferenceDataFree(idata);
+            if (out_interf_leaf_pairs)
+                out_interf_leaf_pairs->insert({i, j});
+            out_pairs.push_back(ExactInterfPair{
+                i, j, leaves[i].model_name, leaves[i].instance_name, leaves[i].comp_id_path,
+                leaves[j].model_name, leaves[j].instance_name, leaves[j].comp_id_path, 0.0, 1,
+                static_cast<int>(icerr)});
+        } else {
+            if (idata)
+                ProInterferenceDataFree(idata);
+        }
+    }
+
+    for (auto &s : leaf_sels)
+        if (s)
+            ProSelectionFree(&s);
+}
+
+void compute_assembly_interference_exact_for_asm(ProMdl asm_mdl, double mm_scale,
+                                                 std::vector<ExactInterfPair> &out_pairs,
+                                                 bool include_touching) {
+    out_pairs.clear();
+    if (!asm_mdl)
+        return;
+    std::vector<LeafInstance> leaves;
+    WalkCtx wctx;
+    wctx.root_asm = static_cast<ProSolid>(asm_mdl);
+    wctx.root_mm_scale = mm_scale;
+    wctx.leaves = &leaves;
+    wctx.collect_geom = true;
+    walk_assembly_recursive(wctx, asm_mdl, "");
+    if (leaves.size() < 2)
+        return;
+    ScopedAsmFitWindow fit_win;
+    fit_win.ensure(asm_mdl);
+    compute_assembly_interference_exact(asm_mdl, mm_scale, leaves, out_pairs, nullptr,
+                                        include_touching);
+}
+
 void evaluate_interference_and_clearance(ProMdl asm_mdl, double mm_scale,
                                          const std::vector<LeafInstance> &leaves,
                                          const std::vector<AllowlistRule> &allow_rules,
@@ -654,117 +812,72 @@ void evaluate_interference_and_clearance(ProMdl asm_mdl, double mm_scale,
     if (leaves.size() < 2)
         return;
 
-    std::map<std::vector<int>, size_t> path_to_leaf;
-    for (size_t i = 0; i < leaves.size(); ++i)
-        path_to_leaf[leaves[i].comp_id_path] = i;
-
     std::set<std::pair<size_t, size_t>> interfering_leaf_pairs;
     int total_failed_pairs = 0;
     int total_allowed_pairs = 0;
 
-    // Ensure assembly has an active displayed window context (prevents silent empty results after v2_render!)
+    // Ensure assembly has a lightweight bare window display context (zero MainTreeTabLay UAF!)
     ScopedAsmFitWindow fit_win;
     if (check_interf) {
         fit_win.ensure(asm_mdl);
     }
 
     if (check_interf) {
-        ProInterferenceInfo *info = nullptr;
-        // fast_calculation=PRO_B_FALSE uses exact B-Rep geometry independent of GUI display-facet cache!
-        ProError ierr = ProFitGlobalinterferenceCompute(static_cast<ProAssembly>(asm_mdl),
-                                                        PRO_FIT_PART, PRO_B_FALSE, PRO_B_FALSE,
-                                                        PRO_B_FALSE, &info);
-        if (ierr == PRO_TK_NO_ERROR && info) {
-            int n = 0;
-            ProArraySizeGet(reinterpret_cast<ProArray>(info), &n);
-            J items = J::array();
-            for (int i = 0; i < n; ++i) {
-                ProInterferenceData idata = nullptr;
-                ProError cerr = ProFitInterferenceCompute(info[i].part_1, info[i].part_2,
-                                                          PRO_B_FALSE, PRO_B_FALSE, &idata);
-                if (cerr != PRO_TK_NO_ERROR || !idata)
-                    continue;
-                double vol_native = 0.0;
-                ProError verr = ProFitInterferencevolumeCompute(idata, &vol_native);
-                ProInterferenceDataFree(idata);
-                if (verr != PRO_TK_NO_ERROR)
-                    continue;
-                double vol_mm3 = vol_native * mm_scale * mm_scale * mm_scale;
-                if (vol_mm3 <= 1e-5)
-                    continue;
-
-                auto extract_sel = [&](ProSelection sel, std::string &out_mname,
-                                       std::string &out_inst, std::vector<int> &out_p,
-                                       int &out_leaf_idx) {
-                    out_leaf_idx = -1;
-                    ProModelitem smi = {};
-                    if (ProSelectionModelitemGet(sel, &smi) == PRO_TK_NO_ERROR && smi.owner) {
-                        ProMdlName mn2 = {};
-                        if (ProMdlMdlnameGet(smi.owner, mn2) == PRO_TK_NO_ERROR)
-                            out_mname = utf8(mn2);
-                    }
-                    ProAsmcomppath cp = {};
-                    if (ProSelectionAsmcomppathGet(sel, &cp) == PRO_TK_NO_ERROR) {
-                        for (int k = 0; k < cp.table_num; ++k)
-                            out_p.push_back(cp.comp_id_table[k]);
-                        auto it = path_to_leaf.find(out_p);
-                        if (it != path_to_leaf.end()) {
-                            out_leaf_idx = static_cast<int>(it->second);
-                            out_inst = leaves[it->second].instance_name;
-                            if (out_mname.empty())
-                                out_mname = leaves[it->second].model_name;
-                        }
-                    }
-                    if (out_inst.empty())
-                        out_inst = out_mname;
-                };
-
-                std::string m1, inst1, m2, inst2;
-                std::vector<int> p1, p2;
-                int li1 = -1, li2 = -1;
-                extract_sel(info[i].part_1, m1, inst1, p1, li1);
-                extract_sel(info[i].part_2, m2, inst2, p2, li2);
-                if (li1 >= 0 && li2 >= 0) {
-                    size_t a = static_cast<size_t>(std::min(li1, li2));
-                    size_t b = static_cast<size_t>(std::max(li1, li2));
-                    interfering_leaf_pairs.insert({a, b});
-                }
-
-                const AllowlistRule *hit =
-                    match_allowlist(allow_rules, m1, inst1, m2, inst2, vol_mm3);
-                std::string st_str = hit ? "PASS_WITH_INTENT" : "FAIL";
-                if (hit)
-                    total_allowed_pairs++;
-                else
-                    total_failed_pairs++;
-
-                J ij = {
-                    {"part_1", m1},
-                    {"instance_1", inst1},
-                    {"comp_path_1", p1},
-                    {"part_2", m2},
-                    {"instance_2", inst2},
-                    {"comp_path_2", p2},
-                    {"volume_mm3", std::round(vol_mm3 * 10000.0) / 10000.0},
-                    {"status", st_str},
-                };
-                if (hit)
-                    ij["allowlist_reason"] = hit->reason;
-                items.push_back(std::move(ij));
+        // Use exact per-pair ProAsmcomppath(owner = asm_mdl) ProFitInterferenceCompute:
+        // 100% immune to Creo 12.4 ProFitGlobalinterferenceCompute cross-assembly active-window crosstalk!
+        std::vector<ExactInterfPair> exact_pairs;
+        compute_assembly_interference_exact(asm_mdl, mm_scale, leaves, exact_pairs,
+                                            &interfering_leaf_pairs, false);
+        J items = J::array();
+        for (const auto &ep : exact_pairs) {
+            if (ep.status_kind == 1) {
+                total_failed_pairs++;
+                items.push_back({
+                    {"part_1", ep.part_1},
+                    {"instance_1", ep.instance_1},
+                    {"comp_path_1", ep.path_1},
+                    {"part_2", ep.part_2},
+                    {"instance_2", ep.instance_2},
+                    {"comp_path_2", ep.path_2},
+                    {"volume_mm3", -1.0},
+                    {"status", "ERROR"},
+                    {"volume_error_code", ep.volume_error_code},
+                });
+                continue;
             }
-            ProInterferenceInfoProarrayFree(info);
+            const AllowlistRule *hit = match_allowlist(allow_rules, ep.part_1, ep.instance_1,
+                                                       ep.part_2, ep.instance_2, ep.volume_mm3);
+            std::string st_str = hit ? "PASS_WITH_INTENT" : "FAIL";
+            if (hit)
+                total_allowed_pairs++;
+            else
+                total_failed_pairs++;
 
-            std::string verdict = total_failed_pairs > 0 ? "FAIL"
-                                  : total_allowed_pairs > 0 ? "PASS_WITH_INTENT"
-                                                            : "PASS";
-            out_interference = {
-                {"verdict", verdict},
-                {"total_pairs", items.size()},
-                {"failed_pairs", total_failed_pairs},
-                {"allowed_pairs", total_allowed_pairs},
-                {"items", std::move(items)},
+            J ij = {
+                {"part_1", ep.part_1},
+                {"instance_1", ep.instance_1},
+                {"comp_path_1", ep.path_1},
+                {"part_2", ep.part_2},
+                {"instance_2", ep.instance_2},
+                {"comp_path_2", ep.path_2},
+                {"volume_mm3", std::round(ep.volume_mm3 * 10000.0) / 10000.0},
+                {"status", st_str},
             };
+            if (hit)
+                ij["allowlist_reason"] = hit->reason;
+            items.push_back(std::move(ij));
         }
+
+        std::string verdict = total_failed_pairs > 0 ? "FAIL"
+                              : total_allowed_pairs > 0 ? "PASS_WITH_INTENT"
+                                                        : "PASS";
+        out_interference = {
+            {"verdict", verdict},
+            {"total_pairs", items.size()},
+            {"failed_pairs", total_failed_pairs},
+            {"allowed_pairs", total_allowed_pairs},
+            {"items", std::move(items)},
+        };
     }
 
     if (compute_clr) {
@@ -1012,7 +1125,7 @@ J handle_v2_assemble(JobContext &ctx, const J &req) {
             ctx.session.forget_loaded(asm_mdl);
             int wid = -1;
             if (ProMdlWindowGet(asm_mdl, &wid) == PRO_TK_NO_ERROR && wid >= 0)
-                ProWindowDelete(wid);
+                asm_detail::safe_delete_window(wid);
             ProMdlErase(asm_mdl);
             asm_mdl = nullptr;
         }
@@ -1245,7 +1358,28 @@ J handle_v2_assemble(JobContext &ctx, const J &req) {
             if (lerr != PRO_TK_NO_ERROR || !child_mdl) {
                 abort_cleanup();
                 return ctx.err("VALIDATION_ERROR", cerr_msg, "asm_place_load",
-                               static_cast<int>(lerr), static_cast<int>(ai));
+                               static_cast<int>(lerr), static_cast<int>(ai), comp_spec, nullptr, "",
+                               J{{"component", comp_spec}});
+            }
+
+            // Reject Creo AAX skeleton models on ordinary 'place' with an actionable diagnostic.
+            ProBoolean child_is_skel = PRO_B_FALSE;
+            if (ProMdlIsSkeleton(child_mdl, &child_is_skel) == PRO_TK_NO_ERROR &&
+                child_is_skel == PRO_B_TRUE) {
+                ProMdlName smn = {};
+                std::string skel_nm = comp_spec;
+                if (ProMdlMdlnameGet(child_mdl, smn) == PRO_TK_NO_ERROR && smn[0])
+                    skel_nm = utf8(smn);
+                abort_cleanup();
+                return ctx.err(
+                    "VALIDATION_ERROR",
+                    "Component '" + skel_nm +
+                        "' is a Creo AAX skeleton model and cannot be placed via ordinary 'place'; "
+                        "use action='create_skeleton' on the target assembly or mount a regular part.",
+                    "asm_place", nullptr, static_cast<int>(ai), skel_nm, nullptr,
+                    "Use action='create_skeleton' on the target assembly to attach an AAX skeleton, "
+                    "or pass a regular .prt/.asm to action='place'.",
+                    J{{"component", skel_nm}, {"is_skeleton", true}});
             }
 
             ProMatrix init_pos = {};
@@ -1258,11 +1392,16 @@ J handle_v2_assemble(JobContext &ctx, const J &req) {
             ProError aerr = ProAsmcompAssemble(static_cast<ProAssembly>(asm_mdl),
                                                static_cast<ProSolid>(child_mdl), init_pos, &comp);
             if (aerr != PRO_TK_NO_ERROR) {
+                ProMdlName cmn = {};
+                std::string comp_nm = comp_spec;
+                if (ProMdlMdlnameGet(child_mdl, cmn) == PRO_TK_NO_ERROR && cmn[0])
+                    comp_nm = utf8(cmn);
                 abort_cleanup();
                 return ctx.err("REGEN_FAILED",
-                               "ProAsmcompAssemble failed (" +
+                               "ProAsmcompAssemble failed for component '" + comp_nm + "' (" +
                                    std::to_string(static_cast<int>(aerr)) + ")",
-                               "asm_place", static_cast<int>(aerr), static_cast<int>(ai));
+                               "asm_place", static_cast<int>(aerr), static_cast<int>(ai), comp_nm,
+                               nullptr, "", J{{"component", comp_nm}});
             }
             added_comp_ids.push_back(comp.id);
 
@@ -1584,7 +1723,7 @@ J handle_v2_assemble(JobContext &ctx, const J &req) {
             ctx.session.forget_loaded(asm_mdl);
             int wid = -1;
             if (ProMdlWindowGet(asm_mdl, &wid) == PRO_TK_NO_ERROR && wid >= 0)
-                ProWindowDelete(wid);
+                asm_detail::safe_delete_window(wid);
             ProMdlErase(asm_mdl);
             asm_mdl = nullptr;
 

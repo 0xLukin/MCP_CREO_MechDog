@@ -7,6 +7,7 @@
 //       with optional PRO_ASM_DEF_PLACEMENT re-assembly into a target .asm.
 #include "pch.h"
 #include "v2_context.h"
+#include "v2_asm_internal.h"
 #include "v2_license_probe.h"
 #include <ProBodyOpts.h>
 #include <ProCollect.h>
@@ -55,9 +56,9 @@ MirrorPlaneSpec parse_mirror_plane(const J &req) {
                        [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
         if (s == "YZ" || s == "RIGHT" || s == "X")
             spec.axis = 0;
-        else if (s == "XZ" || s == "TOP" || s == "Y")
+        else if (s == "XZ" || s == "FRONT" || s == "Y")
             spec.axis = 1;
-        else if (s == "XY" || s == "FRONT" || s == "Z")
+        else if (s == "XY" || s == "TOP" || s == "Z")
             spec.axis = 2;
     };
     if (mp.is_string()) {
@@ -447,6 +448,46 @@ void finalize_default_body(ProMdl mdl) {
     ProArrayFree(reinterpret_cast<ProArray *>(&bodies));
 }
 
+// Resolve relative output directory against work_dir or source model's disk location so
+// mirror/split outputs never fall back into creo_worker.exe's build/ CWD.
+std::filesystem::path resolve_derived_out_dir(const std::filesystem::path &rel_or_abs_dir,
+                                              const std::string &work_dir_utf8, ProMdl src_mdl,
+                                              const std::string &target_utf8) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (rel_or_abs_dir.is_absolute())
+        return fs::absolute(rel_or_abs_dir, ec);
+    if (!work_dir_utf8.empty()) {
+        fs::path base(wide(work_dir_utf8));
+        return fs::absolute(rel_or_abs_dir.empty() ? base : (base / rel_or_abs_dir), ec);
+    }
+    fs::path src_dir;
+    ProPath orig = {};
+    if (src_mdl && ProMdlOriginGet(src_mdl, orig) == PRO_TK_NO_ERROR && orig[0]) {
+        fs::path op(orig);
+        if (op.has_parent_path())
+            src_dir = op.parent_path();
+    }
+    if (src_dir.empty() && !target_utf8.empty()) {
+        fs::path tp(wide(target_utf8));
+        if (tp.is_absolute() && tp.has_parent_path())
+            src_dir = tp.parent_path();
+    }
+    if (!src_dir.empty() && src_dir.is_absolute()) {
+        if (rel_or_abs_dir.empty())
+            return fs::absolute(src_dir, ec);
+        // Avoid duplicating tail folder when caller passes e.g. "models/QT_ARM_R.prt" for a source
+        // already residing in "<ws>/models/QT_ARM_L.prt".
+        std::wstring s_tail = DaemonSessionState::to_upper(src_dir.filename().wstring());
+        std::wstring r_head =
+            DaemonSessionState::to_upper(rel_or_abs_dir.begin()->wstring());
+        if (!s_tail.empty() && s_tail == r_head && src_dir.has_parent_path())
+            return fs::absolute(src_dir.parent_path() / rel_or_abs_dir, ec);
+        return fs::absolute(src_dir / rel_or_abs_dir, ec);
+    }
+    return fs::absolute(rel_or_abs_dir.empty() ? fs::current_path() : rel_or_abs_dir, ec);
+}
+
 // Save part to out_dir and optionally erase+reload+regenerate+fingerprint match.
 bool save_and_verify_part(JobContext &ctx, ProMdl &mdl, const std::wstring &mname,
                           const std::filesystem::path &out_dir, bool do_save, bool do_verify_reload,
@@ -468,6 +509,7 @@ bool save_and_verify_part(JobContext &ctx, ProMdl &mdl, const std::wstring &mnam
 
     std::error_code ec;
     fs::create_directories(out_dir, ec);
+    ScopedWorkDir wd_save(out_dir.wstring());
     ProPath dest = {};
     wcscpy_s(dest, PRO_PATH_SIZE, out_dir.wstring().c_str());
     ProError serr = ProMdlnameBackup(mdl, dest);
@@ -480,7 +522,7 @@ bool save_and_verify_part(JobContext &ctx, ProMdl &mdl, const std::wstring &mnam
         ctx.session.forget_loaded(mdl);
         int wid = -1;
         if (ProMdlWindowGet(mdl, &wid) == PRO_TK_NO_ERROR && wid >= 0)
-            ProWindowDelete(wid);
+            asm_detail::safe_delete_window(wid);
         ProError eerr = ProMdlErase(mdl);
         mdl = nullptr;
         if (eerr != PRO_TK_NO_ERROR) {
@@ -1112,9 +1154,9 @@ J handle_v2_mirror_part(JobContext &ctx, const J &req) {
                                                utf8(dst_name));
 
     fs::path out_p(dst_raw);
-    fs::path out_dir = out_p.has_parent_path() ? out_p.parent_path() : fs::current_path();
-    std::error_code ec;
-    out_dir = fs::absolute(out_dir, ec);
+    fs::path out_dir = resolve_derived_out_dir(
+        out_p.has_parent_path() ? out_p.parent_path() : fs::path(),
+        req.value("work_dir", ""), src_mdl, target);
 
     // Anti-overwrite guard unless explicitly permitted
     ProMdlName dmn = {};
@@ -1130,7 +1172,7 @@ J handle_v2_mirror_part(JobContext &ctx, const J &req) {
         ctx.session.forget_loaded(existing);
         int wid = -1;
         if (ProMdlWindowGet(existing, &wid) == PRO_TK_NO_ERROR && wid >= 0)
-            ProWindowDelete(wid);
+            asm_detail::safe_delete_window(wid);
         ProMdlErase(existing);
     }
     std::wstring disk_existing =
@@ -1295,7 +1337,8 @@ J handle_v2_split_bodies(JobContext &ctx, const J &req) {
 
     fs::path out_dir;
     if (!out_dir_utf8.empty()) {
-        out_dir = fs::path(wide(out_dir_utf8));
+        out_dir = resolve_derived_out_dir(fs::path(wide(out_dir_utf8)), req.value("work_dir", ""),
+                                          src_mdl, target);
     } else if (!src_s.origin_path.empty()) {
         out_dir = fs::path(wide(src_s.origin_path)).parent_path();
     } else {
@@ -1362,7 +1405,7 @@ J handle_v2_split_bodies(JobContext &ctx, const J &req) {
             ctx.session.forget_loaded(ex);
             int wid = -1;
             if (ProMdlWindowGet(ex, &wid) == PRO_TK_NO_ERROR && wid >= 0)
-                ProWindowDelete(wid);
+                asm_detail::safe_delete_window(wid);
             ProMdlErase(ex);
         }
         std::wstring disk_ex =

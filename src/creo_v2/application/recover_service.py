@@ -118,21 +118,45 @@ class RecoverService:
             entry = self._store.get_model_entry(ref)
             cp_id = entry.lock.checkpoint_id or entry.last_checkpoint
             if not cp_id:
+                if apply and not self._store.model_exists_on_disk(ref):
+                    try:
+                        self._engine.session_action("erase", target=ref, force_erase=True)
+                    except Exception:
+                        pass
+                    updated = entry.model_copy(update={"lock": LockState(status="unlocked")})
+                    self._store.save_model_entry(ref, updated)
+                    return {
+                        "ok": True, "action": action, "removed_uncommitted_file": True,
+                        "model": {"ref": ref.ref, "revision": updated.revision, "state_hash": updated.state_hash},
+                        "lock_status": "unlocked",
+                    }
                 raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"No checkpoint recorded for '{ref.ref}'; use reconcile_accept instead.", stage="recover")
             cp = self._store.get_checkpoint(cp_id)
             if cp is None:
                 raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Checkpoint '{cp_id}' was not found on disk.", stage="recover")
             restored = self._store.restore_checkpoint_file(cp, ref)
-            reloaded = self._engine.restore_from_checkpoint(ref, str(restored))
+            is_absent = Path(cp.backup_path).name.endswith(".absent") or not restored.is_file()
+            if is_absent:
+                try:
+                    self._engine.session_action("erase", target=ref, force_erase=True)
+                except Exception:
+                    pass
+                new_state_hash = cp.state_hash
+            else:
+                reloaded = self._engine.restore_from_checkpoint(ref, str(restored))
+                new_state_hash = reloaded.model.state_hash or cp.state_hash
             updated = entry.model_copy(
-                update={"revision": cp.revision, "state_hash": reloaded.model.state_hash or cp.state_hash, "lock": LockState(status="unlocked")}
+                update={"revision": cp.revision, "state_hash": new_state_hash, "lock": LockState(status="unlocked")}
             )
             self._store.save_model_entry(ref, updated)
-            return {
+            out_rb: dict[str, Any] = {
                 "ok": True, "action": action, "restored_checkpoint": cp_id,
                 "model": {"ref": ref.ref, "revision": updated.revision, "state_hash": updated.state_hash},
                 "lock_status": "unlocked",
             }
+            if is_absent:
+                out_rb["removed_uncommitted_file"] = True
+            return out_rb
 
         if action == "setup_callback":
             res = self._engine.setup_callback(apply=apply)

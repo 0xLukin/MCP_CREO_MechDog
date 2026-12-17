@@ -76,12 +76,19 @@ def _resolve_frame(params: dict[str, Any]) -> tuple[str, str, float, float, floa
     if cp == "YZ":
         u, v, off = round(py, 4), round(pz, 4), round(px, 4)
     elif cp == "XZ":
-        u, v, off = round(px, 4), round(pz, 4), round(-py, 4)
+        # Creo XZ (axis='y') datum plane offset moves along world +Y even though normal is -Y.
+        u, v, off = round(px, 4), round(pz, 4), round(py, 4)
     else:
         u, v, off = round(px, 4), round(py, 4), round(pz, 4)
     if "point" not in params and "center" not in params and "offset_mm" in params:
         off = round(_f(params, "offset_mm", off), 4)
     return plane, direction, u, v, off
+
+
+def _offset_step_sign(plane: str, direction: str) -> float:
+    cp = _CANON_PLANE.get(plane.upper(), "XY")
+    dir_sign = -1.0 if direction == "negative" else 1.0
+    return -dir_sign if cp == "XZ" else dir_sign
 
 
 def _extrude_params(
@@ -189,7 +196,7 @@ def _lower_vent_array(op: CompiledOp, warnings: list[str]) -> list[CompiledOp]:
 
     plane, direction, u, v, off = _resolve_frame(p)
     cut_dir = "negative" if direction == "positive" else "positive"
-    sign = -1.0 if direction == "negative" else 1.0
+    sign = _offset_step_sign(plane, direction)
     cut_off = round(off + sign * 0.2, 3)
 
     centers: list[tuple[float, float]] = []
@@ -260,7 +267,7 @@ def _lower_clearance_pocket(op: CompiledOp, warnings: list[str]) -> list[Compile
     else:
         col_pt = p.get("collision_point")
         if isinstance(col_pt, (list, tuple)) and len(col_pt) == 3:
-            u, v, off = round(float(col_pt[0]), 4), round(float(col_pt[1]), 4), round(float(col_pt[2]), 4)
+            plane, direction, u, v, off = _resolve_frame({**p, "point": list(col_pt)})
         size = p.get("size_mm")
         if isinstance(size, (list, tuple)) and len(size) == 2:
             w = round(float(size[0]) + 2.0 * margin, 3)
@@ -279,7 +286,7 @@ def _lower_clearance_pocket(op: CompiledOp, warnings: list[str]) -> list[Compile
             warnings.append(f"{lbl}: 避位槽深度 {depth:.2f}mm 使局部剩壁厚 {rem:.2f}mm < 0.6mm，建议局部向外凸包增胶或调整运动轨迹。")
 
     cut_dir = "negative" if direction == "positive" else "positive"
-    sign = -1.0 if direction == "negative" else 1.0
+    sign = _offset_step_sign(plane, direction)
     pts = _rounded_rect_polygon(u, v, w, h, fillet_r, steps_per_corner=4)
     return [
         CompiledOp(
@@ -318,7 +325,7 @@ def _lower_panel_line(op: CompiledOp, warnings: list[str]) -> list[CompiledOp]:
 
     plane, direction, u, v, off = _resolve_frame(p)
     cut_dir = "negative" if direction == "positive" else "positive"
-    sign = -1.0 if direction == "negative" else 1.0
+    sign = _offset_step_sign(plane, direction)
     cut_off = round(off + sign * 0.05, 3)
 
     segs: list[tuple[float, float, float, float]] = []
@@ -440,7 +447,7 @@ def _lower_gear(op: CompiledOp, warnings: list[str]) -> list[CompiledOp]:
 
     plane, direction, u, v, off = _resolve_frame(p)
     opp_dir = "negative" if direction == "positive" else "positive"
-    sign = -1.0 if direction == "negative" else 1.0
+    sign = _offset_step_sign(plane, direction)
     gear_pts, r_f = _involute_gear_polygon(u, v, module_mm, teeth, pressure_deg, backlash)
 
     if bore_dia > 0.0 and bore_dia >= 2.0 * r_f - 1.0:
@@ -519,7 +526,7 @@ def _lower_ratchet_joint(op: CompiledOp, warnings: list[str]) -> list[CompiledOp
 
     plane, direction, u, v, off = _resolve_frame(p)
     opp_dir = "negative" if direction == "positive" else "positive"
-    sign = -1.0 if direction == "negative" else 1.0
+    sign = _offset_step_sign(plane, direction)
 
     # Build ratchet wheel polygon (bidirectional symmetric detents or unidirectional sawtooth)
     sector = (2.0 * math.pi) / teeth
@@ -728,7 +735,7 @@ def _lower_magnet_pocket(op: CompiledOp, warnings: list[str]) -> list[CompiledOp
 
     plane, direction, u, v, off = _resolve_frame(p)
     cut_dir = "negative" if direction == "positive" else "positive"
-    sign = -1.0 if direction == "negative" else 1.0
+    sign = _offset_step_sign(plane, direction)
 
     if insert_type == "magnet_disc":
         dia = _f(p, "diameter_mm", 4.0)

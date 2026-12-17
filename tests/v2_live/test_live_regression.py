@@ -813,7 +813,12 @@ def test_08_phase4_factory_package_hard_blocks_and_5_in_1_dual_mode_delivery(
         create=True,
         actions=[
             {"action": "place", "component": car_asm, "instance_name": "mode_car", "constraints": [{"type": "default"}]},
-            {"action": "place", "component": rob_asm, "instance_name": "mode_rob", "constraints": [{"type": "default"}]},
+            {
+                "action": "place",
+                "component": rob_asm,
+                "instance_name": "mode_rob",
+                "transform": {"translation": [100.0, 0.0, 0.0], "rotation_deg": [0.0, 0.0, 0.0]},
+            },
         ],
         check_interference=False,
         idempotency_key="live_p4_dual",

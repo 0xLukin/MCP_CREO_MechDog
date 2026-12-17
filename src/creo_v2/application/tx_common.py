@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from creo_v2.compiler import canonical_plan_json
@@ -106,12 +107,24 @@ def rollback_or_escalate(
     *, ref: ModelRef, original: ModelIndexEntry, locked: ModelIndexEntry, cp: CheckpointRecord,
     create: bool, owner: str, cause: CreoV2Error, engine: CreoEnginePort, store: WorkspaceStorePort,
 ) -> RollbackStatus:
+    # Fast-path: when IPC mutex or daemon rejected before mutating geometry, unlock cleanly without hitting busy pipe.
+    if cause.error.code == ErrorCode.TOOLKIT_BUSY:
+        store.save_model_entry(
+            ref,
+            original.model_copy(update={"lock": LockState(status="unlocked"), "last_checkpoint": cp.checkpoint_id}),
+        )
+        return RollbackStatus(
+            attempted=True, succeeded=True, model_unchanged=True,
+            current_revision=original.revision, detail="Unlocked after TOOLKIT_BUSY (no mutation committed).",
+        )
+
     try:
         restored = store.restore_checkpoint_file(cp, ref)
-        if create:
+        is_absent = create or Path(cp.backup_path).name.endswith(".absent") or not restored.is_file()
+        if is_absent:
             try:
-                engine.session_action("erase", target=ref)
-            except CreoV2Error:
+                engine.session_action("erase", target=ref, force_erase=True)
+            except Exception:
                 pass
         else:
             reloaded = engine.restore_from_checkpoint(ref, str(restored))

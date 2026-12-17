@@ -134,16 +134,20 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
 
     @server.tool(
         name="creo_inspect",
-        description="Zero-disk-write model inspection (summary|tree|topology|mass|interference) with revision, state_hash & Selector v2 anchors.",
+        description="Zero-disk-write single/batch inspection (summary|tree|topology|mass|interference) with state_hash & Selector v2.",
         annotations=types.ToolAnnotations(read_only_hint=True, idempotent_hint=True),
     )
     def creo_inspect(
-        target: str, level: str = "summary", filter: dict[str, Any] | None = None,
+        target: str = "", level: str = "summary", filter: dict[str, Any] | None = None,
         near: dict[str, Any] | None = None, page: int = 1, limit: int = 50,
+        batch_targets: list[Any] | None = None,
     ) -> types.CallToolResult:
         try:
             return _ok_result(
-                app.inspect_svc.inspect(target=target, level=level, filter_spec=filter, near=near, page=page, limit=limit)
+                app.inspect_svc.inspect(
+                    target=target, level=level, filter_spec=filter, near=near,
+                    page=page, limit=limit, batch_targets=batch_targets,
+                )
             )
         except Exception as exc:
             return _err_result(exc)
@@ -168,24 +172,33 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
 
     @server.tool(
         name="creo_model",
-        description="Atomic part tx with 13 plastic/mechanism macros, offline pre-check, surgical auto_heal, checkpoint & rollback.",
+        description="Atomic single/batch part tx, 13 macros, verify={verify_mode,auto_harden}, auto_heal & rollback.",
         annotations=types.ToolAnnotations(destructive_hint=False, idempotent_hint=False),
     )
     async def creo_model(
-        target: str, ops: list[dict[str, Any]] | str, create: bool = False, model_type: ModelType | None = None,
-        part_profile: PartProfile = "thin_shell", material_profile: MaterialProfile = "ABS",
-        surface_finish: SurfaceFinish = "spark_erode", expected_revision: int | None = None,
-        idempotency_key: str | None = None, dry_run: bool = False, verify: dict[str, Any] | None = None,
-        auto_heal: bool = True, ctx: Context[Any, Any] | None = None,
+        target: str | None = None, ops: list[dict[str, Any]] | str | None = None, create: bool = False,
+        model_type: ModelType | None = None, part_profile: str = "thin_shell",
+        material_profile: str = "ABS", surface_finish: str = "spark_erode",
+        expected_revision: int | None = None, idempotency_key: str | None = None,
+        dry_run: bool = False, verify: dict[str, Any] | None = None,
+        auto_heal: bool = True, batch: list[dict[str, Any]] | None = None,
+        ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         try:
+            p_prof: PartProfile = part_profile  # type: ignore[assignment]
+            m_prof: MaterialProfile = material_profile  # type: ignore[assignment]
+            s_fin: SurfaceFinish = surface_finish  # type: ignore[assignment]
+            v_cfg = verify or {}
+            v_mode = str(v_cfg.get("verify_mode", "memory_fast" if batch is not None else "reload"))
+            a_harden = bool(v_cfg.get("auto_harden", False))
             res: dict[str, Any] = await _run_with_progress(
                 ctx,
                 lambda cb: app.model_tx_svc.execute_model_tx(
-                    target=target, ops=ops, create=create, model_type=model_type, part_profile=part_profile,
-                    material_profile=material_profile, surface_finish=surface_finish,
+                    target=target, ops=ops, create=create, model_type=model_type, part_profile=p_prof,
+                    material_profile=m_prof, surface_finish=s_fin,
                     expected_revision=expected_revision, idempotency_key=idempotency_key,
-                    dry_run=dry_run, verify=verify, auto_heal=auto_heal, progress_cb=cb,
+                    dry_run=dry_run, verify=verify, auto_heal=auto_heal, batch=batch,
+                    verify_mode=v_mode, auto_harden=a_harden, progress_cb=cb,
                 ),
             )
             img = encode_preview_jpeg(res["preview_path"]) if isinstance(res.get("preview_path"), str) else None
@@ -195,7 +208,7 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
 
     @server.tool(
         name="creo_assemble",
-        description="Multi-level assembly (pin|slider|cylinder|ball|planar), Top-Down skeleton/simprep/famtable/exploded & transform_sequence.",
+        description="Multi-level assembly (pin|slider|cylinder|ball|planar), offline preflight, Top-Down skeleton & transform_sequence.",
         annotations=types.ToolAnnotations(destructive_hint=False, idempotent_hint=False),
     )
     async def creo_assemble(
@@ -203,7 +216,8 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
         expected_revision: int | None = None, idempotency_key: str | None = None,
         check_interference: bool = True, interference_allowlist: list[dict[str, Any]] | None = None,
         verify_mating_pairs: list[str] | None = None, kinematic_sweep: dict[str, Any] | None = None,
-        transform_sequence: dict[str, Any] | None = None, ctx: Context[Any, Any] | None = None,
+        transform_sequence: dict[str, Any] | None = None, preflight: dict[str, Any] | None = None,
+        ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         try:
             res: dict[str, Any] = await _run_with_progress(
@@ -212,7 +226,8 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
                     target=target, actions=actions, create=create, expected_revision=expected_revision,
                     idempotency_key=idempotency_key, check_interference=check_interference,
                     interference_allowlist=interference_allowlist, verify_mating_pairs=verify_mating_pairs,
-                    kinematic_sweep=kinematic_sweep, transform_sequence=transform_sequence, progress_cb=cb,
+                    kinematic_sweep=kinematic_sweep, transform_sequence=transform_sequence,
+                    preflight=preflight, progress_cb=cb,
                 ),
             )
             return _ok_result(res)
@@ -221,27 +236,31 @@ def create_mcp_server(container: AppContainer | None = None) -> MCPServer:
 
     @server.tool(
         name="creo_dfm",
-        description="BVH DFM audit, optimal pull_dir, mold cost, 3D stackup/strength/EN71 & <150KB heatmap.",
+        description="Single/batch BVH DFM audit, auto pull_dir, mold cost, 3D stackup/strength/EN71 & heatmap.",
         annotations=types.ToolAnnotations(read_only_hint=True, idempotent_hint=True),
     )
     async def creo_dfm(
-        target: str, main_pull_dir: list[float] | None = None, slider_dirs: list[list[float]] | None = None,
-        material: MaterialProfile = "ABS", nominal_wall_mm: float | None = None,
-        surface_finish: SurfaceFinish = "spark_erode", shutoff_check: bool = True,
+        target: str = "", main_pull_dir: list[float] | None = None, slider_dirs: list[list[float]] | None = None,
+        material: str = "ABS", nominal_wall_mm: float | None = None,
+        surface_finish: str = "spark_erode", shutoff_check: bool = True,
         shutoff_selectors: list[dict[str, Any]] | None = None,
         interference_allowlist: list[dict[str, Any]] | None = None, render_heatmap: bool = False,
         optimize_pull_dir: bool = False, checks: dict[str, Any] | None = None,
+        batch_targets: list[Any] | None = None,
         ctx: Context[Any, Any] | None = None,
     ) -> types.CallToolResult:
         try:
+            mat_p: MaterialProfile = material  # type: ignore[assignment]
+            fin_p: SurfaceFinish = surface_finish  # type: ignore[assignment]
             out = await _run_with_progress(
                 ctx,
                 lambda cb: app.dfm_svc.audit(
                     target=target, main_pull_dir=main_pull_dir, slider_dirs=slider_dirs,
-                    material=material, nominal_wall_mm=nominal_wall_mm, surface_finish=surface_finish,
+                    material=mat_p, nominal_wall_mm=nominal_wall_mm, surface_finish=fin_p,
                     shutoff_check=shutoff_check, shutoff_selectors=shutoff_selectors,
                     interference_allowlist=interference_allowlist, render_heatmap=render_heatmap,
-                    optimize_pull_dir=optimize_pull_dir, checks=checks, progress_cb=cb,
+                    optimize_pull_dir=optimize_pull_dir, checks=checks, batch_targets=batch_targets,
+                    progress_cb=cb,
                 ),
             )
             return _ok_result(out.payload, image_bytes=out.image_bytes, image_mime=out.image_mime)

@@ -553,8 +553,10 @@ def test_p23_04_transform_sequence_gear_slider_pull_opt_and_visual_diff(
             "swept_envelope_stl": {"output_path": str(swept_stl), "target_components": ["ARM"]},
         },
     )
+    if isinstance(r_seq, dict) and r_seq.get("job_id"):
+        r_seq = app.jobs.wait_job(r_seq["job_id"])
     assert r_seq["ok"] is True
-    ts_sum = r_seq["transform_sequence"]
+    ts_sum = r_seq.get("transform_sequence") or r_seq
     assert ts_sum["verdict"] == "FAIL" and ts_sum["collisions"] >= 1
     assert ts_sum["restored"] is True
     assert swept_stl.is_file() and swept_stl.stat().st_size > 200
@@ -678,11 +680,7 @@ def test_p23_05_qtank_standard_8_in_1_factory_package_with_live_2d_drawings(
                 "action": "place",
                 "component": p_bot,
                 "instance_name": "shell_bot",
-                "constraints": [
-                    {"type": "mate", "asm_comp": "shell_top", "asm_ref": {"select": "face", "where": {"feature": "SHELL_TOP", "role": "bottom"}, "cardinality": "one"}, "comp_ref": {"select": "face", "where": {"feature": "SHELL_BOT", "role": "bottom"}, "cardinality": "one"}},
-                    {"type": "align", "asm_comp": "shell_top", "asm_ref": "FRONT", "comp_ref": "FRONT"},
-                    {"type": "align", "asm_comp": "shell_top", "asm_ref": "RIGHT", "comp_ref": "RIGHT"},
-                ],
+                "transform": {"translation": [0.0, 0.0, 0.0], "rotation_deg": [180.0, 0.0, 0.0]},
             },
         ],
         idempotency_key="p23_fac_asm",

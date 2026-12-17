@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -58,6 +59,77 @@ def _is_internal_feature(op: CompiledOp) -> bool:
     return isinstance(sel, dict) and isinstance(sel.get("where"), dict) and sel["where"].get("role") == "inner"
 
 
+_CANON_PLANE: dict[str, str] = {
+    "XY": "XY", "TOP": "XY", "XZ": "XZ", "FRONT": "XZ", "YZ": "YZ", "RIGHT": "YZ",
+}
+_DRAFT_CARRYING_OPS: frozenset[str] = frozenset(
+    {"extrude", "extrude_cut", "revolve", "revolve_cut", "sweep", "blend", "surface_loft", "var_section_sweep"}
+)
+_FREEFORM_SLOPED_OPS: frozenset[str] = frozenset({"blend", "surface_loft", "var_section_sweep"})
+
+
+def _built_in_draft_deg(op: CompiledOp) -> float | None:
+    """Return built-in draft angle magnitude (>=0.5 deg) on extrusion/loft/revolve ops, if any."""
+    if op.op not in _DRAFT_CARRYING_OPS:
+        return None
+    ang = _num(op.params, "draft_angle", "draft_deg", "taper_deg")
+    if ang is not None and abs(ang) >= 0.5 - 1e-6:
+        return abs(ang)
+    return None
+
+
+def _polygon_has_sloped_edge(points: list[Any], min_angle_deg: float = 1.0) -> bool:
+    """Return True if a 2D polygon contains any non-axis-aligned sloped edge (>= min_angle_deg off axes)."""
+    pts: list[tuple[float, float]] = []
+    for raw in points:
+        if isinstance(raw, (list, tuple)) and len(raw) == 2:
+            pts.append((float(raw[0]), float(raw[1])))
+    if len(pts) < 3:
+        return False
+    n = len(pts)
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        dx, dy = abs(x1 - x0), abs(y1 - y0)
+        if math.hypot(dx, dy) <= 1e-4:
+            continue
+        ang = math.degrees(math.atan2(dy, dx))
+        if min_angle_deg <= ang <= 90.0 - min_angle_deg:
+            return True
+    return False
+
+
+def _op_plane(op: CompiledOp) -> str:
+    raw = op.params.get("plane")
+    if isinstance(raw, str) and raw.strip():
+        return _CANON_PLANE.get(raw.strip().upper(), raw.strip().upper())
+    return "XY"
+
+
+def _has_sloped_outer_geometry(before: list[CompiledOp], first_shell: CompiledOp) -> tuple[bool, str]:
+    """Detect valid multi-slope / lofted outer shell geometry whose draft is verified by 3D BVH DFM."""
+    shell_mode = str(first_shell.params.get("draft_mode", "")).strip().lower()
+    if shell_mode in ("built_in", "sloped_geometry") or first_shell.params.get("sloped_geometry") is True:
+        return True, f"shell 声明 draft_mode='{shell_mode or 'sloped_geometry'}'"
+    for op in before:
+        op_mode = str(op.params.get("draft_mode", "")).strip().lower()
+        if op_mode in ("built_in", "sloped_geometry"):
+            return True, f"op[{op.index}] 声明 draft_mode='{op_mode}'"
+        if op.op in _FREEFORM_SLOPED_OPS:
+            return True, f"前置多截面曲面特征 '{op.op}' (op[{op.index}])"
+
+    primary_planes = {_op_plane(op) for op in before if op.op == "extrude"}
+    for op in before:
+        if op.op != "extrude_cut":
+            continue
+        prof = op.params.get("profile")
+        if isinstance(prof, dict) and str(prof.get("type", "")).lower() == "polygon" and isinstance(prof.get("points"), list):
+            cut_plane = _op_plane(op)
+            if (cut_plane not in primary_planes or cut_plane in ("XZ", "YZ")) and _polygon_has_sloped_edge(prof["points"]):
+                return True, f"侧平面斜切造型 '{op.label or op.op}' ({cut_plane})"
+    return False, ""
+
+
 def _analyze_history(
     existing_features: list[dict[str, Any]] | set[str] | None,
     existing_feature_history: list[dict[str, Any]] | None,
@@ -82,6 +154,10 @@ def _analyze_history(
         sig = f"{ftype} {fname}"
         if "draft" in sig:
             has_draft = True
+        else:
+            hist_da = _num(item, "draft_angle", "draft_deg")
+            if hist_da is not None and abs(hist_da) >= 0.5 - 1e-6:
+                has_draft = True
         if "round" in sig or "fillet" in sig:
             has_round = True
             rad = _num(item, "radius_mm", "radius", "size", "r_mm")
@@ -113,12 +189,22 @@ def check_plastic_process(
     for op in ops:
         if op.op == "draft":
             angle = _num(op.params, "angle_deg", "draft_deg", "angle")
-            if angle is not None and angle < min_draft:
+            if angle is not None and abs(angle) < min_draft:
                 warnings.append(
                     ProcessCheckFinding(
                         severity="warning", rule="min_draft_for_finish", op_index=op.index, op_label=op.label,
-                        message=f"拔模角 {angle:.2f}° 小于 '{surface_finish}' 建议下限 {min_draft:.1f}° ({material_profile})。",
+                        message=f"拔模角 {abs(angle):.2f}° 小于 '{surface_finish}' 建议下限 {min_draft:.1f}° ({material_profile})。",
                         fix_hint=f"建议提高拔模角至 >= {min_draft:.1f}°。",
+                    )
+                )
+        else:
+            built_ang = _built_in_draft_deg(op)
+            if built_ang is not None and built_ang < min_draft:
+                warnings.append(
+                    ProcessCheckFinding(
+                        severity="warning", rule="min_draft_for_finish", op_index=op.index, op_label=op.label,
+                        message=f"内置拔模角 {built_ang:.2f}° 小于 '{surface_finish}' 建议下限 {min_draft:.1f}° ({material_profile})。",
+                        fix_hint=f"建议提高 {op.op}.draft_angle 绝对值至 >= {min_draft:.1f}°。",
                     )
                 )
 
@@ -164,12 +250,25 @@ def check_plastic_process(
             )
 
     drafts_before = [op for op in before if op.op == "draft"]
-    if not drafts_before and not hist_draft:
-        raise CreoV2Error(
-            ErrorCode.VALIDATION_ERROR, f"塑料壳体工艺违禁：抽壳 (op[{first_idx}]) 前缺少定向外拔模 (draft)。",
-            stage="offline_compile", op_index=first_shell.index, op_label=first_shell.label, guide_topic="plastic_process",
-            fix_hint="路线 A：分型拆体->定向外拔模->外大圆角->开口抽壳；路线 B：双向外拔模->外大圆角->封闭抽壳->拆件。",
-        )
+    built_in_drafts = [op for op in before if _built_in_draft_deg(op) is not None]
+    has_sloped_geom, sloped_reason = _has_sloped_outer_geometry(before, first_shell)
+    if not drafts_before and not built_in_drafts and not hist_draft:
+        if has_sloped_geom:
+            warnings.append(
+                ProcessCheckFinding(
+                    severity="warning",
+                    rule="sloped_geometry_defer_to_dfm",
+                    op_index=first_shell.index,
+                    op_label=first_shell.label,
+                    message=f"检测到{sloped_reason}，已放行抽壳，请在完成后执行 creo_dfm 3D 面法向拔模与倒扣硬检。",
+                )
+            )
+        else:
+            raise CreoV2Error(
+                ErrorCode.VALIDATION_ERROR, f"塑料壳体工艺违禁：抽壳 (op[{first_idx}]) 前缺少定向外拔模 (draft)。",
+                stage="offline_compile", op_index=first_shell.index, op_label=first_shell.label, guide_topic="plastic_process",
+                fix_hint="路线 A：分型拆体->定向外拔模(draft 或主 extrude.draft_angle)->外大圆角->开口抽壳；路线 B：双向外拔模->外大圆角->封闭抽壳->拆件；多斜面壳体亦可标注 draft_mode='sloped_geometry' 后交 creo_dfm 实测。",
+            )
 
     if route == "route_b_closed_shell_then_split" and drafts_before:
         if not any(op.params.get("bidirectional") or op.params.get("split_draft") for op in drafts_before) and len(drafts_before) < 2 and not hist_draft:

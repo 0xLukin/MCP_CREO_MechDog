@@ -12,6 +12,7 @@
 #include <ProIntf3Dexport.h>
 #include <ProIntfimport.h>
 #include <ProQuilt.h>
+#include <ProSkeleton.h>
 
 #include <algorithm>
 #include <atomic>
@@ -206,8 +207,11 @@ std::set<ProMdl> snapshot_session_mdls() {
 
 // Erase ONLY models newly introduced into session after `before` snapshot (zero residue, never touches user models).
 void erase_newly_imported_mdls(const std::set<ProMdl> &before, ProMdl primary_imp) {
-    if (primary_imp && before.find(primary_imp) == before.end())
-        ProMdlErase(primary_imp);
+    bool primary_was_part = (primary_imp && get_mdl_type(primary_imp) == PRO_MDL_PART);
+    if (primary_imp && before.find(primary_imp) == before.end()) {
+        if (ProMdlErase(primary_imp) == PRO_TK_NO_ERROR && primary_was_part)
+            return; // Fast-path for single-part roundtrip: 0 extra ProSessionMdlList RPCs!
+    }
 
     // Multi-pass: erase assemblies top-down first (multiple passes for nested sub-assemblies), then parts.
     for (int pass = 0; pass < 4; ++pass) {
@@ -253,6 +257,43 @@ int count_part_open_quilts(ProMdl part_mdl) {
     return open_quilts;
 }
 
+// Detect Creo AAX skeleton models or empty reference skeleton parts (0 solid bodies & 0 open quilts).
+// Regular parts carrying solid volume are never misclassified even if their name contains "SKEL".
+bool is_reference_skeleton_part(ProMdl mdl,
+                                const std::set<std::string> *known_skel_upper = nullptr) {
+    if (!mdl || get_mdl_type(mdl) != PRO_MDL_PART)
+        return false;
+    ProBoolean is_skel = PRO_B_FALSE;
+    if (ProMdlIsSkeleton(mdl, &is_skel) == PRO_TK_NO_ERROR && is_skel == PRO_B_TRUE)
+        return true;
+
+    const std::string name_up = to_upper_ascii(get_mdl_name_utf8(mdl));
+    bool name_matches = false;
+    if (known_skel_upper && !known_skel_upper->empty()) {
+        if (known_skel_upper->find(name_up) != known_skel_upper->end()) {
+            name_matches = true;
+        } else {
+            // STEP/Parasolid re-import may suffix duplicate component names (e.g. SKEL_1).
+            for (const auto &sk : *known_skel_upper) {
+                if (!sk.empty() && name_up.size() > sk.size() &&
+                    name_up.compare(0, sk.size(), sk) == 0 && name_up[sk.size()] == '_') {
+                    name_matches = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!name_matches && name_up.find("SKEL") != std::string::npos)
+        name_matches = true;
+    if (!name_matches)
+        return false;
+
+    FastSummaryResult s = compute_fast_summary(mdl, nullptr, false, false);
+    if (s.active_bodies > 0 || s.volume_mm3 > 1e-6)
+        return false;
+    return count_part_open_quilts(mdl) == 0;
+}
+
 // Recursive inspection of part or assembly tree for volume & closed-solid / open-quilt verification.
 struct TreeVerifyStats {
     double total_volume_mm3 = 0.0;
@@ -261,13 +302,21 @@ struct TreeVerifyStats {
     int leaf_parts_checked = 0;
     bool all_closed = true;
     std::set<ProMdl> visited_parts_for_quilt;
+    std::set<std::string> skipped_skeletons_upper;
 };
 
-void inspect_solid_tree_for_verify(ProMdl mdl, TreeVerifyStats &stats, int depth = 0) {
+void inspect_solid_tree_for_verify(ProMdl mdl, TreeVerifyStats &stats, int depth = 0,
+                                   const std::set<std::string> *known_skel_upper = nullptr) {
     if (!mdl || depth > PRO_MAX_ASSEM_LEVEL)
         return;
     ProMdlType mt = get_mdl_type(mdl);
     if (mt == PRO_MDL_PART) {
+        if (is_reference_skeleton_part(mdl, known_skel_upper)) {
+            std::string up = to_upper_ascii(get_mdl_name_utf8(mdl));
+            if (!up.empty())
+                stats.skipped_skeletons_upper.insert(std::move(up));
+            return;
+        }
         FastSummaryResult s = compute_fast_summary(mdl, nullptr, false, false);
         stats.leaf_parts_checked++;
         stats.total_volume_mm3 += s.volume_mm3;
@@ -282,7 +331,8 @@ void inspect_solid_tree_for_verify(ProMdl mdl, TreeVerifyStats &stats, int depth
         struct VisitData {
             TreeVerifyStats *stats;
             int depth;
-        } vd{&stats, depth};
+            const std::set<std::string> *known_skel_upper;
+        } vd{&stats, depth, known_skel_upper};
         auto cb = [](ProFeature *f, ProError st, ProAppData d) -> ProError {
             if (st != PRO_TK_NO_ERROR || !f)
                 return PRO_TK_NO_ERROR;
@@ -296,7 +346,7 @@ void inspect_solid_tree_for_verify(ProMdl mdl, TreeVerifyStats &stats, int depth
             ProMdl child = nullptr;
             if (ProAsmcompMdlGet(&comp, &child) == PRO_TK_NO_ERROR && child) {
                 auto *v = static_cast<VisitData *>(d);
-                inspect_solid_tree_for_verify(child, *v->stats, v->depth + 1);
+                inspect_solid_tree_for_verify(child, *v->stats, v->depth + 1, v->known_skel_upper);
             }
             return PRO_TK_NO_ERROR;
         };
@@ -304,20 +354,16 @@ void inspect_solid_tree_for_verify(ProMdl mdl, TreeVerifyStats &stats, int depth
     }
 }
 
-double compute_reference_volume_mm3(ProMdl mdl) {
-    TreeVerifyStats st;
-    inspect_solid_tree_for_verify(mdl, st, 0);
-    if (st.total_volume_mm3 > 1e-6)
-        return st.total_volume_mm3;
-    return compute_fast_summary(mdl, nullptr, false, false).volume_mm3;
-}
-
 // Re-import exported STEP / Parasolid back into Creo, verify 100% closed solid, 0 open quilts, <0.1% vol err, and erase cleanly.
 J run_roundtrip_verify(ProMdl orig_mdl, const fs::path &exported_file, ProIntfImportType itype,
                        const std::string &fmt, std::vector<std::string> &warnings_out) {
     static std::atomic<int> rt_counter{0};
     const int seq = ++rt_counter;
-    const double orig_vol = compute_reference_volume_mm3(orig_mdl);
+    TreeVerifyStats orig_stats;
+    inspect_solid_tree_for_verify(orig_mdl, orig_stats, 0, nullptr);
+    double orig_vol = orig_stats.total_volume_mm3;
+    if (orig_vol <= 1e-6)
+        orig_vol = compute_fast_summary(orig_mdl, nullptr, false, false).volume_mm3;
 
     std::wstring imp_wname = L"_v2_rt_" + std::to_wstring(seq);
     detail_lic::safe_erase_name(imp_wname.c_str(), PRO_MDL_ASSEMBLY);
@@ -356,7 +402,7 @@ J run_roundtrip_verify(ProMdl orig_mdl, const fs::path &exported_file, ProIntfIm
     }
 
     TreeVerifyStats rt_stats;
-    inspect_solid_tree_for_verify(imp_mdl, rt_stats, 0);
+    inspect_solid_tree_for_verify(imp_mdl, rt_stats, 0, &orig_stats.skipped_skeletons_upper);
     double rt_vol = rt_stats.total_volume_mm3;
     if (rt_vol <= 1e-6)
         rt_vol = compute_fast_summary(imp_mdl, nullptr, false, false).volume_mm3;
@@ -395,6 +441,7 @@ struct UniqueModelEntry {
     ProMdlType type = PRO_MDL_PART;
     std::string name;       // original Creo name
     std::string key;        // UPPER(name) + "|" + ext
+    bool is_skeleton = false;
 };
 
 struct MissingCompEntry {
@@ -414,10 +461,17 @@ void collect_tree_unique_models(ProMdl mdl, std::vector<UniqueModelEntry> &out_m
     std::string key = to_upper_ascii(mname) + "|" + mdl_ext_str(mt);
     if (!seen_keys.insert(key).second)
         return;
-    out_models.push_back(UniqueModelEntry{mdl, mt, mname, key});
+    out_models.push_back(
+        UniqueModelEntry{mdl, mt, mname, key, is_reference_skeleton_part(mdl)});
 
     if (mt != PRO_MDL_ASSEMBLY)
         return;
+
+    // Ensure AAX assembly skeleton (if attached) is always archived into 01_Creo_Native.
+    ProMdl asm_skel = nullptr;
+    if (ProAsmSkeletonGet(static_cast<ProAssembly>(mdl), &asm_skel) == PRO_TK_NO_ERROR && asm_skel) {
+        collect_tree_unique_models(asm_skel, out_models, seen_keys, missing_out, depth + 1);
+    }
 
     struct WalkData {
         std::string parent_name;
@@ -467,11 +521,20 @@ struct BomPartAccum {
 };
 
 void collect_bom_leaf_parts(ProMdl mdl, std::vector<std::string> &order,
-                            std::map<std::string, BomPartAccum> &accum, int depth = 0) {
+                            std::map<std::string, BomPartAccum> &accum, int depth = 0,
+                            std::set<std::string> *skipped_skeletons_out = nullptr) {
     if (!mdl || depth > PRO_MAX_ASSEM_LEVEL)
         return;
     ProMdlType mt = get_mdl_type(mdl);
     if (mt == PRO_MDL_PART) {
+        if (is_reference_skeleton_part(mdl)) {
+            if (skipped_skeletons_out) {
+                std::string mname = get_mdl_name_utf8(mdl);
+                if (!mname.empty())
+                    skipped_skeletons_out->insert(std::move(mname));
+            }
+            return;
+        }
         std::string mname = get_mdl_name_utf8(mdl);
         std::string key = to_lower_ascii(mname);
         auto it = accum.find(key);
@@ -490,7 +553,8 @@ void collect_bom_leaf_parts(ProMdl mdl, std::vector<std::string> &order,
         std::vector<std::string> *order;
         std::map<std::string, BomPartAccum> *accum;
         int depth;
-    } bw{&order, &accum, depth};
+        std::set<std::string> *skipped_skeletons;
+    } bw{&order, &accum, depth, skipped_skeletons_out};
 
     auto cb = [](ProFeature *f, ProError st, ProAppData d) -> ProError {
         if (st != PRO_TK_NO_ERROR || !f)
@@ -505,7 +569,7 @@ void collect_bom_leaf_parts(ProMdl mdl, std::vector<std::string> &order,
         ProMdl child = nullptr;
         if (ProAsmcompMdlGet(&comp, &child) == PRO_TK_NO_ERROR && child) {
             auto *b = static_cast<BomWalk *>(d);
-            collect_bom_leaf_parts(child, *b->order, *b->accum, b->depth + 1);
+            collect_bom_leaf_parts(child, *b->order, *b->accum, b->depth + 1, b->skipped_skeletons);
         }
         return PRO_TK_NO_ERROR;
     };
@@ -705,6 +769,8 @@ void append_tess_tris_recursive(DaemonSessionState &session, ProMdl mdl, const d
         return;
     ProMdlType mt = get_mdl_type(mdl);
     if (mt == PRO_MDL_PART) {
+        if (is_reference_skeleton_part(mdl))
+            return;
         const double s = read_export_mm_scale(session, mdl);
         const double chord_native = std::max(1e-5, chord_mm / s);
         ProSurfaceTessellationData *tess = nullptr;
@@ -1130,12 +1196,31 @@ J handle_v2_factory_archive(JobContext &ctx, const J &req) {
     std::vector<std::string> exported_files;
     std::vector<std::string> warnings;
 
-    // 3. Collect unique leaf parts from BOM source assembly (single source of truth!).
+    // 3. Collect unique leaf parts from BOM source assembly (single source of truth!),
+    // automatically skipping pure reference AAX/fallback skeletons while recording them for native_audit.
     std::vector<std::string> bom_order;
     std::map<std::string, BomPartAccum> bom_accum;
-    collect_bom_leaf_parts(bom_mdl, bom_order, bom_accum, 0);
+    std::set<std::string> skeleton_models_set;
+    for (const auto &u : unique_models) {
+        if (u.is_skeleton && !u.name.empty())
+            skeleton_models_set.insert(u.name);
+    }
+    collect_bom_leaf_parts(bom_mdl, bom_order, bom_accum, 0, &skeleton_models_set);
+    J skeleton_models_json = J::array();
+    for (const auto &sk : skeleton_models_set)
+        skeleton_models_json.push_back(sk);
 
     // 4. 01_Creo_Native: compliance check (naming + 0.001mm abs accuracy + missing comps) & Purged .1 archive
+    // Cache per-model FastSummaryResult across native_audit + BOM extraction to eliminate redundant RPCs!
+    std::unordered_map<ProMdl, FastSummaryResult> summary_cache;
+    auto get_cached_summary = [&](ProMdl m) -> const FastSummaryResult & {
+        auto it = summary_cache.find(m);
+        if (it != summary_cache.end())
+            return it->second;
+        return summary_cache.emplace(m, compute_fast_summary(m, &ctx.session, false, true))
+            .first->second;
+    };
+
     J native_archive_json = J::object();
     std::map<std::string, std::string> archived_rel_by_key; // lower(name) -> "01_Creo_Native/foo.prt.1"
     if (do_native) {
@@ -1162,23 +1247,28 @@ J handle_v2_factory_archive(JobContext &ctx, const J &req) {
                                          {"reason", nreason}});
             }
             if (u.type == PRO_MDL_PART || u.type == PRO_MDL_ASSEMBLY) {
-                FastSummaryResult fsr = compute_fast_summary(u.mdl, &ctx.session, false, true);
+                FastSummaryResult fsr = get_cached_summary(u.mdl);
                 bool ok_acc = (fsr.accuracy_type == "absolute") &&
                               (std::fabs(fsr.accuracy_mm - target_acc_mm) <= 1e-5);
                 if (!ok_acc && auto_fix_acc) {
                     if (apply_absolute_accuracy_mm(ctx.session, u.mdl, target_acc_mm) ==
                         PRO_TK_NO_ERROR) {
                         acc_fixed.push_back(u.name);
-                        fsr = compute_fast_summary(u.mdl, &ctx.session, false, true);
+                        summary_cache.erase(u.mdl);
+                        fsr = get_cached_summary(u.mdl);
                         ok_acc = (fsr.accuracy_type == "absolute") &&
                                  (std::fabs(fsr.accuracy_mm - target_acc_mm) <= 1e-5);
                     }
                 }
                 if (!ok_acc) {
-                    acc_issues.push_back({{"model_name", u.name},
-                                          {"model_type", mdl_type_str(u.type)},
-                                          {"accuracy_type", fsr.accuracy_type},
-                                          {"accuracy_mm", round4(fsr.accuracy_mm)}});
+                    if (u.is_skeleton) {
+                        warnings.push_back("skeleton_accuracy_mismatch:" + u.name);
+                    } else {
+                        acc_issues.push_back({{"model_name", u.name},
+                                              {"model_type", mdl_type_str(u.type)},
+                                              {"accuracy_type", fsr.accuracy_type},
+                                              {"accuracy_mm", round4(fsr.accuracy_mm)}});
+                    }
                 }
             }
         }
@@ -1309,6 +1399,7 @@ J handle_v2_factory_archive(JobContext &ctx, const J &req) {
             {"purged_versions_removed", purged_removed},
             {"unique_models_count", static_cast<int>(unique_models.size())},
             {"missing_components", std::move(missing_json)},
+            {"skeleton_models", skeleton_models_json},
             {"accuracy_target_mm", target_acc_mm},
             {"accuracy_auto_fixed", std::move(acc_fixed)},
             {"accuracy_ok", accuracy_ok},
@@ -1466,7 +1557,7 @@ J handle_v2_factory_archive(JobContext &ctx, const J &req) {
 
     for (const auto &k : bom_order) {
         const auto &acc = bom_accum[k];
-        FastSummaryResult s = compute_fast_summary(acc.mdl, &ctx.session, false, true);
+        const FastSummaryResult &s = get_cached_summary(acc.mdl);
         std::string nreason;
         bool naming_ok = is_compliant_model_name(acc.name, nreason);
         bool acc_ok = (s.accuracy_type == "absolute") &&
@@ -1518,6 +1609,7 @@ J handle_v2_factory_archive(JobContext &ctx, const J &req) {
         {"target_model_name", target_name},
         {"target_model_type", mdl_type_str(target_type)},
         {"output_dir", utf8(out_root.wstring())},
+        {"skeleton_models", std::move(skeleton_models_json)},
         {"native_archive", std::move(native_archive_json)},
         {"universal_cad", std::move(universal_json)},
         {"sla_stl", std::move(sla_json)},
@@ -1808,6 +1900,12 @@ J v2_dispatch_request(DaemonSessionState &session, const J &req) {
             return handle_v2_export(ctx, req);
         if (ctx.cmd == "v2_import")
             return handle_v2_import(ctx, req);
+        if (ctx.cmd == "v2_batch_exec")
+            return handle_v2_batch_exec(ctx, req);
+        if (ctx.cmd == "v2_batch_dfm")
+            return handle_v2_batch_dfm(ctx, req);
+        if (ctx.cmd == "v2_batch_inspect")
+            return handle_v2_batch_inspect(ctx, req);
         if (ctx.cmd == "v2_factory_archive")
             return handle_v2_factory_archive(ctx, req);
         if (ctx.cmd == "v2_probe_licenses")

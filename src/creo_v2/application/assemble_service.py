@@ -7,6 +7,7 @@ import math
 import threading
 import time
 from collections import defaultdict
+from pathlib import Path
 from typing import Any
 
 from creo_v2.application.job_manager import (
@@ -24,6 +25,7 @@ from creo_v2.application.tx_common import (
     request_digest,
     rollback_or_escalate,
 )
+from creo_v2.compiler import preflight_assembly_interferences
 from creo_v2.domain.dfm_rules import INTENT_INTERFERENCE_MAX_MM3, MOVING_JOINT_MIN_CLEARANCE_MM
 from creo_v2.domain.errors import CreoV2Error, ErrorCode, RollbackStatus
 from creo_v2.domain.models import ModelRef
@@ -41,6 +43,7 @@ from creo_v2.ports.media import ProgressCallback
 from creo_v2.ports.workspace_store import ModelIndexEntry, WorkspaceStorePort
 
 CORE_ASM_ACTIONS = frozenset({"place", "remove", "snapshot"})
+PRE_CORE_EXT_ACTIONS = frozenset({"create_skeleton", "skeleton_create"})
 EXT_ASM_ACTIONS = frozenset(
     {
         "create_skeleton",
@@ -493,6 +496,7 @@ class AssembleService:
         check_interference: bool = True, interference_allowlist: list[dict[str, Any]] | None = None,
         verify_mating_pairs: list[str] | None = None, kinematic_sweep: dict[str, Any] | None = None,
         transform_sequence: dict[str, Any] | None = None,
+        preflight: dict[str, Any] | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         started = time.monotonic()
@@ -503,6 +507,56 @@ class AssembleService:
                 pass
         ref = ModelRef.parse(target, default_type="assembly")
         act_list = list(actions or [])
+
+        if isinstance(preflight, dict) and isinstance(preflight.get("instances"), list):
+            allow_pairs: list[list[str]] = []
+            raw_pf_allow = preflight.get("allowlist") or interference_allowlist or []
+            for al in raw_pf_allow:
+                if isinstance(al, dict) and isinstance(al.get("pair"), (list, tuple)) and len(al["pair"]) == 2:
+                    allow_pairs.append([str(al["pair"][0]), str(al["pair"][1])])
+                elif isinstance(al, (list, tuple)) and len(al) == 2:
+                    allow_pairs.append([str(al[0]), str(al[1])])
+            pf_rep = preflight_assembly_interferences(
+                preflight["instances"],
+                clearance_min_mm=float(preflight.get("clearance_min_mm", 0.05)),
+                allowlist=allow_pairs or None,
+                max_pairs=int(preflight.get("max_pairs", 200)),
+            )
+            pf_dict = pf_rep.model_dump(mode="json")
+            rpath = self._store.save_report(f"asm_preflight_{ref.model_name}", {"target": ref.ref, **pf_dict})
+            try:
+                rel_pf = rpath.resolve().relative_to(self._store.root_dir().resolve()).as_posix()
+            except ValueError:
+                rel_pf = str(rpath)
+            preflight_only = bool(preflight.get("dry_run", False)) or (
+                not act_list and not create and kinematic_sweep is None and transform_sequence is None
+            )
+            if preflight_only:
+                pf_payload: dict[str, Any] = {
+                    "ok": pf_rep.ok,
+                    "preflight_only": True,
+                    "model": {"ref": ref.ref},
+                    "instances": pf_rep.instance_count,
+                    "collisions_count": len(pf_rep.collisions),
+                    "low_clearances_count": len(pf_rep.low_clearances),
+                    "suggested_shifts": dict(list(pf_rep.suggested_shifts.items())[:8]),
+                    "clearance_pockets": len(pf_rep.clearance_pocket_suggestions),
+                    "report_path": rel_pf,
+                    "elapsed_ms": pf_rep.elapsed_ms,
+                }
+                while _json_bytes(pf_payload) > MAX_ASM_ENVELOPE_BYTES and pf_payload["suggested_shifts"]:
+                    last_k = next(reversed(pf_payload["suggested_shifts"]))
+                    pf_payload["suggested_shifts"].pop(last_k, None)
+                return pf_payload
+            if bool(preflight.get("block_on_collision", False)) and not pf_rep.ok:
+                raise CreoV2Error(
+                    ErrorCode.VALIDATION_ERROR,
+                    f"Offline 3D assembly preflight blocked {len(pf_rep.collisions)} collision(s) before Creo execution.",
+                    stage="assembly_preflight",
+                    fix_hint="Apply suggested_shifts from preflight report before re-running creo_assemble.",
+                    details={"collisions": len(pf_rep.collisions), "suggested_shifts": dict(list(pf_rep.suggested_shifts.items())[:4]), "report_path": rel_pf},
+                )
+
         if kinematic_sweep is not None:
             _validate_kinematic_sweep(kinematic_sweep)
         if transform_sequence is not None:
@@ -554,6 +608,45 @@ class AssembleService:
             progress_cb=progress_cb,
         )
 
+    def _resolve_workspace_path(self, raw_path: str, *, field_name: str = "path") -> Path:
+        """Resolve relative paths against workspace_root and block traversal/UNC escapes."""
+        cleaned = raw_path.strip()
+        if not cleaned or cleaned.startswith("\\\\") or cleaned.startswith("//"):
+            raise CreoV2Error(
+                ErrorCode.VALIDATION_ERROR,
+                f"Invalid or unsafe {field_name}: {raw_path!r}",
+                stage="validate_path",
+            )
+        p = Path(cleaned)
+        if ".." in p.parts:
+            raise CreoV2Error(
+                ErrorCode.VALIDATION_ERROR,
+                f"Path traversal ('..') is forbidden in {field_name}: {raw_path!r}",
+                stage="validate_path",
+            )
+        if p.is_absolute():
+            return p.resolve()
+        ws_root = self._store.root_dir().resolve()
+        candidate = (ws_root / p).resolve()
+        try:
+            candidate.relative_to(ws_root)
+        except ValueError as exc:
+            raise CreoV2Error(
+                ErrorCode.VALIDATION_ERROR,
+                f"{field_name} escapes workspace root: {raw_path!r}",
+                stage="validate_path",
+            ) from exc
+        return candidate
+
+    def _resolve_ext_work_dir(self, act: dict[str, Any], default_dir: Path) -> str:
+        raw_wd = act.get("work_dir")
+        if isinstance(raw_wd, str) and raw_wd.strip():
+            wd = self._resolve_workspace_path(raw_wd, field_name="work_dir")
+            wd.mkdir(parents=True, exist_ok=True)
+            return str(wd)
+        default_dir.mkdir(parents=True, exist_ok=True)
+        return str(default_dir)
+
     def _dispatch_ext_actions(
         self,
         *,
@@ -563,7 +656,9 @@ class AssembleService:
         report: ProgressCallback,
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, list[dict[str, Any]]]:
         """Dispatch Phase 2/3 skeleton, simprep, famtable, exploded_view, and transform_sequence actions."""
-        wdir = str(self._store.root_dir())
+        asm_abs = self._store.resolve_model_path(ref)
+        asm_dir = asm_abs.parent
+        asm_target = ModelRef.parse(str(asm_abs), default_type="assembly")
         ext_summaries: list[dict[str, Any]] = []
         seq_summary: dict[str, Any] | None = None
         full_details: list[dict[str, Any]] = []
@@ -572,15 +667,21 @@ class AssembleService:
             kind = str(act.get("action"))
             report(f"ext_{kind}", min(0.90, 0.55 + 0.30 * ((idx + 1) / max(1, len(ext_actions)))))
             if kind in ("create_skeleton", "skeleton_create"):
+                skel_wdir = self._resolve_ext_work_dir(act, asm_dir)
+                tmpl_path = (
+                    str(self._resolve_workspace_path(str(act["template_path"]), field_name="template_path"))
+                    if act.get("template_path")
+                    else None
+                )
                 res_sk = self._engine.skeleton_create(
-                    ref,
+                    asm_target,
                     skeleton_name=str(act["skeleton_name"]) if act.get("skeleton_name") else None,
                     datums=act.get("datums"),
                     parameters=act.get("parameters"),
-                    template_path=str(act["template_path"]) if act.get("template_path") else None,
+                    template_path=tmpl_path,
                     overwrite=bool(act.get("overwrite", False)),
                     save=bool(act.get("save", True)),
-                    work_dir=wdir,
+                    work_dir=skel_wdir,
                 )
                 ext_summaries.append({
                     "action": "create_skeleton", "skeleton": res_sk.skeleton_model,
@@ -589,9 +690,12 @@ class AssembleService:
                 full_details.append(res_sk.model_dump(mode="json"))
             elif kind == "publish_geom":
                 src_ref = ModelRef.parse(str(act.get("target") or act.get("source") or ref.ref), default_type="part")
+                src_abs = self._store.resolve_model_path(src_ref)
+                pg_wdir = self._resolve_ext_work_dir(act, src_abs.parent)
                 res_pg = self._engine.publish_geom(
-                    src_ref, name=str(act.get("name", "PUB_GEOM_1")),
-                    refs=act.get("refs") or [], save=bool(act.get("save", True)), work_dir=wdir,
+                    ModelRef.parse(str(src_abs), default_type=src_ref.model_type),
+                    name=str(act.get("name", "PUB_GEOM_1")),
+                    refs=act.get("refs") or [], save=bool(act.get("save", True)), work_dir=pg_wdir,
                 )
                 ext_summaries.append({
                     "action": "publish_geom", "target": src_ref.ref,
@@ -600,17 +704,32 @@ class AssembleService:
                 full_details.append(res_pg.model_dump(mode="json"))
             elif kind == "copy_geom":
                 dst_ref = ModelRef.parse(str(act.get("target") or ref.ref), default_type="part")
+                dst_abs = self._store.resolve_model_path(dst_ref)
+                cg_wdir = self._resolve_ext_work_dir(act, dst_abs.parent)
+                src_raw = str(act["source"])
+                src_parsed = ModelRef.parse(src_raw, default_type="part")
+                if src_parsed.is_path:
+                    src_resolved = str(self._store.resolve_model_path(src_parsed))
+                else:
+                    cand_in_asm = asm_dir / src_parsed.filename
+                    src_resolved = str(cand_in_asm) if cand_in_asm.is_file() else src_raw
+                asm_raw = act.get("assembly")
+                asm_resolved = (
+                    str(self._store.resolve_model_path(ModelRef.parse(str(asm_raw), default_type="assembly")))
+                    if asm_raw
+                    else str(asm_abs)
+                )
                 res_cg = self._engine.copy_geom(
-                    dst_ref,
-                    source=str(act["source"]),
-                    assembly=str(act.get("assembly") or ref.ref),
+                    ModelRef.parse(str(dst_abs), default_type=dst_ref.model_type),
+                    source=src_resolved,
+                    assembly=asm_resolved,
                     publish_geom=str(act["publish_geom"]) if act.get("publish_geom") else None,
                     refs=act.get("refs"),
                     name=str(act.get("name", "COPY_GEOM_1")),
                     dependency=str(act.get("dependency", "automatic")),
                     enforce_skeleton_dag=bool(act.get("enforce_skeleton_dag", True)),
                     save=bool(act.get("save", True)),
-                    work_dir=wdir,
+                    work_dir=cg_wdir,
                 )
                 ext_summaries.append({
                     "action": "copy_geom", "target": dst_ref.ref,
@@ -618,8 +737,9 @@ class AssembleService:
                 })
                 full_details.append(res_cg.model_dump(mode="json"))
             elif kind == "simprep":
+                sr_wdir = self._resolve_ext_work_dir(act, asm_dir)
                 res_sr = self._engine.simprep(
-                    ref,
+                    asm_target,
                     action=str(act.get("op") or act.get("simprep_action") or "list"),
                     name=str(act["name"]) if act.get("name") else None,
                     default_rule=str(act.get("default_rule", "include")),
@@ -630,7 +750,7 @@ class AssembleService:
                     master_parts=act.get("master_parts"),
                     activate=bool(act.get("activate", False)),
                     save=bool(act.get("save", True)),
-                    work_dir=wdir,
+                    work_dir=sr_wdir,
                 )
                 ext_summaries.append({
                     "action": "simprep", "op": res_sr.action,
@@ -639,15 +759,22 @@ class AssembleService:
                 full_details.append(res_sr.model_dump(mode="json"))
             elif kind == "famtable":
                 ft_ref = ModelRef.parse(str(act.get("target") or ref.ref))
+                ft_abs = self._store.resolve_model_path(ft_ref)
+                ft_wdir = self._resolve_ext_work_dir(act, ft_abs.parent)
+                ft_out_dir: str | None = None
+                if act.get("output_dir"):
+                    ft_out_p = self._resolve_workspace_path(str(act["output_dir"]), field_name="output_dir")
+                    ft_out_p.mkdir(parents=True, exist_ok=True)
+                    ft_out_dir = str(ft_out_p)
                 res_ft = self._engine.famtable(
-                    ft_ref,
+                    ModelRef.parse(str(ft_abs), default_type=ft_ref.model_type),
                     action=str(act.get("op") or act.get("famtable_action") or "list"),
                     instance_name=str(act["instance_name"]) if act.get("instance_name") else None,
                     values=act.get("values"),
-                    output_dir=str(act["output_dir"]) if act.get("output_dir") else None,
+                    output_dir=ft_out_dir,
                     save_instance=bool(act.get("save_instance", False)),
                     save=bool(act.get("save", True)),
-                    work_dir=wdir,
+                    work_dir=ft_wdir,
                 )
                 ext_summaries.append({
                     "action": "famtable", "op": res_ft.action,
@@ -655,18 +782,24 @@ class AssembleService:
                 })
                 full_details.append(res_ft.model_dump(mode="json"))
             elif kind == "exploded_view":
+                ex_wdir = self._resolve_ext_work_dir(act, asm_dir)
+                ex_out_dir: str | None = None
+                if act.get("output_dir"):
+                    ex_out_p = self._resolve_workspace_path(str(act["output_dir"]), field_name="output_dir")
+                    ex_out_p.mkdir(parents=True, exist_ok=True)
+                    ex_out_dir = str(ex_out_p)
                 res_ex = self._engine.exploded_view(
-                    ref,
+                    asm_target,
                     action=str(act.get("op") or act.get("explode_action") or "render"),
                     state_name=str(act.get("state_name", "EXPLODED_V2")),
                     explode_factor=float(act.get("explode_factor", 1.5)),
                     axis_bias=act.get("axis_bias"),
                     custom_offsets=act.get("custom_offsets"),
-                    output_dir=str(act["output_dir"]) if act.get("output_dir") else None,
+                    output_dir=ex_out_dir,
                     view=str(act.get("view", "iso")),
                     views=act.get("views"),
                     save=bool(act.get("save", True)),
-                    work_dir=wdir,
+                    work_dir=ex_wdir,
                 )
                 ext_summaries.append({
                     "action": "exploded_view", "state": res_ex.state_name,
@@ -675,15 +808,30 @@ class AssembleService:
                 })
                 full_details.append(res_ex.model_dump(mode="json"))
             elif kind == "transform_sequence":
+                ts_wdir = self._resolve_ext_work_dir(act, asm_dir)
+                raw_stl = act.get("swept_envelope_stl")
+                resolved_stl: dict[str, Any] | str | None = None
+                if isinstance(raw_stl, str) and raw_stl.strip():
+                    stl_p = self._resolve_workspace_path(raw_stl, field_name="swept_envelope_stl")
+                    stl_p.parent.mkdir(parents=True, exist_ok=True)
+                    resolved_stl = str(stl_p)
+                elif isinstance(raw_stl, dict):
+                    stl_cfg = dict(raw_stl)
+                    for pkey in ("output_path", "path"):
+                        if isinstance(stl_cfg.get(pkey), str) and stl_cfg[pkey].strip():
+                            stl_p = self._resolve_workspace_path(str(stl_cfg[pkey]), field_name=pkey)
+                            stl_p.parent.mkdir(parents=True, exist_ok=True)
+                            stl_cfg[pkey] = str(stl_p)
+                    resolved_stl = stl_cfg
                 res_ts = self._engine.transform_sequence(
-                    ref,
+                    asm_target,
                     stages=list(act.get("stages") or []),
                     interference_allowlist=act.get("interference_allowlist") or allowlist,
                     compute_clearance=bool(act.get("compute_clearance", True)),
                     stop_on_first_collision=bool(act.get("stop_on_first_collision", False)),
                     restore_initial=bool(act.get("restore_initial", True)),
-                    swept_envelope_stl=act.get("swept_envelope_stl"),
-                    work_dir=wdir,
+                    swept_envelope_stl=resolved_stl,
+                    work_dir=ts_wdir,
                     timeout_s=self._native_timeout_s,
                 )
                 pockets = _suggest_clearance_pockets(res_ts)
@@ -711,6 +859,16 @@ class AssembleService:
                 })
         return ext_summaries, seq_summary, full_details
 
+    def _refresh_assembly_state_hash(self, ref: ModelRef, fallback_hash: str) -> str:
+        """Re-inspect assembly after mutating ext_actions so index/receipt never commit stale hash."""
+        try:
+            insp = self._engine.inspect(ref, level="summary")
+            if insp.model.state_hash:
+                return insp.model.state_hash
+        except Exception:
+            pass
+        return fallback_hash
+
     def _run_extension_only(
         self,
         *,
@@ -726,15 +884,27 @@ class AssembleService:
         ext_summaries, seq_summary, full_details = self._dispatch_ext_actions(
             ref=ref, ext_actions=ext_actions, allowlist=allowlist, report=report,
         )
+        mutating_kinds = {"create_skeleton", "skeleton_create", "simprep", "famtable", "exploded_view"}
+        refreshed_hash: str | None = None
+        if any(str(a.get("action")) in mutating_kinds and bool(a.get("save", True)) for a in ext_actions):
+            existing = self._store.get_model_entry(ref)
+            if existing.revision > 0:
+                latest_hash = self._refresh_assembly_state_hash(ref, existing.state_hash)
+                if latest_hash and latest_hash != existing.state_hash:
+                    self._store.save_model_entry(ref, existing.model_copy(update={"state_hash": latest_hash}))
+                refreshed_hash = latest_hash
         rpath = self._store.save_report(f"asm_ext_{ref.model_name}", {"target": ref.ref, "details": full_details})
         try:
             rel_rp = rpath.resolve().relative_to(self._store.root_dir().resolve()).as_posix()
         except ValueError:
             rel_rp = str(rpath)
 
+        model_info: dict[str, Any] = {"ref": ref.ref}
+        if refreshed_hash:
+            model_info["state_hash"] = refreshed_hash
         payload: dict[str, Any] = {
             "ok": True,
-            "model": {"ref": ref.ref},
+            "model": model_info,
             "extensions": ext_summaries[:4],
             "report_path": rel_rp,
             "elapsed_ms": int((time.monotonic() - started) * 1000),
@@ -761,106 +931,153 @@ class AssembleService:
         report("checkpoint", 0.30)
         cp, locked = acquire_write_lock_and_checkpoint(ref=ref, entry=entry, owner="creo_assemble", store=self._store)
         try:
-            report("native_assemble", 0.50)
-            res = self._engine.assemble(
-                ref, create=create, actions=actions, check_interference=check_interference,
-                compute_clearance=check_interference or bool(verify_mating_pairs),
-                interference_allowlist=allowlist, kinematic_sweep=kinematic_sweep,
-                work_dir=str(self._store.root_dir()), timeout_s=self._native_timeout_s,
+            pre_ext_actions = [a for a in ext_actions if a.get("action") in PRE_CORE_EXT_ACTIONS]
+            post_ext_actions = [a for a in ext_actions if a.get("action") not in PRE_CORE_EXT_ACTIONS]
+
+            ext_summaries: list[dict[str, Any]] = []
+            seq_summary: dict[str, Any] | None = None
+            ext_full: list[dict[str, Any]] = []
+            wdir = str(self._store.root_dir())
+
+            if pre_ext_actions and (actions or kinematic_sweep is not None):
+                # Top-Down order (IT-029): create empty assembly (if create=True) -> create_skeleton FIRST -> place components.
+                if create:
+                    report("creating_empty_assembly", 0.36)
+                    self._engine.assemble(
+                        ref, create=True, actions=[], check_interference=False,
+                        compute_clearance=False, work_dir=wdir, timeout_s=self._native_timeout_s,
+                    )
+                report("creating_skeleton_first", 0.44)
+                pre_sum, _, pre_full = self._dispatch_ext_actions(
+                    ref=ref, ext_actions=pre_ext_actions, allowlist=allowlist, report=report,
+                )
+                ext_summaries.extend(pre_sum)
+                ext_full.extend(pre_full)
+                report("native_assemble", 0.56)
+                res = self._engine.assemble(
+                    ref, create=False, actions=actions, check_interference=check_interference,
+                    compute_clearance=check_interference or bool(verify_mating_pairs),
+                    interference_allowlist=allowlist, kinematic_sweep=kinematic_sweep,
+                    work_dir=wdir, timeout_s=self._native_timeout_s,
+                )
+                remaining_ext = post_ext_actions
+            else:
+                report("native_assemble", 0.50)
+                res = self._engine.assemble(
+                    ref, create=create, actions=actions, check_interference=check_interference,
+                    compute_clearance=check_interference or bool(verify_mating_pairs),
+                    interference_allowlist=allowlist, kinematic_sweep=kinematic_sweep,
+                    work_dir=wdir, timeout_s=self._native_timeout_s,
+                )
+                remaining_ext = [*pre_ext_actions, *post_ext_actions]
+
+            report("verifying_interference", 0.82)
+            verdict, failed_cnt, intent_cnt, all_intf_rows = _evaluate_interference_matrix(res.interference, allowlist)
+            min_clr = min((c.clearance_mm for c in res.clearances), default=None)
+
+            new_rev = entry.revision + 1
+            compact: dict[str, Any] = {
+                "ok": True,
+                "model": {"ref": ref.ref, "revision": new_rev, "state_hash": res.model.state_hash},
+                "summary": res.summary.to_compact_dict(),
+                "changes": {"placed": [], "removed": []},
+                "components_count": len(res.components),
+                "bom_items": len(res.bom_summary),
+                "interference": {"verdict": verdict, "failed": failed_cnt, "intent": intent_cnt, "items": []},
+                "verified": {"saved_reloaded": res.saved_reloaded},
+                "elapsed_ms": res.elapsed_ms or int((time.monotonic() - started) * 1000),
+            }
+            if min_clr is not None:
+                compact["min_clearance_mm"] = round(min_clr, 4)
+
+            all_mp_checks: list[dict[str, Any]] | None = None
+            if verify_mating_pairs:
+                skel = self._store.load_skeleton()
+                mp_verdict, all_mp_checks = _verify_mating_pairs(
+                    verify_mating_pairs, skel.mating_pairs, res.components, res.interference.items, res.clearances, allowlist
+                )
+                compact["mating_pairs"] = {"verdict": mp_verdict, "checks": []}
+            if res.kinematic_sweep is not None:
+                ks = res.kinematic_sweep
+                ks_summary: dict[str, Any] = {
+                    "instance": ks.instance_name, "type": ks.joint_type, "unit": ks.unit,
+                    "steps": ks.steps_evaluated, "verdict": ks.verdict,
+                    "min_clearance_mm": ks.min_clearance_mm,
+                }
+                if ks.first_collision_value is not None:
+                    ks_summary["first_collision_at"] = ks.first_collision_value
+                    ks_summary["first_collision_pair"] = ks.first_collision_pair
+                    ks_summary["first_collision_vol_mm3"] = ks.first_collision_volume_mm3
+                if ks.restored_value is not None:
+                    ks_summary["restored_to"] = ks.restored_value
+                compact["kinematic_sweep"] = ks_summary
+
+            final_state_hash = res.model.state_hash
+            if remaining_ext:
+                post_sum, seq_summary, post_full = self._dispatch_ext_actions(
+                    ref=ref, ext_actions=remaining_ext, allowlist=allowlist, report=report,
+                )
+                ext_summaries.extend(post_sum)
+                ext_full.extend(post_full)
+                final_state_hash = self._refresh_assembly_state_hash(ref, res.model.state_hash)
+                compact["model"]["state_hash"] = final_state_hash
+
+            compact, was_truncated = _fit_assemble_envelope(
+                compact, all_intf_rows, all_mp_checks, res.placed, res.removed, res.snapshots
             )
+            if seq_summary is not None:
+                compact["transform_sequence"] = {
+                    k: v for k, v in seq_summary.items() if k != "clearance_pocket_suggestions"
+                }
+                if _json_bytes(compact) > MAX_ASM_ENVELOPE_BYTES:
+                    compact.pop("transform_sequence", None)
+                    was_truncated = True
+            if ext_summaries:
+                compact["extensions_count"] = len(ext_summaries)
+            if was_truncated or failed_cnt > 0 or ext_full:
+                full_report: dict[str, Any] = {
+                    "target": ref.ref,
+                    "revision": new_rev,
+                    "components_count": len(res.components),
+                    "interference": {"verdict": verdict, "failed": failed_cnt, "intent": intent_cnt, "items": all_intf_rows},
+                    "clearances": [c.model_dump() for c in res.clearances],
+                    "mating_pairs": all_mp_checks or [],
+                    "placed": res.placed,
+                    "removed": res.removed,
+                    "snapshots": res.snapshots,
+                    "extensions": ext_full,
+                }
+                rpath = self._store.save_report(f"asm_{ref.model_name}_r{new_rev}", full_report)
+                try:
+                    rel_rp = rpath.resolve().relative_to(self._store.root_dir().resolve()).as_posix()
+                except ValueError:
+                    rel_rp = str(rpath)
+                compact["report_path"] = rel_rp
+                if was_truncated:
+                    compact["truncated"] = True
+
+            commit_entry(ref=ref, prev=entry, new_rev=new_rev, state_hash=final_state_hash, cp=cp, idempotency_key=idempotency_key, req_sha=request_sha256, receipt=compact, store=self._store)
+            return compact
         except CreoV2Error as exc:
             if exc.error.code in (ErrorCode.UNKNOWN_OUTCOME, ErrorCode.DAEMON_UNAVAILABLE):
                 escalate_unknown_outcome(ref=ref, entry=locked, cp=cp, owner="creo_assemble", reason=exc.error.message, store=self._store)
                 raise CreoV2Error(
                     ErrorCode.UNKNOWN_OUTCOME, exc.error.message, stage=exc.error.stage,
+                    op_index=exc.error.op_index, op_label=exc.error.op_label,
                     rollback=RollbackStatus(attempted=False, succeeded=False, model_unchanged=False, current_revision=entry.revision),
                     guide_topic="error_recovery",
                 ) from exc
             rb = rollback_or_escalate(ref=ref, original=entry, locked=locked, cp=cp, create=create, owner="creo_assemble", cause=exc, engine=self._engine, store=self._store)
-            raise CreoV2Error(exc.error.code, exc.error.message, stage=exc.error.stage, rollback=rb, fix_hint=exc.error.fix_hint) from exc
-
-        report("verifying_interference", 0.82)
-        verdict, failed_cnt, intent_cnt, all_intf_rows = _evaluate_interference_matrix(res.interference, allowlist)
-        min_clr = min((c.clearance_mm for c in res.clearances), default=None)
-
-        new_rev = entry.revision + 1
-        compact: dict[str, Any] = {
-            "ok": True,
-            "model": {"ref": ref.ref, "revision": new_rev, "state_hash": res.model.state_hash},
-            "summary": res.summary.to_compact_dict(),
-            "changes": {"placed": [], "removed": []},
-            "components_count": len(res.components),
-            "bom_items": len(res.bom_summary),
-            "interference": {"verdict": verdict, "failed": failed_cnt, "intent": intent_cnt, "items": []},
-            "verified": {"saved_reloaded": res.saved_reloaded},
-            "elapsed_ms": res.elapsed_ms or int((time.monotonic() - started) * 1000),
-        }
-        if min_clr is not None:
-            compact["min_clearance_mm"] = round(min_clr, 4)
-
-        all_mp_checks: list[dict[str, Any]] | None = None
-        if verify_mating_pairs:
-            skel = self._store.load_skeleton()
-            mp_verdict, all_mp_checks = _verify_mating_pairs(
-                verify_mating_pairs, skel.mating_pairs, res.components, res.interference.items, res.clearances, allowlist
-            )
-            compact["mating_pairs"] = {"verdict": mp_verdict, "checks": []}
-        if res.kinematic_sweep is not None:
-            ks = res.kinematic_sweep
-            ks_summary: dict[str, Any] = {
-                "instance": ks.instance_name, "type": ks.joint_type, "unit": ks.unit,
-                "steps": ks.steps_evaluated, "verdict": ks.verdict,
-                "min_clearance_mm": ks.min_clearance_mm,
-            }
-            if ks.first_collision_value is not None:
-                ks_summary["first_collision_at"] = ks.first_collision_value
-                ks_summary["first_collision_pair"] = ks.first_collision_pair
-                ks_summary["first_collision_vol_mm3"] = ks.first_collision_volume_mm3
-            if ks.restored_value is not None:
-                ks_summary["restored_to"] = ks.restored_value
-            compact["kinematic_sweep"] = ks_summary
-
-        ext_summaries: list[dict[str, Any]] = []
-        seq_summary: dict[str, Any] | None = None
-        ext_full: list[dict[str, Any]] = []
-        if ext_actions:
-            ext_summaries, seq_summary, ext_full = self._dispatch_ext_actions(
-                ref=ref, ext_actions=ext_actions, allowlist=allowlist, report=report,
-            )
-
-        compact, was_truncated = _fit_assemble_envelope(
-            compact, all_intf_rows, all_mp_checks, res.placed, res.removed, res.snapshots
-        )
-        if seq_summary is not None:
-            compact["transform_sequence"] = {
-                k: v for k, v in seq_summary.items() if k != "clearance_pocket_suggestions"
-            }
-            if _json_bytes(compact) > MAX_ASM_ENVELOPE_BYTES:
-                compact.pop("transform_sequence", None)
-                was_truncated = True
-        if ext_summaries:
-            compact["extensions_count"] = len(ext_summaries)
-        if was_truncated or failed_cnt > 0 or ext_full:
-            full_report: dict[str, Any] = {
-                "target": ref.ref,
-                "revision": new_rev,
-                "components_count": len(res.components),
-                "interference": {"verdict": verdict, "failed": failed_cnt, "intent": intent_cnt, "items": all_intf_rows},
-                "clearances": [c.model_dump() for c in res.clearances],
-                "mating_pairs": all_mp_checks or [],
-                "placed": res.placed,
-                "removed": res.removed,
-                "snapshots": res.snapshots,
-                "extensions": ext_full,
-            }
-            rpath = self._store.save_report(f"asm_{ref.model_name}_r{new_rev}", full_report)
-            try:
-                rel_rp = rpath.resolve().relative_to(self._store.root_dir().resolve()).as_posix()
-            except ValueError:
-                rel_rp = str(rpath)
-            compact["report_path"] = rel_rp
-            if was_truncated:
-                compact["truncated"] = True
-
-        commit_entry(ref=ref, prev=entry, new_rev=new_rev, state_hash=res.model.state_hash, cp=cp, idempotency_key=idempotency_key, req_sha=request_sha256, receipt=compact, store=self._store)
-        return compact
+            raise CreoV2Error(
+                exc.error.code, exc.error.message, stage=exc.error.stage,
+                op_index=exc.error.op_index, op_label=exc.error.op_label,
+                rollback=rb, candidates=exc.error.candidates, fix_hint=exc.error.fix_hint,
+                guide_topic=exc.error.guide_topic, details=exc.error.details,
+            ) from exc
+        except Exception as exc:
+            escalate_unknown_outcome(ref=ref, entry=locked, cp=cp, owner="creo_assemble", reason=f"Unhandled failure: {exc}", store=self._store)
+            raise CreoV2Error(
+                ErrorCode.UNKNOWN_OUTCOME, f"Unhandled failure during assembly transaction: {exc}", stage="native_assemble",
+                rollback=RollbackStatus(attempted=False, succeeded=False, model_unchanged=False, current_revision=entry.revision),
+                guide_topic="error_recovery",
+            ) from exc

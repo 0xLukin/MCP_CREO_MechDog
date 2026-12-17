@@ -31,7 +31,7 @@ _OP_EXAMPLES: dict[str, str] = {
     "extrude": (
         "op: extrude\nlabel: body_main\nplane: TOP\n"
         "profile: {type: rect, cx: 0.0, cy: 0.0, w: 26.8, h: 31.1}\n"
-        "depth_mm: 14.0\ndraft_angle: 1.5  # optional: depth_type: to_surface|to_next|through_all, to_surface_ref"
+        "depth_mm: 14.0\ndraft_angle: -1.5  # Creo PRO_E_EXT_DRFT_ANG_VAL: <0 narrows along extrude/cut dir (positive draft), >0 flares outward; optional: depth_type: to_surface|to_next|through_all, to_surface_ref"
     ),
     "sketch_text": (
         "op: extrude\nlabel: logo_emboss\nplane: TOP\noffset_mm: 14.0\ndepth_mm: 0.4\n"
@@ -173,6 +173,26 @@ _OP_EXAMPLES: dict[str, str] = {
         '{"name":"lip","nominal_mm":1.4,"tol_plus_mm":0.03,"tol_minus_mm":0.03,"sign":-1}]},'
         '"snap_checks":[{"beam_t_mm":1.0,"beam_len_mm":8.5,"engagement_mm":0.6,"tapered":true}]}}'
     ),
+    "create_skeleton": (
+        '{"target":"asm/tank_top.asm","create":false,"actions":[{'
+        '"action":"create_skeleton","skeleton_name":"L0_TANK_SKEL","overwrite":false,'
+        '"datums":[{"type":"plane","name":"DTM_PARTING_Z","base":"XY","offset_mm":0.0},'
+        '{"type":"plane","name":"DTM_SYM_X","base":"YZ","offset_mm":0.0},'
+        '{"type":"axis","name":"AX_TURRET","plane1":"FRONT","plane2":"RIGHT"}],'
+        '"parameters":{"WALL_T":1.4,"CLEARANCE_STD":0.10}}]}'
+    ),
+    "publish_geom": (
+        '{"target":"asm/tank_top.asm","actions":[{'
+        '"action":"publish_geom","target":"L0_TANK_SKEL.prt","name":"PUB_MASTER_IFACE",'
+        '"refs":["DTM_PARTING_Z","DTM_SYM_X",{"kind":"axis","name":"AX_TURRET"},'
+        '{"select":"face","where":{"feature":"@outer_quilt"},"cardinality":"one"}]}]}'
+    ),
+    "copy_geom": (
+        '{"target":"asm/tank_top.asm","actions":[{'
+        '"action":"copy_geom","target":"parts/qt_shell_l.prt","source":"L0_TANK_SKEL.prt",'
+        '"assembly":"asm/tank_top.asm","publish_geom":"PUB_MASTER_IFACE",'
+        '"name":"CG_FROM_MASTER","dependency":"automatic","enforce_skeleton_dag":true}]}'
+    ),
     "creo_assemble": (
         '{"target":"asm/car_mode.asm","create":true,"actions":['
         '{"action":"create_skeleton","skeleton_name":"L0_TANK_SKEL"},'
@@ -201,6 +221,24 @@ _OP_EXAMPLES: dict[str, str] = {
     "factory_package": (
         '{"target":"asm/dual_top.asm","output_dir":"dist/mold_pkg_8in1","mode":"factory_package",'
         '"bom_source_assembly":"asm/car_mode.asm","roundtrip_verify":true}'
+    ),
+    "batch_inspect": (
+        '{"batch_targets":["models/QT_BODY.prt","models/QT_WHEEL.prt",{"target":"models/QT_CAR_ASM.asm","level":"interference"}],"level":"summary"}'
+    ),
+    "batch_model": (
+        '{"verify":{"verify_mode":"memory_fast","auto_harden":true},"batch":['
+        '{"target":"models/P1.prt","create":true,"part_profile":"thin_shell","ops":[{"op":"extrude","plane":"TOP","depth_mm":10,"draft_angle":-1.5,"profile":{"type":"rect","w":20,"h":15}}]},'
+        '{"target":"models/P1.prt","create":false,"part_profile":"raw","ops":[{"op":"mirror_part","output_path":"models/P1_R.prt","mirror_plane":"RIGHT"}]}]}'
+    ),
+    "batch_dfm": (
+        '{"optimize_pull_dir":true,"render_heatmap":true,"batch_targets":['
+        '{"target":"models/P1.prt","material":"ABS","nominal_wall_mm":1.4},'
+        '{"target":"models/GEAR.prt","material":"POM","nominal_wall_mm":1.8}]}'
+    ),
+    "assembly_preflight": (
+        '{"target":"models/TOP.asm","preflight":{"dry_run":true,"clearance_min_mm":0.05,'
+        '"instances":[{"instance_id":"BODY","part_id":"BODY","local_bbox":{"min":[-20,-15,0],"max":[20,15,20]},"fixed":true},'
+        '{"instance_id":"ARM_L","part_id":"ARM","local_bbox":{"min":[0,-5,0],"max":[10,5,15]},"translation_mm":[19.5,0,2]}]}}'
     ),
     "creo_reverse": (
         '{"mode":"video_ingest","inputs":{"backend":"auto","media_paths":["raw/teardown.mp4"],'
@@ -255,7 +293,7 @@ def _guide_content(topic: str) -> str:
         return (
             "# YAML/JSON DSL Ops（全 40+ 原生高阶曲面/注塑内核 + 13 大工业宏）\n"
             "- 核心实体/编辑 op: datum_plane, datum_axis, datum_csys, datum_point, sketch(含 type:'text' 浮雕文字), "
-            "extrude/extrude_cut(支持 depth_type=to_surface/to_next/through_all & draft_angle), revolve, revolve_cut, sweep, blend, hole, "
+            "extrude/extrude_cut(支持 depth_type=to_surface/to_next/through_all & draft_angle；注意 Creo PRO_E_EXT_DRFT_ANG_VAL 中无论拉伸还是切除均为 draft_angle < 0 负值沿拉伸/切入方向收窄为正拔模，正值会向外撑胖成倒拔模), revolve, revolve_cut, sweep, blend, hole, "
             "draft(支持 split_by 分型双向独立拔模 angle_deg/angle2_deg), round(支持 variable_radii 变半径倒圆), chamfer, "
             "shell(支持 spec_thicknesses 局部变壁厚抽壳), rib, traj_rib(轨迹筋带内置拔模+顶/根圆角), pattern, mirror_feature, "
             "split_body, split_bodies, remove_body, mirror_part, replace_surface, import_geometry, set_accuracy, set_parameter, suppress, resume, delete_feature, modify_dim。\n"
@@ -285,7 +323,7 @@ def _guide_content(topic: str) -> str:
             "【复杂曲壳成壳路线 C (防抽壳崩壳)】: 用 surface_offset 真曲面偏移产出独立 Quilt → surface_thicken 加厚成壳！\n"
             "【16~500 件 Top-Down 三级主控骨架 DAG 铁律（杜绝循环参照！）】:\n"
             "- 严格单向流动: `L0 总控骨架 (主分型面/总包络/全局参数)` → `L1 模组骨架` → `L2 终端零件`。\n"
-            "- 严禁 L2 兄弟零件互相 Copy Geometry 或向上反向参照！全部共享接口必须由上游骨架 v2_publish_geom 发布、下游单向 v2_copy_geom 订阅。\n"
+            "- 严禁 L2 兄弟零件互相 Copy Geometry 或向上反向参照！全部共享接口必须由上游骨架 v2_publish_geom 发布、下游单向 v2_copy_geom 订阅（查三件套 JSON 范例请调 `creo_guide(topic='dsl_ops', op_name='create_skeleton'|'publish_geom'|'copy_geom')`）。\n"
             "- 百件大装配轻量化: 用 creo_assemble actions 中的 simprep 将非当前编辑模组设为 graphics/exclude，标准螺丝/销钉用 famtable 管理。"
         )
     if topic == "tolerance_table":
@@ -342,7 +380,13 @@ def _guide_content(topic: str) -> str:
             "  01_Creo_Native (Purge+0.001mm+ASCII+0循环参照) | 02_Mold_CAD_Universal (STEP+X_T 100%反向重导零破面) |\n"
             "  03_SLA_Prototype_STL (高精度STL+SLA/SLS/FDM三工艺补偿参数) | 04_DFM_And_Interference (全量热力图+剖面图+模具评审简报HTML/MD) |\n"
             "  05_Mold_BOM (.csv/.md 含防双形态翻倍+缩水率+穴数与开模成本) | 06_2D_Critical_Drawings (关键件/装配 .drw/.pdf/.dxf) |\n"
-            "  07_Exploded_Assembly_Views (彩色爆炸图+工厂装配要点) | 08_QA_Signoff_Certificate (5重零红线硬签发证书，任一未过 100% 硬阻断！)"
+            "  07_Exploded_Assembly_Views (彩色爆炸图+工厂装配要点) | 08_QA_Signoff_Certificate (5重零红线硬签发证书，任一未过 100% 硬阻断！)\n"
+            "\n【100x 极速批处理实战范式（≤ 5 次工具调用交付 16~100+ 零件，交付标准零缩水）】:\n"
+            "1. 1 次批量 CT 扫描: `creo_inspect(batch_targets=[全套原厂零件与总装], level='summary')`（<5s 拿全套尺寸/体积/干涉基线）。\n"
+            "2. 0 秒离线预演防返工: `creo_assemble(target='...', preflight={dry_run:true, instances:[...]})` 毫秒级清零 3D 装配碰撞并取 `suggested_shifts`；配合 `auto_harden=True` 离线自动注入安全负号拔模角、圆角与减胶槽。\n"
+            "3. 1 次极速批量建全套零件: `creo_model(batch=[...], verify_mode='memory_fast', auto_harden=True)` 单次 IPC 共享暖会话跳过冷重载，提速 4×~6× 一次建成全套零件与镜像件。\n"
+            "4. 1~2 次骨架前置总装 + 变形扫掠 + 批量 DFM: `creo_assemble(actions=[create_skeleton, place...], transform_sequence=...)`（自动先建骨架后装子件）→ `creo_dfm(batch_targets=[...], optimize_pull_dir=True)` 单份 BVH 零重复三角化 <1.5s 全检。\n"
+            "5. 1 次并行八合一开模交付: `creo_export(mode='factory_package')` 自动走 `batch_dfm` + 多核并行热力图渲染与全套 STEP/X_T 往返硬签发（范例查 `op_name='batch_inspect'|'batch_model'|'batch_dfm'|'assembly_preflight'`）。"
         )
     if topic == "astra_prompt":
         return (

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import re
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +39,7 @@ from creo_v2.ports.creo_engine import (
     BomPartInfo,
     CreoEnginePort,
     DrawingResult,
+    EngineBatchDfmResult,
     ExplodedViewResult,
     FactoryArchiveResult,
 )
@@ -67,22 +70,97 @@ def _norm_part_token(name: str) -> str:
     return base
 
 
+def _lookup_dict_by_part(mapping: Any, part_id: str, model_name: str = "") -> Any:
+    """Case- and extension-insensitive lookup keyed by part_id/model_name via _norm_part_token."""
+    if not isinstance(mapping, dict) or not mapping:
+        return None
+    for cand_key in (part_id, part_id.lower(), part_id.upper(), model_name, model_name.lower(), model_name.upper()):
+        if cand_key and cand_key in mapping:
+            return mapping[cand_key]
+    targets = {_norm_part_token(part_id)}
+    if model_name:
+        targets.add(_norm_part_token(model_name))
+    for k, v in mapping.items():
+        if _norm_part_token(str(k)) in targets:
+            return v
+    return None
+
+
+def _lookup_skeleton_part(skeleton: Any, part_id: str, model_name: str = "") -> Any:
+    parts = getattr(skeleton, "parts", None)
+    return _lookup_dict_by_part(parts, part_id, model_name)
+
+
+def _lookup_part_override(bom_metadata: dict[str, Any], part_id: str, model_name: str = "") -> dict[str, Any]:
+    ov = _lookup_dict_by_part(bom_metadata.get("parts"), part_id, model_name)
+    return ov if isinstance(ov, dict) else {}
+
+
+def _is_reference_skeleton_part(p: BomPartInfo, skeleton_tokens: set[str]) -> bool:
+    """Detect pure reference AAX skeleton parts so they are archived natively but excluded from BOM/DFM."""
+    if p.is_skeleton:
+        return True
+    tok_id = _norm_part_token(p.part_id)
+    tok_mn = _norm_part_token(p.model_name) if p.model_name else ""
+    if tok_id in skeleton_tokens or (tok_mn and tok_mn in skeleton_tokens):
+        return True
+    return p.volume_mm3 <= 1e-6 and "SKEL" in f"{p.part_id} {p.model_name}".upper()
+
+
+def _resolve_part_material(
+    part_id: str, model_name: str, skeleton_entry: Any, bom_metadata: dict[str, Any]
+) -> MaterialProfile:
+    raw = _lookup_dict_by_part(bom_metadata.get("part_materials"), part_id, model_name)
+    if isinstance(raw, str) and raw.strip():
+        return _lookup_material(raw)
+    ov = _lookup_part_override(bom_metadata, part_id, model_name)
+    if isinstance(ov.get("material"), str) and ov["material"].strip():
+        return _lookup_material(ov["material"])
+    if skeleton_entry is not None and getattr(skeleton_entry, "material", None):
+        return _lookup_material(str(skeleton_entry.material))
+    return _lookup_material(str(bom_metadata.get("material", "ABS")))
+
+
+def _resolve_part_finish(
+    part_id: str, model_name: str, skeleton_entry: Any, bom_metadata: dict[str, Any]
+) -> SurfaceFinish:
+    raw = _lookup_dict_by_part(bom_metadata.get("part_surface_finishes"), part_id, model_name)
+    if isinstance(raw, str) and raw.strip():
+        return _lookup_finish(raw)
+    ov = _lookup_part_override(bom_metadata, part_id, model_name)
+    if isinstance(ov.get("surface_finish"), str) and ov["surface_finish"].strip():
+        return _lookup_finish(ov["surface_finish"])
+    if skeleton_entry is not None and getattr(skeleton_entry, "surface_finish", None):
+        return _lookup_finish(str(skeleton_entry.surface_finish))
+    return _lookup_finish(str(bom_metadata.get("surface_finish", "spark_erode")))
+
+
+def _resolve_part_nominal_wall(
+    part_id: str, model_name: str, skeleton_entry: Any, bom_metadata: dict[str, Any]
+) -> float:
+    for cand in (
+        _lookup_dict_by_part(bom_metadata.get("part_nominal_walls"), part_id, model_name),
+        _lookup_part_override(bom_metadata, part_id, model_name).get("nominal_wall_mm"),
+        getattr(skeleton_entry, "nominal_wall_mm", None) if skeleton_entry is not None else None,
+        bom_metadata.get("nominal_wall_mm"),
+    ):
+        if isinstance(cand, (int, float)) and not isinstance(cand, bool) and float(cand) > 0.0:
+            return float(cand)
+    return 1.4
+
+
 def _resolve_part_pull_dir(
-    part_id: str, skeleton_entry: Any, bom_metadata: dict[str, Any], default_pull: list[float]
+    part_id: str, skeleton_entry: Any, bom_metadata: dict[str, Any], default_pull: list[float],
+    *, model_name: str = "",
 ) -> list[float]:
     """Resolve per-part pull direction: bom_metadata.part_pull_dirs -> parts[id] -> skeleton.main_pull_dir -> default."""
-    part_pull_dirs = bom_metadata.get("part_pull_dirs")
-    if isinstance(part_pull_dirs, dict):
-        cand = part_pull_dirs.get(part_id) or part_pull_dirs.get(part_id.lower())
-        if isinstance(cand, (list, tuple)) and len(cand) == 3:
-            return [float(cand[0]), float(cand[1]), float(cand[2])]
-    parts_meta = bom_metadata.get("parts")
-    if isinstance(parts_meta, dict):
-        pm = parts_meta.get(part_id) or parts_meta.get(part_id.lower())
-        if isinstance(pm, dict):
-            cand = pm.get("main_pull_dir") or pm.get("pull_dir")
-            if isinstance(cand, (list, tuple)) and len(cand) == 3:
-                return [float(cand[0]), float(cand[1]), float(cand[2])]
+    cand = _lookup_dict_by_part(bom_metadata.get("part_pull_dirs"), part_id, model_name)
+    if isinstance(cand, (list, tuple)) and len(cand) == 3:
+        return [float(cand[0]), float(cand[1]), float(cand[2])]
+    pm = _lookup_part_override(bom_metadata, part_id, model_name)
+    cand2 = pm.get("main_pull_dir") or pm.get("pull_dir")
+    if isinstance(cand2, (list, tuple)) and len(cand2) == 3:
+        return [float(cand2[0]), float(cand2[1]), float(cand2[2])]
     if skeleton_entry is not None:
         sk_pull = getattr(skeleton_entry, "main_pull_dir", None) or getattr(skeleton_entry, "pull_dir", None)
         if isinstance(sk_pull, (list, tuple)) and len(sk_pull) == 3:
@@ -90,16 +168,24 @@ def _resolve_part_pull_dir(
     return list(default_pull)
 
 
-def _resolve_part_slider_dirs(part_id: str, bom_metadata: dict[str, Any]) -> list[list[float]] | None:
-    parts_meta = bom_metadata.get("parts")
-    if isinstance(parts_meta, dict):
-        pm = parts_meta.get(part_id) or parts_meta.get(part_id.lower())
-        if isinstance(pm, dict) and isinstance(pm.get("slider_dirs"), list):
-            return [[float(v[0]), float(v[1]), float(v[2])] for v in pm["slider_dirs"] if isinstance(v, (list, tuple)) and len(v) == 3]
-    global_sliders = bom_metadata.get("slider_dirs")
-    if isinstance(global_sliders, list):
-        return [[float(v[0]), float(v[1]), float(v[2])] for v in global_sliders if isinstance(v, (list, tuple)) and len(v) == 3]
-    return None
+def _normalize_slider_vec_list(raw: Any) -> list[list[float]] | None:
+    if not isinstance(raw, list):
+        return None
+    if len(raw) == 3 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in raw):
+        return [[float(raw[0]), float(raw[1]), float(raw[2])]]
+    return [[float(v[0]), float(v[1]), float(v[2])] for v in raw if isinstance(v, (list, tuple)) and len(v) == 3]
+
+
+def _resolve_part_slider_dirs(
+    part_id: str, bom_metadata: dict[str, Any], *, model_name: str = ""
+) -> list[list[float]] | None:
+    cand_map = _lookup_dict_by_part(bom_metadata.get("part_slider_dirs"), part_id, model_name)
+    if (norm := _normalize_slider_vec_list(cand_map)) is not None:
+        return norm
+    pm = _lookup_part_override(bom_metadata, part_id, model_name)
+    if (norm := _normalize_slider_vec_list(pm.get("slider_dirs"))) is not None:
+        return norm
+    return _normalize_slider_vec_list(bom_metadata.get("slider_dirs"))
 
 
 def _evaluate_fatal_interferences(
@@ -177,7 +263,18 @@ class ExportService:
         if mode not in VALID_EXPORT_MODES:
             raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Invalid export mode '{mode}'. Allowed: single, factory_package.", stage="export")
         ref = ModelRef.parse(target)
-        out_root = Path(output_dir).resolve()
+        raw_out = Path(output_dir)
+        if raw_out.is_absolute():
+            out_root = raw_out.resolve()
+        else:
+            if ".." in raw_out.parts:
+                raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Path traversal forbidden in output_dir: {output_dir!r}", stage="export")
+            ws_root = self._store.root_dir().resolve()
+            out_root = (ws_root / raw_out).resolve()
+            try:
+                out_root.relative_to(ws_root)
+            except ValueError as exc:
+                raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"output_dir escapes workspace root: {output_dir!r}", stage="export") from exc
         out_root.mkdir(parents=True, exist_ok=True)
         skeleton = self._store.load_skeleton()
 
@@ -341,7 +438,11 @@ class ExportService:
         write_3d_print_compensation_files(d_sla, prod_name, comp_guides)
         exported_count += 2
 
-        unique_parts: list[BomPartInfo] = [p for p in archive.bom_items if p.model_type == "part"]
+        skeleton_tokens = {_norm_part_token(s) for s in archive.skeleton_models if s}
+        unique_parts: list[BomPartInfo] = [
+            p for p in archive.bom_items
+            if p.model_type == "part" and not _is_reference_skeleton_part(p, skeleton_tokens)
+        ]
         if not unique_parts and ref.model_type == "part":
             unique_parts = [BomPartInfo(part_id=ref.model_name, model_name=ref.model_name.upper(), ref=ref.ref, model_type="part", qty_per_set=1)]
 
@@ -634,11 +735,17 @@ class ExportService:
             if (not p.accuracy_ok or abs(p.accuracy_mm - ABSOLUTE_ACCURACY_MM) > 1e-4) and p.part_id.lower() not in acc_seen:
                 acc_issues.append({"model_name": p.part_id, "accuracy_type": p.accuracy_type, "accuracy_mm": p.accuracy_mm})
                 acc_seen.add(p.part_id.lower())
+        skeleton_tokens = {_norm_part_token(s) for s in archive.skeleton_models if s}
+        skel_models = sorted(
+            set(archive.skeleton_models)
+            | {p.model_name or p.part_id for p in archive.bom_items if p.model_type == "part" and _is_reference_skeleton_part(p, skeleton_tokens)}
+        )
         passed = archive.native_passed and not archive.missing_components and not acc_issues and not naming_issues and not circ_issues
         (d_native / "native_audit.json").write_text(json.dumps({
             "target": ref.ref, "bom_source": archive.bom_source_ref or bom_src_ref.ref,
             "files_count": len(archive.native_files), "purged_versions_removed": archive.purged_versions_removed,
             "unique_models_count": archive.unique_models_count, "missing_components": archive.missing_components,
+            "skeleton_models": skel_models,
             "accuracy_target_mm": archive.accuracy_target_mm, "accuracy_auto_fixed": archive.accuracy_auto_fixed,
             "accuracy_ok": not acc_issues, "accuracy_issues": acc_issues,
             "naming_ok": not naming_issues, "naming_issues": naming_issues,
@@ -681,33 +788,137 @@ class ExportService:
         allowlist = allowlist_raw if isinstance(allowlist_raw, list) else None
 
         if self._dfm is not None:
-            for p in unique_parts:
-                sk = skeleton.parts.get(p.part_id) or skeleton.parts.get(p.part_id.lower())
-                mat = sk.material if sk else _lookup_material(str(bom_metadata.get("material", "ABS")))
-                fin = sk.surface_finish if sk else _lookup_finish(str(bom_metadata.get("surface_finish", "spark_erode")))
-                wall = sk.nominal_wall_mm if (sk and sk.nominal_wall_mm) else 1.4
-                part_pull = _resolve_part_pull_dir(p.part_id, sk, bom_metadata, default_pull)
-                part_sliders = _resolve_part_slider_dirs(p.part_id, bom_metadata)
-                try:
-                    dout = self._dfm.audit(
-                        target=p.ref, main_pull_dir=part_pull, slider_dirs=part_sliders,
-                        material=mat, nominal_wall_mm=wall, surface_finish=fin,
-                        interference_allowlist=allowlist, render_heatmap=True,
-                    )
-                    if dout.image_bytes:
-                        hm_path = d_dfm / f"dfm_{p.part_id}_heatmap.jpg"
-                        hm_path.write_bytes(dout.image_bytes)
-                        heatmap_map[p.part_id] = hm_path
-                        extra_files += 1
-                    dfm_by_part[p.part_id] = {
-                        "verdict": dout.payload.get("verdict"),
-                        "pull_dir": part_pull,
-                        "defects_total": dout.payload.get("defects_total", 0),
-                        "defects": dout.payload.get("defects", []),
-                        "complexity": dout.payload.get("mold_complexity_estimate", {}),
+            used_batch = False
+            if len(unique_parts) >= 2:
+                batch_items: list[dict[str, Any]] = []
+                part_meta_list: list[tuple[BomPartInfo, MaterialProfile, SurfaceFinish, float, list[float], list[list[float]] | None]] = []
+                want_auto_opt = bool(bom_metadata.get("auto_optimize_pull", False))
+                for p in unique_parts:
+                    sk = _lookup_skeleton_part(skeleton, p.part_id, p.model_name)
+                    mat = _resolve_part_material(p.part_id, p.model_name, sk, bom_metadata)
+                    fin = _resolve_part_finish(p.part_id, p.model_name, sk, bom_metadata)
+                    wall = _resolve_part_nominal_wall(p.part_id, p.model_name, sk, bom_metadata)
+                    part_pull = _resolve_part_pull_dir(p.part_id, sk, bom_metadata, default_pull, model_name=p.model_name)
+                    part_sliders = _resolve_part_slider_dirs(p.part_id, bom_metadata, model_name=p.model_name)
+                    part_meta_list.append((p, mat, fin, wall, part_pull, part_sliders))
+                    it_d: dict[str, Any] = {
+                        "target": p.ref, "material": mat, "surface_finish": fin,
+                        "nominal_wall_mm": wall, "main_pull_dir": part_pull,
+                        "auto_optimize_pull": want_auto_opt,
+                        "include_mesh_scalars": self._dfm.has_heatmap_renderer,
                     }
-                except CreoV2Error as exc:
-                    warnings.append(f"DFM skipped for {p.part_id}: {exc.error.code.value}")
+                    if part_sliders is not None:
+                        it_d["slider_dirs"] = part_sliders
+                    if allowlist:
+                        it_d["interference_allowlist"] = allowlist
+                    batch_items.append(it_d)
+                batch_res: EngineBatchDfmResult | None = None
+                try:
+                    raw_batch = self._engine.batch_dfm(
+                        batch_items, work_dir=str(self._store.root_dir()),
+                        auto_optimize_pull=want_auto_opt,
+                        include_mesh_scalars=self._dfm.has_heatmap_renderer,
+                        stop_on_error=False,
+                    )
+                    if isinstance(raw_batch, EngineBatchDfmResult):
+                        batch_res = raw_batch
+                except CreoV2Error:
+                    batch_res = None
+                if isinstance(batch_res, EngineBatchDfmResult) and len(batch_res.results) == len(part_meta_list):
+                    used_batch = True
+                    hm_tasks: list[tuple[str, Path, dict[str, Any]]] = []
+                    for (p, mat, fin, wall, part_pull, _), br in zip(part_meta_list, batch_res.results, strict=True):
+                        if br.ok and br.result is not None:
+                            eff_pull = (
+                                list(br.pull_opt["recommended_pull_dir"])
+                                if isinstance(br.pull_opt, dict) and isinstance(br.pull_opt.get("recommended_pull_dir"), list)
+                                else part_pull
+                            )
+                            row_info: dict[str, Any] = {
+                                "verdict": br.result.verdict,
+                                "material": mat,
+                                "surface_finish": fin,
+                                "nominal_wall_mm": wall,
+                                "pull_dir": eff_pull,
+                                "defects_total": len(br.result.findings),
+                                "defects": [
+                                    {"cat": f.category, "sev": f.severity.value, "val": round(f.measured_value, 3) if f.measured_value is not None else None}
+                                    for f in br.result.findings[:6]
+                                ],
+                                "complexity": br.result.complexity.model_dump(),
+                            }
+                            if br.result.recommended_slider_dirs:
+                                row_info["recommended_slider_dirs"] = [list(v) for v in br.result.recommended_slider_dirs[:3]]
+                            dfm_by_part[p.part_id] = row_info
+                            if self._dfm.has_heatmap_renderer and br.result.mesh_scalars is not None and br.result.mesh_scalars.triangles:
+                                hm_path = d_dfm / f"dfm_{p.part_id}_heatmap.jpg"
+                                pull_t = (float(eff_pull[0]), float(eff_pull[1]), float(eff_pull[2])) if len(eff_pull) == 3 else (0.0, 0.0, 1.0)
+                                hm_tasks.append((p.part_id, hm_path, {
+                                    "model_name": p.model_name or p.part_id,
+                                    "nominal_wall_mm": wall,
+                                    "surface_finish": fin,
+                                    "main_pull_dir": pull_t,
+                                    "mesh": br.result.mesh_scalars,
+                                    "findings": br.result.findings,
+                                    "complexity": br.result.complexity,
+                                    "output_path": str(hm_path),
+                                }))
+                        else:
+                            err_code = str((br.error or {}).get("code") or "DFM_ERROR")
+                            warnings.append(f"DFM skipped for {p.part_id}: {err_code}")
+
+                    if hm_tasks:
+                        dfm_svc = self._dfm
+                        workers = max(1, min(len(hm_tasks), os.cpu_count() or 4, 8))
+                        with ThreadPoolExecutor(max_workers=workers) as pool:
+                            futs = [
+                                (pid, hpath, pool.submit(dfm_svc.render_heatmap_for_result, **kwargs))
+                                for pid, hpath, kwargs in hm_tasks
+                            ]
+                            for pid, hpath, fut in futs:
+                                try:
+                                    img_b = fut.result()
+                                    if img_b:
+                                        hpath.write_bytes(img_b)
+                                        heatmap_map[pid] = hpath
+                                        extra_files += 1
+                                except Exception:
+                                    pass
+
+            if not used_batch:
+                for p in unique_parts:
+                    sk = _lookup_skeleton_part(skeleton, p.part_id, p.model_name)
+                    mat = _resolve_part_material(p.part_id, p.model_name, sk, bom_metadata)
+                    fin = _resolve_part_finish(p.part_id, p.model_name, sk, bom_metadata)
+                    wall = _resolve_part_nominal_wall(p.part_id, p.model_name, sk, bom_metadata)
+                    part_pull = _resolve_part_pull_dir(p.part_id, sk, bom_metadata, default_pull, model_name=p.model_name)
+                    part_sliders = _resolve_part_slider_dirs(p.part_id, bom_metadata, model_name=p.model_name)
+                    try:
+                        dout = self._dfm.audit(
+                            target=p.ref, main_pull_dir=part_pull, slider_dirs=part_sliders,
+                            material=mat, nominal_wall_mm=wall, surface_finish=fin,
+                            interference_allowlist=allowlist, render_heatmap=True,
+                        )
+                        if dout.image_bytes:
+                            hm_path = d_dfm / f"dfm_{p.part_id}_heatmap.jpg"
+                            hm_path.write_bytes(dout.image_bytes)
+                            heatmap_map[p.part_id] = hm_path
+                            extra_files += 1
+                        row_info = {
+                            "verdict": dout.payload.get("verdict"),
+                            "material": mat,
+                            "surface_finish": fin,
+                            "nominal_wall_mm": wall,
+                            "pull_dir": part_pull,
+                            "defects_total": dout.payload.get("defects_total", 0),
+                            "defects": dout.payload.get("defects", []),
+                            "complexity": dout.payload.get("mold_complexity_estimate", {}),
+                        }
+                        if dout.payload.get("recommended_slider_dirs"):
+                            row_info["recommended_slider_dirs"] = dout.payload["recommended_slider_dirs"]
+                        dfm_by_part[p.part_id] = row_info
+                    except CreoV2Error as exc:
+                        warnings.append(f"DFM skipped for {p.part_id}: {exc.error.code.value}")
 
         section_img: str | None = None
         if self._render is not None:
@@ -765,15 +976,14 @@ class ExportService:
         unique_parts: list[BomPartInfo], skeleton: Any, bom_metadata: dict[str, Any],
         dfm_by_part: dict[str, dict[str, Any]], bom_src_ref: str,
     ) -> list[dict[str, Any]]:
-        overrides = bom_metadata.get("parts") if isinstance(bom_metadata.get("parts"), dict) else {}
-        d_mat, d_fin, d_col = _lookup_material(str(bom_metadata.get("material", "ABS"))), _lookup_finish(str(bom_metadata.get("surface_finish", "spark_erode"))), str(bom_metadata.get("color_code", "TBD"))
+        d_col = str(bom_metadata.get("color_code", "TBD"))
         rows: list[dict[str, Any]] = []
         if unique_parts:
             for p in unique_parts:
-                sk = skeleton.parts.get(p.part_id) or skeleton.parts.get(p.part_id.lower())
-                ov = overrides.get(p.part_id, {}) if isinstance(overrides, dict) else {}
-                mat = _lookup_material(str(ov.get("material") or (sk.material if sk else d_mat)))
-                fin = _lookup_finish(str(ov.get("surface_finish") or (sk.surface_finish if sk else d_fin)))
+                sk = _lookup_skeleton_part(skeleton, p.part_id, p.model_name)
+                ov = _lookup_part_override(bom_metadata, p.part_id, p.model_name)
+                mat = _resolve_part_material(p.part_id, p.model_name, sk, bom_metadata)
+                fin = _resolve_part_finish(p.part_id, p.model_name, sk, bom_metadata)
                 comp = dfm_by_part.get(p.part_id, {}).get("complexity", {})
                 rows.append({
                     "part_id": p.part_id, "display_name": str(ov.get("display_name") or (sk.display_name if sk else p.part_id)),

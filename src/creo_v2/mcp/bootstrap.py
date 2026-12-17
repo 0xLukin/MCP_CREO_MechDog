@@ -53,6 +53,7 @@ class AppContainer:
     export_svc: ExportService
     recover_svc: RecoverService
     reverse_svc: ReverseService
+    repo_root: Path | None = None
 
 
 class _VisualDiffAdapter(VisualDiffPort):
@@ -151,20 +152,26 @@ def _try_load_visual_diff() -> VisualDiffPort | None:
     return _VisualDiffAdapter(fn) if callable(fn) else None
 
 
+def _detect_installed_repo_root() -> Path:
+    """Locate the MCP_CREO_MechDog installation root (holding config.json & build/creo_worker.exe)."""
+    # src/creo_v2/mcp/bootstrap.py -> repo root is 3 parents above src/
+    candidate = Path(__file__).resolve().parents[3]
+    if (candidate / "pyproject.toml").is_file() or (candidate / "build/creo_worker.exe").is_file():
+        return candidate.resolve()
+    return Path.cwd().resolve()
+
+
 def _default_repo_root() -> Path:
     env_root = os.environ.get("CREO_V2_WORKSPACE")
     if env_root:
         return Path(env_root).resolve()
-    # src/creo_v2/mcp/bootstrap.py -> repo root is 3 parents above src/
-    candidate = Path(__file__).resolve().parents[3]
-    if (candidate / "pyproject.toml").is_file():
-        return candidate
-    return Path.cwd().resolve()
+    return _detect_installed_repo_root()
 
 
 def build_container(
     workspace_root: Path | None = None,
     *,
+    repo_root: Path | None = None,
     engine: CreoEnginePort | None = None,
     store: WorkspaceStorePort | None = None,
     reverse_engine: ReverseEnginePort | None = None,
@@ -174,10 +181,15 @@ def build_container(
     native_timeout_s: float = DEFAULT_BACKGROUND_TIMEOUT_SECONDS,
     load_reverse_ext: bool = True,
 ) -> AppContainer:
-    """Assemble all v2 layers using strict Dependency Inversion."""
+    """Assemble all v2 layers using strict Dependency Inversion.
+
+    Separates `workspace_root` (user project directory for .creo_v2/ persistence) from
+    `repo_root` (MCP installation root locating config.json & build/creo_worker.exe).
+    """
+    installed_repo = (repo_root.resolve() if repo_root is not None else _detect_installed_repo_root())
     root = (workspace_root or _default_repo_root()).resolve()
     wired_store: WorkspaceStorePort = store or LocalWorkspaceStore(root)
-    wired_engine: CreoEnginePort = engine or NativePipeCreoEngine(root)
+    wired_engine: CreoEnginePort = engine or NativePipeCreoEngine(installed_repo)
     wired_reverse: ReverseEnginePort | None = (
         reverse_engine
         if reverse_engine is not None
@@ -201,6 +213,7 @@ def build_container(
     dfm_svc = DfmService(wired_engine, wired_store, wired_heatmap)
     return AppContainer(
         workspace_root=root,
+        repo_root=installed_repo,
         store=wired_store,
         engine=wired_engine,
         reverse_engine=wired_reverse,

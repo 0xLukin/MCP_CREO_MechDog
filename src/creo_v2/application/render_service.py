@@ -57,6 +57,82 @@ def _compress_image_under_budget(img: Any, *, max_bytes: int = MAX_INLINE_IMAGE_
     return buf.getvalue()
 
 
+def _tight_crop_uniform_bg(
+    img: Any,
+    *,
+    margin_ratio: float = 0.07,
+    max_fg_area_ratio: float = 0.65,
+    bg_tol: int = 12,
+    fg_diff_thr: int = 14,
+) -> Any:
+    """Smart tight-crop for CAD renders with uniform solid backgrounds.
+
+    Triggers ONLY when all four corners share a uniform background color AND foreground
+    covers < 65% of the frame, preserving a uniform 7% safety margin around the model.
+    Never crops textured photos, ruler mats, or already well-framed renders.
+    """
+    from PIL import Image, ImageChops
+
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    if w < 32 or h < 32:
+        return rgb
+
+    border = max(3, min(w, h) // 40)
+    corner_boxes = (
+        (0, 0, border, border),
+        (w - border, 0, w, border),
+        (0, h - border, border, h),
+        (w - border, h - border, w, h),
+    )
+    samples: list[tuple[int, int, int]] = []
+    for box in corner_boxes:
+        raw_bytes = rgb.crop(box).tobytes()
+        for idx in range(0, len(raw_bytes) - 2, 3):
+            samples.append((raw_bytes[idx], raw_bytes[idx + 1], raw_bytes[idx + 2]))
+    if not samples:
+        return rgb
+
+    rs = sorted(p[0] for p in samples)
+    gs = sorted(p[1] for p in samples)
+    bs = sorted(p[2] for p in samples)
+    mid = len(samples) // 2
+    bg_color = (rs[mid], gs[mid], bs[mid])
+
+    # Confirm corners are genuinely uniform solid background (>=92% within bg_tol)
+    matching = sum(
+        1 for r, g, b in samples
+        if max(abs(r - bg_color[0]), abs(g - bg_color[1]), abs(b - bg_color[2])) <= bg_tol
+    )
+    if matching / len(samples) < 0.92:
+        return rgb
+
+    bg_img = Image.new("RGB", (w, h), bg_color)
+    diff = ImageChops.difference(rgb, bg_img)
+    r_ch, g_ch, b_ch = diff.split()
+    max_diff = ImageChops.lighter(ImageChops.lighter(r_ch, g_ch), b_ch)
+    mask = max_diff.point(lambda px: 255 if px > fg_diff_thr else 0)
+    bbox = mask.getbbox()
+    if bbox is None:
+        return rgb
+
+    x0, y0, x1, y1 = bbox
+    fg_w, fg_h = x1 - x0, y1 - y0
+    if fg_w < 8 or fg_h < 8:
+        return rgb
+    if (fg_w * fg_h) / float(w * h) >= max_fg_area_ratio:
+        return rgb
+
+    pad = max(6, int(round(max(fg_w, fg_h) * margin_ratio)))
+    cx0 = max(0, x0 - pad)
+    cy0 = max(0, y0 - pad)
+    cx1 = min(w, x1 + pad)
+    cy1 = min(h, y1 + pad)
+    if cx1 <= cx0 or cy1 <= cy0:
+        return rgb
+    return rgb.crop((cx0, cy0, cx1, cy1))
+
+
 def _stitch_six_views(image_paths: list[str], labels: list[str], out_path: Path) -> bytes:
     """Assemble up to 6 rendered views into a clean 3x2 labeled collage (<150 KB JPEG)."""
     try:
@@ -85,7 +161,7 @@ def _stitch_six_views(image_paths: list[str], labels: list[str], out_path: Path)
 
     for idx, (img_path, label) in enumerate(existing[:6]):
         with Image.open(img_path) as raw:
-            tile = raw.convert("RGB")
+            tile = _tight_crop_uniform_bg(raw)
             tile.thumbnail((cell_w - 8, cell_h - 24))
             r, c = divmod(idx, cols)
             x0 = c * cell_w + (cell_w - tile.width) // 2
@@ -123,7 +199,7 @@ def _stitch_compare(render_path: str, ref_image_path: str, out_path: Path) -> by
     draw = ImageDraw.Draw(canvas)
     for idx, (label, path) in enumerate([("REFERENCE", ref_image_path), ("CAD RENDER", render_path)]):
         with Image.open(path) as raw:
-            tile = raw.convert("RGB")
+            tile = _tight_crop_uniform_bg(raw) if idx == 1 else raw.convert("RGB")
             tile.thumbnail((cell_w - 12, cell_h - 28))
             x0 = idx * cell_w + (cell_w - tile.width) // 2
             y0 = 24 + (cell_h - 28 - tile.height) // 2
@@ -142,7 +218,8 @@ def _encode_single_file(img_path: str, out_path: Path) -> bytes:
         raw = Path(img_path).read_bytes()
         return raw if len(raw) <= MAX_INLINE_IMAGE_BYTES else raw[:MAX_INLINE_IMAGE_BYTES]
     with Image.open(img_path) as raw_img:
-        jpeg_bytes = _compress_image_under_budget(raw_img)
+        cropped = _tight_crop_uniform_bg(raw_img)
+        jpeg_bytes = _compress_image_under_budget(cropped)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(jpeg_bytes)
     return jpeg_bytes
@@ -204,12 +281,30 @@ class RenderService:
                 fix_hint="Launch Creo Parametric 12.4 with GUI enabled and reconnect.",
             )
 
-        out_root = (
-            Path(output_dir)
-            if output_dir
-            else Path(tempfile.gettempdir()) / "creo_v2_renders" / uuid.uuid4().hex[:10]
-        )
+        if output_dir:
+            raw_out = Path(output_dir)
+            if raw_out.is_absolute():
+                out_root = raw_out.resolve()
+            else:
+                if ".." in raw_out.parts:
+                    raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"Path traversal forbidden in output_dir: {output_dir!r}", stage="render")
+                ws_root = self._store.root_dir().resolve()
+                out_root = (ws_root / raw_out).resolve()
+                try:
+                    out_root.relative_to(ws_root)
+                except ValueError as exc:
+                    raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"output_dir escapes workspace root: {output_dir!r}", stage="render") from exc
+        else:
+            out_root = Path(tempfile.gettempdir()) / "creo_v2_renders" / uuid.uuid4().hex[:10]
         out_root.mkdir(parents=True, exist_ok=True)
+
+        resolved_ref_img = reference_image
+        if reference_image:
+            raw_ref_p = Path(reference_image)
+            if not raw_ref_p.is_absolute() and ".." not in raw_ref_p.parts:
+                cand_ref = (self._store.root_dir() / raw_ref_p).resolve()
+                if cand_ref.is_file():
+                    resolved_ref_img = str(cand_ref)
 
         extra_meta: dict[str, Any] = {}
         final_path: Path | None = None
@@ -217,13 +312,15 @@ class RenderService:
 
         used_native_exploded = False
         if mode == "exploded" and hasattr(self._engine, "exploded_view"):
+            ref_abs = self._store.resolve_model_path(ref)
             exp_res = self._engine.exploded_view(
-                ref,
+                ModelRef.parse(str(ref_abs), default_type=ref.model_type),
                 action="render",
                 state_name=state_name,
                 explode_factor=explode_factor,
                 output_dir=str(out_root),
-                work_dir=str(self._store.root_dir()),
+                save=False,
+                work_dir=str(ref_abs.parent),
             )
             if isinstance(exp_res, ExplodedViewResult):
                 used_native_exploded = True
@@ -257,18 +354,18 @@ class RenderService:
             if mode == "six_views" and len(img_paths) > 1:
                 final_path = out_root / f"{ref.model_name}_six_views.jpg"
                 image_bytes = _stitch_six_views(img_paths, views, final_path)
-            elif mode == "compare" and reference_image and img_paths:
+            elif mode == "compare" and resolved_ref_img and img_paths:
                 final_path = out_root / f"{ref.model_name}_compare.jpg"
                 if self._visual_diff is not None:
                     vd = self._visual_diff.compare(
-                        reference_image, img_paths[0], str(final_path), max_overlay_kb=148
+                        resolved_ref_img, img_paths[0], str(final_path), max_overlay_kb=148
                     )
                     if vd.overlay_bytes:
                         image_bytes = vd.overlay_bytes
                     elif vd.overlay_path and Path(vd.overlay_path).is_file():
                         image_bytes = _encode_single_file(vd.overlay_path, final_path)
                     else:
-                        image_bytes = _stitch_compare(img_paths[0], reference_image, final_path)
+                        image_bytes = _stitch_compare(img_paths[0], resolved_ref_img, final_path)
                     extra_meta["visual_diff"] = {
                         "iou": round(vd.iou, 4),
                         "chamfer_px": round(vd.chamfer_px, 2),
@@ -279,7 +376,7 @@ class RenderService:
                         "suggestions": [s[:96] for s in vd.suggestions[:2]],
                     }
                 else:
-                    image_bytes = _stitch_compare(img_paths[0], reference_image, final_path)
+                    image_bytes = _stitch_compare(img_paths[0], resolved_ref_img, final_path)
             elif img_paths:
                 if len(img_paths) > 1:
                     final_path = out_root / f"{ref.model_name}_{mode}.jpg"

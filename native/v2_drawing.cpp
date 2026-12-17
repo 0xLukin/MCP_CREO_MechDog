@@ -76,7 +76,13 @@ std::string sanitize_dwg_name(std::string s) {
     return out;
 }
 
-// Safe RAII window guard for drawings (NEVER deletes Creo's base window when win_id == prev_win!)
+// Safe RAII window guard for drawings:
+// Creo 12.4 binds MT Draw Part Solid toolbars (uitools_sh) to PRO_DRAWING ObjectWindows and
+// crashes with EXCEPTION_ACCESS_VIOLATION if either ProWindowDelete OR ProWindowCurrentClose
+// closes a Drawing window programmatically during async RPC sessions.
+// Therefore close() NEVER calls ProWindowDelete or ProWindowCurrentClose on a Drawing window:
+// it clears the canvas via ProWindowClear and ALWAYS restores ProWindowCurrentSet to a surviving
+// non-drawing window (e.g. base window 0) so no subsequent 3D/ODUI call inherits a Drawing window!
 struct ScopedDrawingWindow {
     int win_id = -1;
     int prev_win = -1;
@@ -84,11 +90,13 @@ struct ScopedDrawingWindow {
 
     bool bind(ProMdl dwg_mdl, std::string &err_out) {
         ProWindowCurrentGet(&prev_win);
+        prev_win = asm_detail::find_non_drawing_window(prev_win);
         int existing = -1;
         if (ProMdlWindowGet(dwg_mdl, &existing) == PRO_TK_NO_ERROR && existing >= 0) {
             win_id = existing;
             created_new = false;
         } else {
+            asm_detail::prune_excess_windows_before_create(prev_win);
             ProMdlName mn = {};
             ProMdlMdlnameGet(dwg_mdl, mn);
             ProError cerr = ProObjectwindowMdlnameCreate(mn, PRO_DRAWING, &win_id);
@@ -106,22 +114,21 @@ struct ScopedDrawingWindow {
                       std::to_string(static_cast<int>(derr)) + ").";
             return false;
         }
-        ProWindowActivate(win_id);
         return true;
     }
 
     void close() {
         const int closed_id = win_id;
-        if (created_new && win_id >= 0 && win_id != prev_win) {
-            ProWindowDelete(win_id);
-            win_id = -1;
-            created_new = false;
+        const int restore_win = asm_detail::find_non_drawing_window(prev_win, closed_id);
+        if (closed_id >= 0) {
+            ProWindowClear(closed_id);
         }
-        if (prev_win >= 0 && prev_win != closed_id) {
-            ProWindowCurrentSet(prev_win);
-            ProWindowActivate(prev_win);
-            prev_win = -1;
+        if (restore_win >= 0 && restore_win != closed_id) {
+            ProWindowCurrentSet(restore_win);
         }
+        win_id = -1;
+        prev_win = -1;
+        created_new = false;
     }
 
     ~ScopedDrawingWindow() {
@@ -592,16 +599,41 @@ J handle_v2_drawing(JobContext &ctx, const J &req) {
                        "Creo drawing template (.drw) not found in Common Files/templates.");
     }
 
+    // Clean up any non-displayed stale models first; if a same-name drawing is still attached to
+    // a live Drawing window (never synchronously ProWindowDeleted), allocate a collision-free
+    // session drawing name while still exporting .drw/.dxf/.pdf to the exact requested `dwg_name`.
+    ProMdlEraseNotDisplayed();
+    std::string session_dwg_name = dwg_name;
     ProMdlName dwg_mn = {};
-    wcscpy_s(dwg_mn, PRO_MDLNAME_SIZE, wide(dwg_name).c_str());
+    wcscpy_s(dwg_mn, PRO_MDLNAME_SIZE, wide(session_dwg_name).c_str());
 
-    // Erase any stale drawing with the same name in session
     ProMdl stale = nullptr;
     if (ProMdlnameInit(dwg_mn, PRO_MDLFILE_DRAWING, &stale) == PRO_TK_NO_ERROR && stale) {
         int sw = -1;
-        if (ProMdlWindowGet(stale, &sw) == PRO_TK_NO_ERROR && sw >= 0)
-            ProWindowDelete(sw);
-        ProMdlErase(stale);
+        bool has_win = (ProMdlWindowGet(stale, &sw) == PRO_TK_NO_ERROR && sw >= 0);
+        if (!has_win) {
+            ProMdlErase(stale);
+        }
+        ProMdl still_there = nullptr;
+        if (ProMdlnameInit(dwg_mn, PRO_MDLFILE_DRAWING, &still_there) == PRO_TK_NO_ERROR &&
+            still_there) {
+            static int dwg_retry_seq = 0;
+            for (int attempt = 0; attempt < 16; ++attempt) {
+                std::string suffix = "_" + std::to_string(++dwg_retry_seq);
+                std::string base = dwg_name;
+                if (base.size() + suffix.size() > 30)
+                    base.resize(30 - suffix.size());
+                std::string cand = base + suffix;
+                ProMdlName cmn = {};
+                wcscpy_s(cmn, PRO_MDLNAME_SIZE, wide(cand).c_str());
+                ProMdl probe = nullptr;
+                if (ProMdlnameInit(cmn, PRO_MDLFILE_DRAWING, &probe) != PRO_TK_NO_ERROR || !probe) {
+                    session_dwg_name = cand;
+                    wcscpy_s(dwg_mn, PRO_MDLNAME_SIZE, wide(session_dwg_name).c_str());
+                    break;
+                }
+            }
+        }
     }
 
     std::wstring tmpl_stem = fs::path(tmpl_path).stem().wstring();
@@ -641,8 +673,13 @@ J handle_v2_drawing(JobContext &ctx, const J &req) {
     auto cleanup_drawing = [&]() {
         dwin.close();
         if (!keep_in_session && dwg_mdl) {
-            ProMdlErase(dwg_mdl);
-            dwg_mdl = nullptr;
+            int rem_win = -1;
+            // Only erase if the drawing is no longer attached to any live Drawing window;
+            // erasing a displayed Drawing triggers uitools_sh null-deref in Creo 12.4.
+            if (ProMdlWindowGet(dwg_mdl, &rem_win) != PRO_TK_NO_ERROR || rem_win < 0) {
+                ProMdlErase(dwg_mdl);
+                dwg_mdl = nullptr;
+            }
         }
     };
 
@@ -982,7 +1019,17 @@ J handle_v2_drawing(JobContext &ctx, const J &req) {
         wcscpy_s(dest, PRO_PATH_SIZE, out_dir.wstring().c_str());
         ProError berr = ProMdlnameBackup(dwg_mdl, dest);
         if (berr == PRO_TK_NO_ERROR) {
-            std::wstring saved = find_latest_versioned_drw(out_dir, wide(dwg_name));
+            std::wstring saved = find_latest_versioned_drw(out_dir, wide(session_dwg_name));
+            if (!saved.empty() && session_dwg_name != dwg_name) {
+                fs::path dst_drw = out_dir / wide(dwg_lower(dwg_name) + ".drw.1");
+                fs::remove(dst_drw, ec);
+                ec.clear();
+                fs::rename(saved, dst_drw, ec);
+                if (!ec)
+                    saved = dst_drw.wstring();
+                else
+                    ec.clear();
+            }
             if (!saved.empty()) {
                 files_json["drw"] = utf8(saved);
                 bytes_json["drw"] = static_cast<long long>(fs::file_size(saved, ec));

@@ -83,14 +83,17 @@ struct ScopedLegacyReset {
 };
 
 // Map user-friendly datum plane names ("TOP", "FRONT", "RIGHT", "XY", "XZ", "YZ")
-// to canonical native sketch plane string ("XY", "XZ", "YZ").
+// to canonical native sketch plane string ("XY", "XZ", "YZ") under Z-up CAD convention:
+//   XY / TOP   -> "XY" (normal +Z)
+//   XZ / FRONT -> "XZ" (normal -Y)
+//   YZ / RIGHT -> "YZ" (normal +X)
 std::string canonical_plane_str(const std::string &raw) {
     std::string up = raw;
     std::transform(up.begin(), up.end(), up.begin(),
                    [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-    if (up == "XY" || up == "FRONT")
+    if (up == "XY" || up == "TOP")
         return "XY";
-    if (up == "XZ" || up == "TOP")
+    if (up == "XZ" || up == "FRONT")
         return "XZ";
     if (up == "YZ" || up == "RIGHT")
         return "YZ";
@@ -144,20 +147,33 @@ J resolve_selector_v2(DaemonSessionState &session, ProMdl mdl, const J &sel,
                                    ? sel["expected_count"].get<int>()
                                    : -1;
 
-    // Resolve optional feature filter (@label -> feature_id via aliases)
+    // Resolve optional feature filter (@label -> feature_id via aliases, case-insensitive)
     int filter_feat_id = -1;
     std::string filter_feat_name;
     if (where.contains("feature") && where["feature"].is_string()) {
         std::string fref = where["feature"].get<std::string>();
         if (!fref.empty() && fref[0] == '@')
             fref = fref.substr(1);
-        if (const J *ae = alias_entry(fref)) {
+        std::string fref_up = fref;
+        std::transform(fref_up.begin(), fref_up.end(), fref_up.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        const J *ae = alias_entry(fref);
+        if (!ae && aliases.is_object()) {
+            for (auto it = aliases.begin(); it != aliases.end(); ++it) {
+                std::string k_up = it.key();
+                std::transform(k_up.begin(), k_up.end(), k_up.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                if (k_up == fref_up && it.value().is_object() &&
+                    it.value().contains("feature_id")) {
+                    ae = &it.value();
+                    break;
+                }
+            }
+        }
+        if (ae && ae->contains("feature_id") && ae->at("feature_id").is_number_integer()) {
             filter_feat_id = ae->at("feature_id").get<int>();
         } else {
-            filter_feat_name = fref;
-            std::transform(filter_feat_name.begin(), filter_feat_name.end(),
-                           filter_feat_name.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            filter_feat_name = fref_up;
         }
     }
 
@@ -283,22 +299,146 @@ J resolve_selector_v2(DaemonSessionState &session, ProMdl mdl, const J &sel,
         return true;
     };
 
-    if (select_kind == "face") {
-        // Determine primary height axis from feature or model (default Z, or Y if planar extrude along Y)
-        int up_axis = 2;
-        if (topo->global_bbox.valid()) {
-            // Check if any face has normal along Z vs Y
-            bool has_z_planes = false;
-            for (const auto &sf : topo->surfaces) {
-                if (sf.has_normal && std::fabs(sf.normal[2]) > 0.95) {
-                    has_z_planes = true;
-                    break;
+    // Build unified feature-ID filter set (handles both @alias feature_id and historical feature_name)
+    const bool has_feat_filter = (filter_feat_id >= 0 || !filter_feat_name.empty());
+    std::unordered_set<int> matched_feat_ids;
+    if (filter_feat_id >= 0) {
+        matched_feat_ids.insert(filter_feat_id);
+    } else if (!filter_feat_name.empty()) {
+        for (const auto &sf : topo->surfaces) {
+            std::string up_fn = sf.feature_name;
+            std::transform(up_fn.begin(), up_fn.end(), up_fn.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            if (up_fn == filter_feat_name && sf.feature_id >= 0)
+                matched_feat_ids.insert(sf.feature_id);
+        }
+    }
+
+    auto surface_matches_feat = [&](const TopoSurface &sf) -> bool {
+        if (!has_feat_filter)
+            return true;
+        if (!matched_feat_ids.empty())
+            return matched_feat_ids.count(sf.feature_id) > 0;
+        if (!filter_feat_name.empty()) {
+            std::string up_fn = sf.feature_name;
+            std::transform(up_fn.begin(), up_fn.end(), up_fn.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            return up_fn == filter_feat_name;
+        }
+        return false;
+    };
+
+    auto edge_matches_feat = [&](const TopoEdge &te) -> bool {
+        if (!has_feat_filter)
+            return true;
+        if (matched_feat_ids.empty())
+            return false;
+        return matched_feat_ids.count(te.feature_id) > 0 ||
+               matched_feat_ids.count(te.adj_feat_ids[0]) > 0 ||
+               matched_feat_ids.count(te.adj_feat_ids[1]) > 0;
+    };
+
+    // Determine primary height axis (default Z; fall back to Y if no Z-normal planar faces exist)
+    int up_axis = 2;
+    {
+        bool feat_has_z = false, feat_has_y = false;
+        bool model_has_z = false;
+        for (const auto &sf : topo->surfaces) {
+            if (sf.has_normal && std::fabs(sf.normal[2]) > 0.90)
+                model_has_z = true;
+            if (has_feat_filter && surface_matches_feat(sf) && sf.has_normal) {
+                if (std::fabs(sf.normal[2]) > 0.70)
+                    feat_has_z = true;
+                if (std::fabs(sf.normal[1]) > 0.90)
+                    feat_has_y = true;
+            }
+        }
+        if (has_feat_filter && !feat_has_z && feat_has_y)
+            up_axis = 1;
+        else if (!model_has_z)
+            up_axis = 1;
+    }
+
+    // Compute local reference bbox: when filtering by feature, anchor role=top|bottom to that
+    // feature's own geometry bounds rather than the whole-part global bbox!
+    Aabb3 ref_bbox;
+    if (has_feat_filter) {
+        for (const auto &sf : topo->surfaces) {
+            if (surface_matches_feat(sf) && sf.bbox.valid()) {
+                ref_bbox.expand(sf.bbox.lo[0], sf.bbox.lo[1], sf.bbox.lo[2]);
+                ref_bbox.expand(sf.bbox.hi[0], sf.bbox.hi[1], sf.bbox.hi[2]);
+            }
+        }
+        if (!ref_bbox.valid() && select_kind == "edge") {
+            for (const auto &te : topo->edges) {
+                if (edge_matches_feat(te) && te.bbox.valid()) {
+                    ref_bbox.expand(te.bbox.lo[0], te.bbox.lo[1], te.bbox.lo[2]);
+                    ref_bbox.expand(te.bbox.hi[0], te.bbox.hi[1], te.bbox.hi[2]);
                 }
             }
-            if (!has_z_planes)
-                up_axis = 1;
         }
+    }
+    if (!ref_bbox.valid())
+        ref_bbox = topo->global_bbox;
 
+    const double role_pos_tol = std::max(tol_mm, 0.15);
+
+    // Pre-classify local top/bottom/side faces relative to ref_bbox & up_axis (supports sloped tops!)
+    bool has_flat_top = false;
+    bool has_flat_bottom = false;
+    if (ref_bbox.valid()) {
+        for (const auto &sf : topo->surfaces) {
+            if (has_feat_filter && !surface_matches_feat(sf))
+                continue;
+            if (sf.has_normal) {
+                if (sf.normal[up_axis] > 0.95 &&
+                    std::fabs(sf.bbox.hi[up_axis] - ref_bbox.hi[up_axis]) <= role_pos_tol)
+                    has_flat_top = true;
+                if (sf.normal[up_axis] < -0.95 &&
+                    std::fabs(sf.bbox.lo[up_axis] - ref_bbox.lo[up_axis]) <= role_pos_tol)
+                    has_flat_bottom = true;
+            }
+        }
+    }
+
+    auto is_local_top_face = [&](const TopoSurface &sf) -> bool {
+        if (!ref_bbox.valid() || !sf.bbox.valid())
+            return false;
+        const double hi_gap = std::fabs(sf.bbox.hi[up_axis] - ref_bbox.hi[up_axis]);
+        if (sf.has_normal) {
+            if (has_flat_top)
+                return sf.normal[up_axis] > 0.95 && hi_gap <= role_pos_tol;
+            return sf.normal[up_axis] > 0.50 && hi_gap <= std::max(role_pos_tol, 0.25);
+        }
+        // Non-planar cap at the top of the feature (e.g. domed/lofted top)
+        return !has_flat_top && hi_gap <= role_pos_tol &&
+               (sf.bbox.hi[up_axis] - sf.bbox.lo[up_axis]) <
+                   0.5 * std::max(1e-3, ref_bbox.hi[up_axis] - ref_bbox.lo[up_axis]);
+    };
+
+    auto is_local_bottom_face = [&](const TopoSurface &sf) -> bool {
+        if (!ref_bbox.valid() || !sf.bbox.valid())
+            return false;
+        const double lo_gap = std::fabs(sf.bbox.lo[up_axis] - ref_bbox.lo[up_axis]);
+        if (sf.has_normal) {
+            if (has_flat_bottom)
+                return sf.normal[up_axis] < -0.95 && lo_gap <= role_pos_tol;
+            return sf.normal[up_axis] < -0.50 && lo_gap <= std::max(role_pos_tol, 0.25);
+        }
+        return !has_flat_bottom && lo_gap <= role_pos_tol &&
+               (sf.bbox.hi[up_axis] - sf.bbox.lo[up_axis]) <
+                   0.5 * std::max(1e-3, ref_bbox.hi[up_axis] - ref_bbox.lo[up_axis]);
+    };
+
+    auto is_local_side_face = [&](const TopoSurface &sf) -> bool {
+        if (sf.has_axis && (sf.type == "cylinder" || sf.type == "cone"))
+            return true;
+        if (sf.has_normal && std::fabs(sf.normal[up_axis]) < 0.45)
+            return true;
+        return sf.role == "side";
+    };
+
+    if (select_kind == "face") {
         struct ScoredFace {
             const TopoSurface *sf;
             double score;
@@ -310,14 +450,9 @@ J resolve_selector_v2(DaemonSessionState &session, ProMdl mdl, const J &sel,
             bool ok = true;
             double penalty = 0.0;
 
-            if (filter_feat_id >= 0 && sf.feature_id != filter_feat_id)
+            if (!surface_matches_feat(sf)) {
                 ok = false;
-            if (!filter_feat_name.empty()) {
-                std::string up_fn = sf.feature_name;
-                std::transform(up_fn.begin(), up_fn.end(), up_fn.begin(),
-                               [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-                if (up_fn != filter_feat_name)
-                    ok = false;
+                penalty += 100.0;
             }
             if (!role.empty()) {
                 bool role_ok = false;
@@ -325,31 +460,24 @@ J resolve_selector_v2(DaemonSessionState &session, ProMdl mdl, const J &sel,
                     role_ok = sf.is_inner || sf.role == "inner";
                 } else if (role == "outer") {
                     role_ok = !sf.is_inner && sf.role != "inner";
+                } else if (role == "top") {
+                    role_ok = is_local_top_face(sf) || (!has_feat_filter && sf.role == "top");
+                } else if (role == "bottom") {
+                    role_ok = is_local_bottom_face(sf) || (!has_feat_filter && sf.role == "bottom");
+                } else if (role == "side") {
+                    role_ok = is_local_side_face(sf);
                 } else {
                     role_ok = (sf.role == role);
-                    if (!role_ok && role == "side" && sf.has_axis &&
-                        (sf.type == "cylinder" || sf.type == "cone")) {
-                        role_ok = true;
-                    }
-                    if (!role_ok && sf.has_normal && topo->global_bbox.valid()) {
-                        if (role == "top")
-                            role_ok = sf.normal[up_axis] > 0.95 &&
-                                      std::fabs(sf.bbox.hi[up_axis] - topo->global_bbox.hi[up_axis]) <=
-                                          std::max(tol_mm, 0.1);
-                        else if (role == "bottom")
-                            role_ok = sf.normal[up_axis] < -0.95 &&
-                                      std::fabs(sf.bbox.lo[up_axis] - topo->global_bbox.lo[up_axis]) <=
-                                          std::max(tol_mm, 0.1);
-                        else if (role == "side")
-                            role_ok = std::fabs(sf.normal[up_axis]) < 0.25;
-                    }
                 }
-                if (!role_ok)
+                if (!role_ok) {
                     ok = false;
+                    penalty += 5.0;
+                }
             }
             if (has_normal) {
                 if (!sf.has_normal) {
                     ok = false;
+                    penalty += 10.0;
                 } else {
                     double d = sf.normal[0] * wn[0] + sf.normal[1] * wn[1] + sf.normal[2] * wn[2];
                     if (d < cos_tol) {
@@ -383,6 +511,7 @@ J resolve_selector_v2(DaemonSessionState &session, ProMdl mdl, const J &sel,
         auto face_cand = [](const TopoSurface &sf) -> J {
             J c = {{"id", sf.id},
                    {"feature", sf.feature_name},
+                   {"feature_id", sf.feature_id},
                    {"role", sf.role},
                    {"area_mm2", std::round(sf.area_mm2 * 100.0) / 100.0},
                    {"point", {sf.bbox.center(0), sf.bbox.center(1), sf.bbox.center(2)}}};
@@ -427,17 +556,33 @@ J resolve_selector_v2(DaemonSessionState &session, ProMdl mdl, const J &sel,
         std::vector<ScoredEdge> matches;
         std::vector<ScoredEdge> near_misses;
 
-        const double z_hi = topo->global_bbox.hi[2];
-        const double z_lo = topo->global_bbox.lo[2];
-        const double z_tol = std::max(tol_mm, 0.15);
+        std::unordered_set<int> top_surf_ids;
+        std::unordered_set<int> bottom_surf_ids;
+        std::unordered_set<int> side_surf_ids;
+        for (const auto &sf : topo->surfaces) {
+            if (has_feat_filter && !surface_matches_feat(sf))
+                continue;
+            if (is_local_top_face(sf))
+                top_surf_ids.insert(sf.id);
+            if (is_local_bottom_face(sf))
+                bottom_surf_ids.insert(sf.id);
+            if (is_local_side_face(sf))
+                side_surf_ids.insert(sf.id);
+        }
+
+        const double ref_hi = ref_bbox.hi[up_axis];
+        const double ref_lo = ref_bbox.lo[up_axis];
+        const double ref_span = std::max(0.0, ref_hi - ref_lo);
+        const double z_tol = role_pos_tol;
 
         for (const auto &te : topo->edges) {
             bool ok = true;
             double penalty = 0.0;
 
-            if (filter_feat_id >= 0 && te.feature_id != filter_feat_id &&
-                te.adj_feat_ids[0] != filter_feat_id && te.adj_feat_ids[1] != filter_feat_id)
+            if (!edge_matches_feat(te)) {
                 ok = false;
+                penalty += 100.0;
+            }
             if (!curve_type.empty()) {
                 if (curve_type == "circle") {
                     if (te.curve_type != "circle" && te.curve_type != "arc")
@@ -446,19 +591,51 @@ J resolve_selector_v2(DaemonSessionState &session, ProMdl mdl, const J &sel,
                     ok = false;
                 }
             }
-            if (!role.empty() && topo->global_bbox.valid()) {
+            if (!role.empty() && ref_bbox.valid()) {
+                const bool adj_top = top_surf_ids.count(te.adj_surf_ids[0]) > 0 ||
+                                     top_surf_ids.count(te.adj_surf_ids[1]) > 0;
+                const bool adj_bottom = bottom_surf_ids.count(te.adj_surf_ids[0]) > 0 ||
+                                        bottom_surf_ids.count(te.adj_surf_ids[1]) > 0;
+                const bool both_side = side_surf_ids.count(te.adj_surf_ids[0]) > 0 &&
+                                       side_surf_ids.count(te.adj_surf_ids[1]) > 0;
                 if (role == "top") {
-                    if (std::fabs(te.bbox.lo[2] - z_hi) > z_tol ||
-                        std::fabs(te.bbox.hi[2] - z_hi) > z_tol)
+                    const bool coord_top = te.bbox.valid() &&
+                                           std::fabs(te.bbox.lo[up_axis] - ref_hi) <= z_tol &&
+                                           std::fabs(te.bbox.hi[up_axis] - ref_hi) <= z_tol;
+                    // Adjacent to a local top face (including sloped tops or drafted cones)
+                    const bool topo_top = adj_top &&
+                                          (!has_flat_top ||
+                                           (te.bbox.valid() &&
+                                            te.bbox.hi[up_axis] >= ref_hi - std::max(z_tol, 0.25))) &&
+                                          (!te.bbox.valid() || ref_span < 0.2 ||
+                                           te.bbox.hi[up_axis] > ref_lo + 0.35 * ref_span);
+                    if (!coord_top && !topo_top) {
                         ok = false;
+                        if (te.bbox.valid())
+                            penalty += std::fabs(te.bbox.hi[up_axis] - ref_hi);
+                    }
                 } else if (role == "bottom") {
-                    if (std::fabs(te.bbox.lo[2] - z_lo) > z_tol ||
-                        std::fabs(te.bbox.hi[2] - z_lo) > z_tol)
+                    const bool coord_bot = te.bbox.valid() &&
+                                           std::fabs(te.bbox.lo[up_axis] - ref_lo) <= z_tol &&
+                                           std::fabs(te.bbox.hi[up_axis] - ref_lo) <= z_tol;
+                    const bool topo_bot = adj_bottom &&
+                                          (!has_flat_bottom ||
+                                           (te.bbox.valid() &&
+                                            te.bbox.lo[up_axis] <= ref_lo + std::max(z_tol, 0.25))) &&
+                                          (!te.bbox.valid() || ref_span < 0.2 ||
+                                           te.bbox.lo[up_axis] < ref_hi - 0.35 * ref_span);
+                    if (!coord_bot && !topo_bot) {
                         ok = false;
+                        if (te.bbox.valid())
+                            penalty += std::fabs(te.bbox.lo[up_axis] - ref_lo);
+                    }
                 } else if (role == "side") {
-                    // Vertical/side edges span between bottom and top
-                    if ((te.bbox.hi[2] - te.bbox.lo[2]) < 0.2)
+                    // Vertical/side edges span along up_axis or join two side faces
+                    if (!both_side && (!te.bbox.valid() ||
+                                       (te.bbox.hi[up_axis] - te.bbox.lo[up_axis]) < 0.2)) {
                         ok = false;
+                        penalty += 5.0;
+                    }
                 }
             }
             if (has_point) {
@@ -530,7 +707,8 @@ J resolve_selector_v2(DaemonSessionState &session, ProMdl mdl, const J &sel,
                    {"curve_type", te.curve_type},
                    {"length_mm", std::round(te.length_mm * 100.0) / 100.0},
                    {"point", {te.midpoint[0], te.midpoint[1], te.midpoint[2]}},
-                   {"feature_id", te.feature_id}};
+                   {"feature_id", te.feature_id},
+                   {"adj_feat_ids", {te.adj_feat_ids[0], te.adj_feat_ids[1]}}};
             if (!adj.empty())
                 c["adjacent_normals"] = std::move(adj);
             return c;
@@ -807,8 +985,7 @@ bool try_fast_inline_extrude(DaemonSessionState &session, const J &op, bool is_c
     if (op.contains("plane") && !op["plane"].is_string())
         return false;
     std::string raw_plane = op.value("plane", "XY");
-    std::string plane_s =
-        (raw_plane == "TOP" || raw_plane == "top") ? "XY" : canonical_plane_str(raw_plane);
+    std::string plane_s = canonical_plane_str(raw_plane);
     if (plane_s != "XY" && plane_s != "XZ" && plane_s != "YZ")
         return false;
 
@@ -1366,23 +1543,10 @@ bool resolve_plane_or_quilt_ref(DaemonSessionState &session, const J &spec, int 
         std::string up = s;
         std::transform(up.begin(), up.end(), up.begin(),
                        [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-        // Check explicit principal shorthands first
-        if (up == "XY" || up == "XZ" || up == "YZ") {
-            std::array<int, 3> dtm = get_principal_datum_sids(session, board);
-            int idx = (up == "YZ") ? 0 : (up == "XZ") ? 1 : 2;
-            if (dtm[static_cast<size_t>(idx)] >= 0) {
-                out_id = dtm[static_cast<size_t>(idx)];
-                out_type = PRO_SURFACE;
-                return true;
-            }
-        }
-        // Try feature name lookup (matches FRONT/TOP/RIGHT or custom @datum_plane / @quilt)
-        ProFeature f = {};
-        if (find_feature_by_label(s, f) && extract_from_feat(f))
-            return true;
-        // Fallback standard datum plane aliases
-        if (up == "FRONT" || up == "TOP" || up == "RIGHT") {
-            std::string cp = (up == "TOP") ? "XY" : canonical_plane_str(up);
+        // Check canonical Z-up principal shorthands first (XY/TOP=+Z, XZ/FRONT=-Y, YZ/RIGHT=+X)
+        if (up == "XY" || up == "XZ" || up == "YZ" || up == "TOP" || up == "FRONT" ||
+            up == "RIGHT") {
+            std::string cp = canonical_plane_str(up);
             std::array<int, 3> dtm = get_principal_datum_sids(session, board);
             int idx = (cp == "YZ") ? 0 : (cp == "XZ") ? 1 : 2;
             if (dtm[static_cast<size_t>(idx)] >= 0) {
@@ -1391,6 +1555,10 @@ bool resolve_plane_or_quilt_ref(DaemonSessionState &session, const J &spec, int 
                 return true;
             }
         }
+        // Try feature name lookup (matches custom @datum_plane / @quilt labels)
+        ProFeature f = {};
+        if (find_feature_by_label(s, f) && extract_from_feat(f))
+            return true;
         return false;
     }
     if (spec.is_object()) {
@@ -1932,7 +2100,7 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
                                [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
                 if (up == "XY" || up == "XZ" || up == "YZ" || up == "TOP" || up == "FRONT" ||
                     up == "RIGHT") {
-                    plane_s = (up == "TOP") ? "XY" : canonical_plane_str(raw_plane);
+                    plane_s = canonical_plane_str(raw_plane);
                 } else {
                     int psid = -1;
                     ProType pt = PRO_SURFACE;
@@ -2220,6 +2388,125 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
         return;
     }
 
+    // Normalize datum_axis: support origin+direction, point1+point2 / points, plane1+plane2 / planes,
+    // or references (resolving shorthand plane names and Selector v2 objects safely without crashing).
+    if (kind == "datum_axis") {
+        auto normalize_axis_ref = [&](const J &item) -> J {
+            if (item.is_string()) {
+                int sid = -1;
+                ProType pt = PRO_SURFACE;
+                if (resolve_plane_or_quilt_ref(session, item, sid, pt, false) && sid > 0)
+                    return J{{"kind", "surface"}, {"id", sid}};
+                std::string s = item.get<std::string>();
+                if (!s.empty() && s[0] == '@')
+                    s = s.substr(1);
+                return J{{"kind", "datum_feature"}, {"label", s}};
+            }
+            if (item.is_object() && item.contains("select")) {
+                std::string def_sel = item.value("select", "face");
+                J resolved = resolve_selector_v2(session, board, item, def_sel);
+                if (!resolved.empty())
+                    return resolved[0];
+            }
+            return item;
+        };
+
+        auto is_vec3 = [](const J &v) -> bool {
+            return v.is_array() && v.size() == 3 && v[0].is_number() && v[1].is_number() &&
+                   v[2].is_number() && std::isfinite(v[0].get<double>()) &&
+                   std::isfinite(v[1].get<double>()) && std::isfinite(v[2].get<double>());
+        };
+
+        auto create_two_point_refs = [&](const std::array<double, 3> &p1,
+                                         const std::array<double, 3> &p2) -> J {
+            double dx = p2[0] - p1[0], dy = p2[1] - p1[1], dz = p2[2] - p1[2];
+            if (std::sqrt(dx * dx + dy * dy + dz * dz) < 1e-6)
+                throw std::runtime_error(
+                    "datum_axis two-point construction requires distinct points (>= 1e-6 mm apart).");
+            std::string pt_feat_label = label + "_pts";
+            J pts_op = {
+                {"op", "datum_points"},
+                {"label", pt_feat_label},
+                {"points",
+                 J::array({J{{"name", label + "_p1"}, {"position", {p1[0], p1[1], p1[2]}}},
+                           J{{"name", label + "_p2"}, {"position", {p2[0], p2[1], p2[2]}}}})},
+            };
+            operation_position = op_index;
+            execute_operation(pts_op);
+            ProFeature pt_feat = feature(pt_feat_label);
+            J pt_ids = J::array();
+            CK(ProFeatureGeomitemVisit(&pt_feat, PRO_POINT, collect_geom_ids, nullptr, &pt_ids));
+            if (pt_ids.size() < 2)
+                throw std::runtime_error(
+                    "datum_axis helper datum_points did not produce 2 point geomitems.");
+            return J::array({J{{"kind", "point"}, {"id", pt_ids[0]["id"].get<int>()}},
+                             J{{"kind", "point"}, {"id", pt_ids[1]["id"].get<int>()}}});
+        };
+
+        bool has_refs = op.contains("references") && op["references"].is_array() &&
+                        !op["references"].empty();
+        if (!has_refs) {
+            if (op.contains("origin") && op.contains("direction")) {
+                if (!is_vec3(op["origin"]) || !is_vec3(op["direction"]))
+                    throw std::runtime_error(
+                        "datum_axis origin and direction must be finite 3D [x,y,z] vectors.");
+                std::array<double, 3> o = {op["origin"][0].get<double>(),
+                                           op["origin"][1].get<double>(),
+                                           op["origin"][2].get<double>()};
+                std::array<double, 3> d = {op["direction"][0].get<double>(),
+                                           op["direction"][1].get<double>(),
+                                           op["direction"][2].get<double>()};
+                double dlen = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                if (dlen < 1e-9)
+                    throw std::runtime_error("datum_axis direction must be a non-zero vector.");
+                double span = std::max(1.0, op.value("length_mm", op.value("span_mm", 20.0)));
+                std::array<double, 3> p2 = {o[0] + d[0] / dlen * span, o[1] + d[1] / dlen * span,
+                                            o[2] + d[2] / dlen * span};
+                op["references"] = create_two_point_refs(o, p2);
+            } else if (op.contains("point1") && op.contains("point2") && is_vec3(op["point1"]) &&
+                       is_vec3(op["point2"])) {
+                std::array<double, 3> p1 = {op["point1"][0].get<double>(),
+                                            op["point1"][1].get<double>(),
+                                            op["point1"][2].get<double>()};
+                std::array<double, 3> p2 = {op["point2"][0].get<double>(),
+                                            op["point2"][1].get<double>(),
+                                            op["point2"][2].get<double>()};
+                op["references"] = create_two_point_refs(p1, p2);
+            } else if (op.contains("points") && op["points"].is_array() &&
+                       op["points"].size() == 2 && is_vec3(op["points"][0]) &&
+                       is_vec3(op["points"][1])) {
+                std::array<double, 3> p1 = {op["points"][0][0].get<double>(),
+                                            op["points"][0][1].get<double>(),
+                                            op["points"][0][2].get<double>()};
+                std::array<double, 3> p2 = {op["points"][1][0].get<double>(),
+                                            op["points"][1][1].get<double>(),
+                                            op["points"][1][2].get<double>()};
+                op["references"] = create_two_point_refs(p1, p2);
+            } else if (op.contains("plane1") && op.contains("plane2")) {
+                op["references"] = J::array(
+                    {normalize_axis_ref(op["plane1"]), normalize_axis_ref(op["plane2"])});
+            } else if (op.contains("planes") && op["planes"].is_array() &&
+                       op["planes"].size() == 2) {
+                op["references"] = J::array(
+                    {normalize_axis_ref(op["planes"][0]), normalize_axis_ref(op["planes"][1])});
+            } else {
+                throw std::runtime_error(
+                    "datum_axis requires 'references' (non-empty array), 'origin'+'direction', "
+                    "'point1'+'point2'/'points', or 'plane1'+'plane2'/'planes'.");
+            }
+        } else {
+            J norm_refs = J::array();
+            for (const auto &r : op["references"])
+                norm_refs.push_back(normalize_axis_ref(r));
+            op["references"] = std::move(norm_refs);
+        }
+        operation_position = op_index;
+        execute_operation(op);
+        created_labels.push_back(label);
+        session.invalidate_topo_cache(board);
+        return;
+    }
+
     // Normalize set_parameter -> set_parameters
     if (kind == "set_parameter") {
         op["op"] = "set_parameters";
@@ -2288,7 +2575,7 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
                                [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
                 if (up == "XY" || up == "XZ" || up == "YZ" || up == "TOP" || up == "FRONT" ||
                     up == "RIGHT") {
-                    plane_s = (up == "TOP") ? "XY" : canonical_plane_str(raw_plane);
+                    plane_s = canonical_plane_str(raw_plane);
                 } else {
                     int psid = -1;
                     ProType pt = PRO_SURFACE;
@@ -2604,11 +2891,10 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
         return;
     }
 
-    // Normalize sketch plane shorthand, text autodim guard & sensible arc/spline tolerance default
+    // Normalize sketch plane shorthand, text rigid solve & sensible arc/spline tolerance default
     if (kind == "sketch") {
         if (op.contains("plane") && op["plane"].is_string()) {
-            std::string rp = op["plane"].get<std::string>();
-            op["plane"] = (rp == "TOP" || rp == "top") ? "XY" : canonical_plane_str(rp);
+            op["plane"] = canonical_plane_str(op["plane"].get<std::string>());
         }
         bool has_text_ent = false;
         if (op.contains("entities") && op["entities"].is_array()) {
@@ -2619,9 +2905,7 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
                 }
             }
         }
-        if (has_text_ent) {
-            op["dimensioning"] = "autodim";
-        } else if (!op.contains("dimensioning")) {
+        if (has_text_ent || !op.contains("dimensioning")) {
             op["dimensioning"] = "coordinates";
         }
         if (!op.contains("constraints"))
@@ -2707,8 +2991,7 @@ void execute_v2_op(DaemonSessionState &session, const J &raw_op, int op_index,
         resolve_loft_slots(session, op, "guides");
     } else if (kind == "traj_rib") {
         if (op.contains("plane") && op["plane"].is_string()) {
-            std::string rp = op["plane"].get<std::string>();
-            op["plane"] = (rp == "TOP" || rp == "top") ? "XY" : canonical_plane_str(rp);
+            op["plane"] = canonical_plane_str(op["plane"].get<std::string>());
         } else if (op.contains("plane") && op["plane"].is_object() && op["plane"].contains("select")) {
             J resolved = resolve_selector_v2(session, board, op["plane"], "face");
             if (!resolved.empty())
@@ -2950,7 +3233,23 @@ J handle_v2_exec_plan(JobContext &ctx, const J &req) {
     const bool create_mode = req.value("create", false);
     const std::string model_type_str = req.value("model_type", "part");
     const bool do_save = req.value("save", true);
-    const bool do_verify_reload = req.value("verify_reload", true);
+    bool do_verify_reload = req.value("verify_reload", true);
+    std::string verify_mode = req.value("verify_mode", "");
+    std::transform(verify_mode.begin(), verify_mode.end(), verify_mode.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (verify_mode == "memory_fast" || verify_mode == "fast") {
+        do_verify_reload = false;
+        verify_mode = "memory_fast";
+    } else if (verify_mode == "reload") {
+        do_verify_reload = true;
+    } else if (verify_mode.empty()) {
+        verify_mode = do_verify_reload ? "reload" : "memory_fast";
+    } else {
+        return ctx.err("VALIDATION_ERROR",
+                       "Invalid verify_mode '" + verify_mode +
+                           "'. Allowed: reload, memory_fast.",
+                       "preflight_params");
+    }
     const J ops = req.contains("ops") && req["ops"].is_array() ? req["ops"] : J::array();
 
     if (target.empty())
@@ -3340,6 +3639,7 @@ J handle_v2_exec_plan(JobContext &ctx, const J &req) {
     if (do_save) {
         const auto t_save0 = std::chrono::steady_clock::now();
         ctx.set_stage("save_backup");
+        ScopedWorkDir wd_save(out_dir.wstring());
         ProPath dest = {};
         wcscpy_s(dest, PRO_PATH_SIZE, out_dir.wstring().c_str());
         ProError serr = ProMdlnameBackup(board, dest);
@@ -3451,6 +3751,8 @@ J handle_v2_exec_plan(JobContext &ctx, const J &req) {
             sub_req["save"] = do_save;
         if (!sub_req.contains("verify_reload"))
             sub_req["verify_reload"] = do_verify_reload;
+        if (!sub_req.contains("verify_mode"))
+            sub_req["verify_mode"] = verify_mode;
         J sub_resp = (dkind == "mirror_part") ? handle_v2_mirror_part(ctx, sub_req)
                                               : handle_v2_split_bodies(ctx, sub_req);
         if (!sub_resp.value("ok", false))
@@ -3473,7 +3775,8 @@ J handle_v2_exec_plan(JobContext &ctx, const J &req) {
         {"fingerprint", final_summary.to_fingerprint_json()},
         {"changes", {{"created", created_labels}, {"modified", J::array()}, {"deleted", J::array()}}},
         {"verified",
-         {{"saved_reloaded", saved_reloaded},
+         {{"verify_mode", verify_mode},
+          {"saved_reloaded", saved_reloaded},
           {"fingerprint_matched", fp_matched},
           {"assertions_passed", assertions_passed}}},
         {"produced_models", std::move(produced_models)},
@@ -3488,6 +3791,163 @@ J handle_v2_exec_plan(JobContext &ctx, const J &req) {
     if (!preview_out.empty())
         data["preview_path"] = preview_out;
     return ctx.ok(std::move(data));
+}
+
+// ============================================================================
+// Command: v2_batch_exec (single-IPC sequential batch model construction)
+// ============================================================================
+J handle_v2_batch_exec(JobContext &ctx, const J &req) {
+    const auto t_batch0 = std::chrono::steady_clock::now();
+    if (!req.contains("items") || !req["items"].is_array() || req["items"].empty()) {
+        return ctx.err("VALIDATION_ERROR",
+                       "items must be a non-empty array for v2_batch_exec.", "batch_exec_preflight");
+    }
+    const J &items = req["items"];
+    const bool stop_on_error = req.value("stop_on_error", false);
+    const std::string default_work_dir =
+        req.value("work_dir", req.value("default_work_dir", std::string()));
+    const std::string default_verify_mode =
+        req.value("verify_mode", req.value("default_verify_mode", std::string("memory_fast")));
+    const bool default_save = req.value("save", true);
+    const std::string default_tmpl = req.value("template_path", std::string());
+    const bool has_default_overwrite = req.contains("overwrite") && req["overwrite"].is_boolean();
+    const bool default_overwrite = has_default_overwrite ? req["overwrite"].get<bool>() : false;
+
+    J results = J::array();
+    int succeeded = 0;
+    int failed = 0;
+    bool stopped_early = false;
+
+    for (size_t idx = 0; idx < items.size(); ++idx) {
+        const auto t_item0 = std::chrono::steady_clock::now();
+        ctx.set_stage("batch_exec_" + std::to_string(idx), static_cast<int>(idx));
+        const J &raw_item = items[idx];
+        if (!raw_item.is_object()) {
+            ++failed;
+            results.push_back({
+                {"index", static_cast<int>(idx)},
+                {"target", ""},
+                {"cmd", "v2_exec_plan"},
+                {"ok", false},
+                {"elapsed_ms", 0},
+                {"error", {{"code", "VALIDATION_ERROR"}, {"message", "Batch item must be an object."}}},
+            });
+            if (stop_on_error) {
+                stopped_early = (idx + 1 < items.size());
+                break;
+            }
+            continue;
+        }
+
+        J sub_req = raw_item;
+        if (!default_work_dir.empty() &&
+            (!sub_req.contains("work_dir") || !sub_req["work_dir"].is_string() ||
+             sub_req["work_dir"].get<std::string>().empty())) {
+            sub_req["work_dir"] = default_work_dir;
+        }
+        if (!sub_req.contains("save"))
+            sub_req["save"] = default_save;
+        if (!sub_req.contains("verify_mode") && !sub_req.contains("verify_reload")) {
+            sub_req["verify_mode"] = default_verify_mode;
+            sub_req["verify_reload"] = (default_verify_mode == "reload");
+        } else if (sub_req.contains("verify_mode") && !sub_req.contains("verify_reload")) {
+            std::string vm = sub_req["verify_mode"].is_string()
+                                 ? sub_req["verify_mode"].get<std::string>()
+                                 : std::string("memory_fast");
+            std::transform(vm.begin(), vm.end(), vm.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            sub_req["verify_reload"] = (vm == "reload");
+        }
+        if (!default_tmpl.empty() && !sub_req.contains("template_path"))
+            sub_req["template_path"] = default_tmpl;
+        if (has_default_overwrite && !sub_req.contains("overwrite"))
+            sub_req["overwrite"] = default_overwrite;
+
+        // Detect specialized single-op dispatch (mirror_part / split_bodies / import) seamlessly
+        std::string item_cmd = sub_req.value("cmd", std::string());
+        if (item_cmd.empty() && sub_req.contains("ops") && sub_req["ops"].is_array() &&
+            sub_req["ops"].size() == 1 && sub_req["ops"][0].is_object()) {
+            const J &op0 = sub_req["ops"][0];
+            std::string op_kind = op0.value("op", std::string());
+            if (op_kind == "mirror_part" || op_kind == "split_bodies") {
+                J merged = op0;
+                if (op0.contains("params") && op0["params"].is_object()) {
+                    for (auto it = op0["params"].begin(); it != op0["params"].end(); ++it)
+                        merged[it.key()] = it.value();
+                }
+                if (!merged.contains("target") && sub_req.contains("target"))
+                    merged["target"] = sub_req["target"];
+                if (!merged.contains("work_dir") && sub_req.contains("work_dir"))
+                    merged["work_dir"] = sub_req["work_dir"];
+                if (!merged.contains("save"))
+                    merged["save"] = sub_req["save"];
+                if (!merged.contains("verify_reload"))
+                    merged["verify_reload"] = sub_req.value("verify_reload", false);
+                if (!merged.contains("overwrite") && sub_req.contains("overwrite"))
+                    merged["overwrite"] = sub_req["overwrite"];
+                sub_req = std::move(merged);
+                item_cmd = (op_kind == "mirror_part") ? "v2_mirror_part" : "v2_split_bodies";
+            }
+        }
+        if (item_cmd.empty())
+            item_cmd = "v2_exec_plan";
+
+        J item_resp;
+        try {
+            if (item_cmd == "v2_mirror_part")
+                item_resp = handle_v2_mirror_part(ctx, sub_req);
+            else if (item_cmd == "v2_split_bodies")
+                item_resp = handle_v2_split_bodies(ctx, sub_req);
+            else if (item_cmd == "v2_import")
+                item_resp = handle_v2_import(ctx, sub_req);
+            else
+                item_resp = handle_v2_exec_plan(ctx, sub_req);
+        } catch (const std::exception &ex) {
+            item_resp = ctx.err("EXEC_EXCEPTION", ex.what(), "batch_exec_item");
+        } catch (...) {
+            item_resp = ctx.err("EXEC_EXCEPTION", "Unknown exception in v2_batch_exec item.",
+                                "batch_exec_item");
+        }
+
+        const long long item_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - t_item0)
+                                      .count();
+        const bool item_ok = item_resp.value("ok", false);
+        J entry = {
+            {"index", static_cast<int>(idx)},
+            {"target", raw_item.value("target", sub_req.value("target", std::string()))},
+            {"cmd", item_cmd},
+            {"ok", item_ok},
+            {"elapsed_ms", item_ms},
+        };
+        if (item_ok) {
+            ++succeeded;
+            entry["data"] = item_resp.contains("data") ? item_resp["data"] : J::object();
+        } else {
+            ++failed;
+            entry["error"] = item_resp.contains("error")
+                                 ? item_resp["error"]
+                                 : J{{"code", "UNKNOWN"}, {"message", "Batch item failed."}};
+        }
+        results.push_back(std::move(entry));
+        if (!item_ok && stop_on_error) {
+            stopped_early = (idx + 1 < items.size());
+            break;
+        }
+    }
+
+    const long long total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - t_batch0)
+                                   .count();
+    return ctx.ok({
+        {"total", static_cast<int>(items.size())},
+        {"succeeded", succeeded},
+        {"failed", failed},
+        {"stopped_early", stopped_early},
+        {"verify_mode", default_verify_mode},
+        {"elapsed_ms", total_ms},
+        {"results", std::move(results)},
+    });
 }
 
 ProError apply_absolute_accuracy_mm(DaemonSessionState &session, ProMdl mdl, double accuracy_mm) {

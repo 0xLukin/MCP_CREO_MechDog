@@ -522,7 +522,7 @@ struct DaemonLoadedEntry {
 
 class DaemonSessionState {
   public:
-    static constexpr size_t kMaxLoadedLru = 8;
+    static constexpr size_t kMaxLoadedLru = 32;
     static constexpr size_t kMaxTopoCache = 4;
 
     ProProcessHandle process = {};
@@ -673,15 +673,18 @@ class DaemonSessionState {
     }
 
     // Evict oldest unmodified daemon-loaded models when over cap.
-    // NEVER erases models not loaded by this daemon, modified models, or the user's active GUI model.
-    // Checks ProMdlErase return code: models in use by assemblies (PRO_TK_E_IN_USE) stay tracked!
+    // Bounded to at most kMaxEvictProbes=4 oldest candidates per call, and cools down
+    // unevictable (modified/windowed/E_IN_USE) entries to tail so hot multi-assembly
+    // sessions never trigger O(N) cross-process RPC storms on every load!
     void enforce_lru_cap(ProMdl protect_mdl = nullptr) {
         if (loaded_lru.size() <= kMaxLoadedLru)
             return;
         ProMdl current_gui_mdl = nullptr;
         ProMdlCurrentGet(&current_gui_mdl);
         std::unordered_set<ProMdl> unevictable;
-        while (loaded_lru.size() > kMaxLoadedLru) {
+        constexpr size_t kMaxEvictProbes = 4;
+        size_t probes_used = 0;
+        while (loaded_lru.size() > kMaxLoadedLru && probes_used < kMaxEvictProbes) {
             // Sort candidate indices locally from oldest to newest to avoid O(K) RPCs per eviction
             std::vector<size_t> order;
             order.reserve(loaded_lru.size());
@@ -697,24 +700,30 @@ class DaemonSessionState {
 
             bool evicted_one = false;
             for (size_t idx : order) {
+                if (probes_used >= kMaxEvictProbes)
+                    break;
+                ++probes_used;
                 ProMdl h = loaded_lru[idx].handle;
                 ProBoolean modified = PRO_B_TRUE;
                 if (ProMdlModificationVerify(h, &modified) != PRO_TK_NO_ERROR ||
                     modified == PRO_B_TRUE) {
+                    loaded_lru[idx].last_access_seq = ++access_seq;
                     unevictable.insert(h);
                     continue;
                 }
                 int wid = -1;
                 if (ProMdlWindowGet(h, &wid) == PRO_TK_NO_ERROR && wid >= 0) {
-                    // Protect user GUI window
+                    // Protect user GUI window and cool down to tail
                     loaded_lru[idx].last_access_seq = ++access_seq;
                     unevictable.insert(h);
                     continue;
                 }
+                // Always invalidate local topology/DFM caches BEFORE ProMdlErase so no dangling
+                // ProMdl / ProSurface pointers can ever be touched after Creo frees the model.
+                invalidate_topo_cache(h);
+                invalidate_dfm_cache(h);
                 ProError eerr = ProMdlErase(h);
                 if (eerr == PRO_TK_NO_ERROR) {
-                    invalidate_topo_cache(h);
-                    invalidate_dfm_cache(h);
                     feat_type_cache.erase(h);
                     principal_planes_cache.erase(h);
                     mm_scale_cache.erase(h);
@@ -722,7 +731,8 @@ class DaemonSessionState {
                     evicted_one = true;
                     break;
                 }
-                // Model is referenced by an open assembly (PRO_TK_E_IN_USE) or busy: keep tracking it!
+                // Model is referenced by an open assembly (PRO_TK_E_IN_USE) or busy: cool down to tail!
+                loaded_lru[idx].last_access_seq = ++access_seq;
                 unevictable.insert(h);
             }
             if (!evicted_one)
@@ -732,6 +742,9 @@ class DaemonSessionState {
 
     // Clean all unmodified daemon-loaded models on daemon shutdown.
     void cleanup_all_daemon_loaded() {
+        // Clear all cached topology/DFM entries BEFORE erasing models from Creo session.
+        topo_cache.clear();
+        clear_all_dfm_cache();
         ProMdl current_gui_mdl = nullptr;
         ProMdlCurrentGet(&current_gui_mdl);
         // Multi-pass erase: assemblies first, then leaf parts (avoids PRO_TK_E_IN_USE order failures)
@@ -977,6 +990,7 @@ struct FastSummaryResult {
     std::string accuracy_type = "relative";
     double accuracy_mm = 0.001;
     int external_refs_count = 0;
+    std::vector<std::string> external_refs_targets;
 
     int features_total = 0;
     int features_active = 0;
@@ -1078,6 +1092,9 @@ J handle_v2_assemble(JobContext &ctx, const J &req);
 J handle_v2_dfm_audit(JobContext &ctx, const J &req);
 J handle_v2_dfm_optimize_pull(JobContext &ctx, const J &req);
 J handle_v2_import(JobContext &ctx, const J &req);
+J handle_v2_batch_exec(JobContext &ctx, const J &req);
+J handle_v2_batch_dfm(JobContext &ctx, const J &req);
+J handle_v2_batch_inspect(JobContext &ctx, const J &req);
 
 // Shared Phase 2 helpers (implemented in v2_phase2_part.cpp / v2_exec.cpp)
 ProError apply_absolute_accuracy_mm(DaemonSessionState &session, ProMdl mdl, double accuracy_mm);

@@ -67,13 +67,28 @@ def _xyz(params: dict[str, Any]) -> tuple[float, float, float]:
 
 
 def _project_xyz_to_plane(plane: str, x: float, y: float, z: float) -> tuple[float, float, float]:
-    """Project world (x,y,z) into Creo sketch frame (u, v, offset_along_normal)."""
+    """Project world (x,y,z) into Creo sketch frame (u, v, offset_along_principal_axis).
+
+    Note: In Creo generic_sketch.cpp, XZ (axis='y') datum plane offset moves along world +Y
+    even though the resulting plane normal is flipped to (0, -1, 0).
+    """
     cp = _CANON_PLANE.get(plane.upper(), "XY")
     if cp == "YZ":
         return (round(y, 4), round(z, 4), round(x, 4))
     if cp == "XZ":
-        return (round(x, 4), round(z, 4), round(-y, 4))
+        return (round(x, 4), round(z, 4), round(y, 4))
     return (round(x, 4), round(y, 4), round(z, 4))
+
+
+def _offset_step_sign(plane: str, direction: str) -> float:
+    """Return +1/-1 for how world-axis offset_mm changes when moving along `direction` on `plane`.
+
+    XY (+Z normal, +Z offset) & YZ (+X normal, +X offset): positive=+1, negative=-1.
+    XZ (-Y normal, +Y offset): positive moves along -Y (-1), negative moves along +Y (+1).
+    """
+    cp = _CANON_PLANE.get(plane.upper(), "XY")
+    dir_sign = -1.0 if direction == "negative" else 1.0
+    return -dir_sign if cp == "XZ" else dir_sign
 
 
 def _resolve_frame(
@@ -171,19 +186,57 @@ def _plane_normal_vec(plane: str, direction: str) -> list[float]:
     return [round(nx * sign, 4), round(ny * sign, 4), round(nz * sign, 4)]
 
 
-def _plane_world_bbox(
-    plane: str, u: float, v: float, off: float, r: float, pad: float, half_z: float = 0.25,
+def _offset_interval(off: float, sign: float, back_z: float, reach_z: float) -> tuple[float, float]:
+    a = off - sign * back_z
+    b = off + sign * reach_z
+    return (round(min(a, b), 3), round(max(a, b), 3))
+
+
+def _plane_world_bbox_span(
+    plane: str,
+    u: float,
+    v: float,
+    off_lo: float,
+    off_hi: float,
+    r: float,
+    pad: float,
 ) -> dict[str, list[float]]:
     cp = _CANON_PLANE.get(plane.upper(), "XY")
     if cp == "YZ":
-        return {"min": [round(off - half_z, 3), round(u - r - pad, 3), round(v - r - pad, 3)],
-                "max": [round(off + half_z, 3), round(u + r + pad, 3), round(v + r + pad, 3)]}
+        return {"min": [off_lo, round(u - r - pad, 3), round(v - r - pad, 3)],
+                "max": [off_hi, round(u + r + pad, 3), round(v + r + pad, 3)]}
     if cp == "XZ":
-        y = -off
-        return {"min": [round(u - r - pad, 3), round(y - half_z, 3), round(v - r - pad, 3)],
-                "max": [round(u + r + pad, 3), round(y + half_z, 3), round(v + r + pad, 3)]}
-    return {"min": [round(u - r - pad, 3), round(v - r - pad, 3), round(off - half_z, 3)],
-            "max": [round(u + r + pad, 3), round(v + r + pad, 3), round(off + half_z, 3)]}
+        return {"min": [round(u - r - pad, 3), off_lo, round(v - r - pad, 3)],
+                "max": [round(u + r + pad, 3), off_hi, round(v + r + pad, 3)]}
+    return {"min": [round(u - r - pad, 3), round(v - r - pad, 3), off_lo],
+            "max": [round(u + r + pad, 3), round(v + r + pad, 3), off_hi]}
+
+
+def _plane_world_bbox(
+    plane: str, u: float, v: float, off: float, r: float, pad: float, half_z: float = 0.25,
+) -> dict[str, list[float]]:
+    return _plane_world_bbox_span(plane, u, v, round(off - half_z, 3), round(off + half_z, 3), r, pad)
+
+
+def _plane_rect_bbox_span(
+    plane: str,
+    u_min: float,
+    u_max: float,
+    v_min: float,
+    v_max: float,
+    off_lo: float,
+    off_hi: float,
+    pad: float,
+) -> dict[str, list[float]]:
+    cp = _CANON_PLANE.get(plane.upper(), "XY")
+    if cp == "YZ":
+        return {"min": [off_lo, round(u_min - pad, 3), round(v_min - pad, 3)],
+                "max": [off_hi, round(u_max + pad, 3), round(v_max + pad, 3)]}
+    if cp == "XZ":
+        return {"min": [round(u_min - pad, 3), off_lo, round(v_min - pad, 3)],
+                "max": [round(u_max + pad, 3), off_hi, round(v_max + pad, 3)]}
+    return {"min": [round(u_min - pad, 3), round(v_min - pad, 3), off_lo],
+            "max": [round(u_max + pad, 3), round(v_max + pad, 3), off_hi]}
 
 
 def _plane_rect_bbox(
@@ -196,16 +249,7 @@ def _plane_rect_bbox(
     pad: float,
     half_z: float = 0.25,
 ) -> dict[str, list[float]]:
-    cp = _CANON_PLANE.get(plane.upper(), "XY")
-    if cp == "YZ":
-        return {"min": [round(off - half_z, 3), round(u_min - pad, 3), round(v_min - pad, 3)],
-                "max": [round(off + half_z, 3), round(u_max + pad, 3), round(v_max + pad, 3)]}
-    if cp == "XZ":
-        y = -off
-        return {"min": [round(u_min - pad, 3), round(y - half_z, 3), round(v_min - pad, 3)],
-                "max": [round(u_max + pad, 3), round(y + half_z, 3), round(v_max + pad, 3)]}
-    return {"min": [round(u_min - pad, 3), round(v_min - pad, 3), round(off - half_z, 3)],
-            "max": [round(u_max + pad, 3), round(v_max + pad, 3), round(off + half_z, 3)]}
+    return _plane_rect_bbox_span(plane, u_min, u_max, v_min, v_max, round(off - half_z, 3), round(off + half_z, 3), pad)
 
 
 def _circle_edge_selector(
@@ -217,9 +261,16 @@ def _circle_edge_selector(
     radius: float,
     *,
     tol_mm: float = 0.2,
+    root_sign: float = 0.0,
+    root_reach: float = 0.0,
 ) -> dict[str, Any]:
     pad = max(0.45, radius * 0.25)
     eff_tol = round(max(0.1, tol_mm), 3)
+    if root_reach > 0.0 and abs(root_sign) > 0.5:
+        off_lo, off_hi = _offset_interval(off, root_sign, 0.35, root_reach)
+        bbox = _plane_world_bbox_span(plane, u, v, off_lo, off_hi, radius, pad)
+    else:
+        bbox = _plane_world_bbox(plane, u, v, off, radius, pad, half_z=0.25)
     return {
         "select": "edge",
         "where": {
@@ -227,7 +278,7 @@ def _circle_edge_selector(
             "curve_type": "circle",
             "radius_mm": round(radius, 3),
             "tol_mm": eff_tol,
-            "bbox": _plane_world_bbox(plane, u, v, off, radius, pad, half_z=0.25),
+            "bbox": bbox,
         },
         "cardinality": "many",
     }
@@ -370,7 +421,7 @@ def _lower_boss(op: CompiledOp, warnings: list[str]) -> list[CompiledOp]:
 
     plane, direction, _pull, u, v, off = _resolve_frame(p)
     opp_dir = "negative" if direction == "positive" else "positive"
-    sign = -1.0 if direction == "negative" else 1.0
+    sign = _offset_step_sign(plane, direction)
     z_top = round(off + sign * eff_h, 3)
     hole_depth = _f(p, "hole_depth_mm", round(max(1.0, eff_h - 0.5), 3))
     root_fillet = _f(p, "root_fillet_mm", 0.3)
@@ -406,10 +457,17 @@ def _lower_boss(op: CompiledOp, warnings: list[str]) -> list[CompiledOp]:
 
     # Fillet clean cylindrical root BEFORE adding gussets so Creo keeps 2 intact 180-deg arcs.
     if add_details and root_fillet > 0:
+        boss_root_reach = round(min(eff_h * 0.35, max(0.6, wall_t)), 3)
         out.append(
             CompiledOp(
                 index=op.index, op="round", label=f"{lbl}_root_r",
-                params={"radius_mm": root_fillet, "edges": _circle_edge_selector(f"{lbl}_cyl", plane, u, v, off, outer_dia * 0.5, tol_mm=0.2)},
+                params={
+                    "radius_mm": root_fillet,
+                    "edges": _circle_edge_selector(
+                        f"{lbl}_cyl", plane, u, v, off, outer_dia * 0.5,
+                        tol_mm=0.2, root_sign=sign, root_reach=boss_root_reach,
+                    ),
+                },
             )
         )
 
@@ -423,9 +481,9 @@ def _lower_boss(op: CompiledOp, warnings: list[str]) -> list[CompiledOp]:
         if gusset_count == 4 and plane == "XY":
             # True sloped triangular/trapezoidal gussets on orthogonal XZ & YZ vertical planes
             g_specs = [
-                ("XZ", -v, u + r_in, u + gusset_len),
+                ("XZ", v, u + r_in, u + gusset_len),
                 ("YZ", u, v + r_in, v + gusset_len),
-                ("XZ", -v, u - r_in, u - gusset_len),
+                ("XZ", v, u - r_in, u - gusset_len),
                 ("YZ", u, v - r_in, v - gusset_len),
             ]
             for k, (gp, goff, s_in, s_out) in enumerate(g_specs):
@@ -633,6 +691,11 @@ def _lower_rib_network(op: CompiledOp, warnings: list[str]) -> list[CompiledOp]:
             else:
                 seg_list.append((u - span * 0.5, v + delta, u + span * 0.5, v + delta))
 
+    sign = _offset_step_sign(plane, direction)
+    curved_base = bool(p.get("on_curved_surface", False)) or str(p.get("depth_type", "blind")).lower() in ("to_surface", "to_next")
+    root_reach = round(min(height_mm * 0.6, max(1.2, wall_t * 1.1)), 3)
+    off_lo, off_hi = _offset_interval(off, sign, 0.35, root_reach)
+
     out: list[CompiledOp] = []
     for idx, (x1, y1, x2, y2) in enumerate(seg_list):
         pts = _rect_poly_from_segment(x1, y1, x2, y2, rib_t)
@@ -649,23 +712,23 @@ def _lower_rib_network(op: CompiledOp, warnings: list[str]) -> list[CompiledOp]:
         )
         if add_details and root_fillet > 0:
             xs, ys = [pt[0] for pt in pts], [pt[1] for pt in pts]
-            pad = max(0.3, rib_t * 0.5)
+            pad = max(0.35, rib_t * 0.5)
+            where_root: dict[str, Any] = {
+                "feature": f"@{r_lbl}",
+                "tol_mm": 0.2,
+                "bbox": _plane_rect_bbox_span(plane, min(xs), max(xs), min(ys), max(ys), off_lo, off_hi, pad),
+            }
+            if not curved_base:
+                # 42-deg tolerance captures flat AND sloped shelled cavities (up to 42 deg armor slope)
+                # while strictly rejecting ~89-deg vertical rib side edges.
+                where_root["adjacent_normals"] = [_plane_normal_vec(plane, direction)]
+                where_root["tol_deg"] = 42.0
             out.append(
                 CompiledOp(
                     index=op.index, op="round", label=f"{r_lbl}_root_r",
                     params={
                         "radius_mm": root_fillet,
-                        "edges": {
-                            "select": "edge",
-                            "where": {
-                                "feature": f"@{r_lbl}",
-                                "adjacent_normals": [_plane_normal_vec(plane, direction)],
-                                "tol_deg": 20.0,
-                                "tol_mm": 0.15,
-                                "bbox": _plane_rect_bbox(plane, min(xs), max(xs), min(ys), max(ys), off, pad, half_z=0.25),
-                            },
-                            "cardinality": "many",
-                        },
+                        "edges": {"select": "edge", "where": where_root, "cardinality": "many"},
                     },
                 )
             )
@@ -726,7 +789,7 @@ def _lower_pin_or_mating_half(
         crush_ribs = min(4, crush_ribs)
 
     opp_dir = "negative" if direction == "positive" else "positive"
-    sign = -1.0 if direction == "negative" else 1.0
+    sign = _offset_step_sign(plane, direction)
     out: list[CompiledOp] = []
 
     if side in ("male", "both"):
@@ -833,7 +896,7 @@ def _lower_snap_fit(op: CompiledOp, warnings: list[str]) -> list[CompiledOp]:
 
     plane, direction, pull_dir, u, v, off = _resolve_frame(p)
     opp_dir = "negative" if direction == "positive" else "positive"
-    sign = -1.0 if direction == "negative" else 1.0
+    sign = _offset_step_sign(plane, direction)
     out: list[CompiledOp] = []
 
     if strategy == "pass_through_hole":
@@ -875,7 +938,7 @@ def _lower_snap_fit(op: CompiledOp, warnings: list[str]) -> list[CompiledOp]:
 
     # Side-elevation true cantilever beam (tapered trapezoid if tapered=True) & true lead-angle sloped hook
     side_plane = "XZ" if plane == "XY" else ("XY" if plane == "XZ" else "YZ")
-    side_off = -v if plane == "XY" else (v if plane == "XZ" else u)
+    side_off = v if plane == "XY" else (v if plane == "XZ" else u)
     x_back = round(u - beam_t * 0.5, 4)
     x_front_base = round(u + beam_t * 0.5, 4)
     tip_t = round(max(0.5, beam_t * 0.55), 4) if tapered else beam_t
@@ -989,7 +1052,7 @@ def _lower_hinge_joint(op: CompiledOp, warnings: list[str]) -> list[CompiledOp]:
 
     plane, direction, _pull, u, v, off = _resolve_frame(p)
     opp_dir = "negative" if direction == "positive" else "positive"
-    sign = -1.0 if direction == "negative" else 1.0
+    sign = _offset_step_sign(plane, direction)
     add_details = bool(p.get("add_details", True))
     out: list[CompiledOp] = []
 
@@ -1007,6 +1070,7 @@ def _lower_hinge_joint(op: CompiledOp, warnings: list[str]) -> list[CompiledOp]:
             )
         )
         if add_details:
+            c_off_lo, c_off_hi = _offset_interval(off, sign, 0.35, round(min(knuckle_len * 0.45, 1.2), 3))
             out.append(
                 CompiledOp(
                     index=op.index, op="round", label=f"{lbl}_c_clip_root_r",
@@ -1017,9 +1081,9 @@ def _lower_hinge_joint(op: CompiledOp, warnings: list[str]) -> list[CompiledOp]:
                             "where": {
                                 "feature": f"@{lbl}_c_clip",
                                 "adjacent_normals": [_plane_normal_vec(plane, direction)],
-                                "tol_deg": 20.0,
-                                "tol_mm": 0.15,
-                                "bbox": _plane_world_bbox(plane, u, v, off, r_out, 0.4, half_z=0.25),
+                                "tol_deg": 42.0,
+                                "tol_mm": 0.2,
+                                "bbox": _plane_world_bbox_span(plane, u, v, c_off_lo, c_off_hi, r_out, 0.4),
                             },
                             "cardinality": "many",
                         },
@@ -1034,7 +1098,7 @@ def _lower_hinge_joint(op: CompiledOp, warnings: list[str]) -> list[CompiledOp]:
         u_sk = round(u, 6)
         z_ctr = round(off + sign * neck_len, 6)
         rev_plane = "XZ" if plane == "XY" else "XY"
-        rev_off = round(-v if plane == "XY" else v, 6)
+        rev_off = round(v, 6)
 
         if side in ("male", "both"):
             out.append(

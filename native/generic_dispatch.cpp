@@ -269,23 +269,36 @@ static void execute_operation_body(const J &op) {
             }
         }
     } else if (kind == "datum_axis") {
-        ProElement root = node(nullptr, PRO_E_FEATURE_TREE);
-        integer(root, PRO_E_FEATURE_TYPE, PRO_FEAT_DATUM_AXIS);
-        text(root, PRO_E_STD_FEATURE_NAME, wide(op["label"]).c_str());
-        ProElement cs = node(root, PRO_E_DTMAXIS_CONSTRAINTS);
-        for (auto r : op["references"]) {
-            ProElement c = node(cs, PRO_E_DTMAXIS_CONSTRAINT);
-            integer(c, PRO_E_DTMAXIS_CONSTR_TYPE, PRO_DTMAXIS_CONSTR_TYPE_THRU);
-            ProSelection s = resolve(r);
-            ref(c, PRO_E_DTMAXIS_CONSTR_REF, s);
-            ProSelectionFree(&s);
+        if (!op.contains("references") || !op["references"].is_array() ||
+            op["references"].empty()) {
+            throw std::runtime_error(
+                "datum_axis requires a non-empty 'references' array (e.g. 2 points, 2 planes, or "
+                "1 cylindrical face), or supply origin+direction / plane1+plane2.");
         }
-        ProFeature f = create(root);
-        CK(ProElementFree(&root));
-        remember(op, f);
-        details = feature_axes(&f);
-        auto units = inspect_length_units(board);
-        details["length_unit"] = length_unit_json(units, length_scale_to_mm(board, units));
+        ProElement root = node(nullptr, PRO_E_FEATURE_TREE);
+        try {
+            integer(root, PRO_E_FEATURE_TYPE, PRO_FEAT_DATUM_AXIS);
+            text(root, PRO_E_STD_FEATURE_NAME, wide(op["label"]).c_str());
+            ProElement cs = node(root, PRO_E_DTMAXIS_CONSTRAINTS);
+            for (const auto &r : op["references"]) {
+                ProElement c = node(cs, PRO_E_DTMAXIS_CONSTRAINT);
+                integer(c, PRO_E_DTMAXIS_CONSTR_TYPE, PRO_DTMAXIS_CONSTR_TYPE_THRU);
+                ProSelection s = resolve(r);
+                ref(c, PRO_E_DTMAXIS_CONSTR_REF, s);
+                ProSelectionFree(&s);
+            }
+            ProFeature f = create(root);
+            CK(ProElementFree(&root));
+            root = nullptr;
+            remember(op, f);
+            details = feature_axes(&f);
+            auto units = inspect_length_units(board);
+            details["length_unit"] = length_unit_json(units, length_scale_to_mm(board, units));
+        } catch (...) {
+            if (root)
+                ProElementFree(&root);
+            throw;
+        }
     } else if (kind == "set_dimensions") {
         std::vector<DimensionTarget> targets;
         targets.reserve(op["values"].size());

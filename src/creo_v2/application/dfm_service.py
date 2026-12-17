@@ -5,9 +5,11 @@ from __future__ import annotations
 import inspect
 import json
 import math
+import os
 import tempfile
 import uuid
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,7 +28,7 @@ from creo_v2.domain.errors import CreoV2Error, ErrorCode
 from creo_v2.domain.models import MaterialProfile, ModelRef, SurfaceFinish
 from creo_v2.domain.selector import parse_selector
 from creo_v2.domain.tolerances import ToleranceLink, analyze_tolerance_stackup
-from creo_v2.ports.creo_engine import CreoEnginePort
+from creo_v2.ports.creo_engine import CreoEnginePort, EngineBatchDfmResult
 from creo_v2.ports.dfm_heatmap import DfmHeatmapPort, DfmHeatmapRequest
 from creo_v2.ports.media import ProgressCallback
 from creo_v2.ports.workspace_store import WorkspaceStorePort
@@ -220,8 +222,41 @@ class DfmService:
         self._store = store
         self._heatmap = heatmap_renderer
 
+    @property
+    def has_heatmap_renderer(self) -> bool:
+        return self._heatmap is not None
+
+    def render_heatmap_for_result(
+        self,
+        *,
+        model_name: str,
+        nominal_wall_mm: float,
+        surface_finish: SurfaceFinish,
+        main_pull_dir: tuple[float, float, float],
+        mesh: Any,
+        findings: list[DfmFinding],
+        complexity: Any,
+        output_path: str,
+    ) -> bytes | None:
+        """Thread-safe CPU heatmap render helper for parallel batch/factory_package pipelines."""
+        if self._heatmap is None or mesh is None or not getattr(mesh, "triangles", None):
+            return None
+        hm = self._heatmap.render_heatmap(
+            DfmHeatmapRequest(
+                model_name=model_name,
+                nominal_wall_mm=nominal_wall_mm,
+                min_draft_deg=SURFACE_FINISH_MIN_DRAFT_DEG.get(surface_finish, 1.5),
+                main_pull_dir=main_pull_dir,
+                mesh=mesh,
+                findings=findings,
+                complexity=complexity,
+                output_path=output_path,
+            )
+        )
+        return hm.image_bytes
+
     def audit(
-        self, *, target: str | dict[str, Any] | ModelRef,
+        self, *, target: str | dict[str, Any] | ModelRef = "",
         main_pull_dir: list[float] | tuple[float, float, float] | None = None,
         slider_dirs: list[list[float]] | None = None, material: MaterialProfile = "ABS",
         nominal_wall_mm: float | None = None, surface_finish: SurfaceFinish = "spark_erode",
@@ -229,8 +264,30 @@ class DfmService:
         interference_allowlist: list[dict[str, Any]] | None = None, render_heatmap: bool = False,
         optimize_pull_dir: bool = False, checks: dict[str, Any] | None = None,
         extra_checks: dict[str, Any] | None = None,
+        batch_targets: list[str | dict[str, Any]] | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> DfmOutput:
+        checks_peek = checks or extra_checks or {}
+        eff_batch = batch_targets if batch_targets is not None else (
+            checks_peek.get("batch_targets") if isinstance(checks_peek.get("batch_targets"), list) else None
+        )
+        if eff_batch is not None:
+            return self.batch_audit(
+                targets=eff_batch,
+                main_pull_dir=main_pull_dir,
+                slider_dirs=slider_dirs,
+                material=material,
+                nominal_wall_mm=nominal_wall_mm,
+                surface_finish=surface_finish,
+                shutoff_check=shutoff_check,
+                interference_allowlist=interference_allowlist,
+                render_heatmap=render_heatmap,
+                auto_optimize_pull=optimize_pull_dir or bool(checks_peek.get("auto_optimize_pull", False)),
+                apply_recommended_sliders=bool(checks_peek.get("apply_recommended_sliders", False)),
+                progress_cb=progress_cb,
+            )
+        if not target:
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Either 'target' or 'batch_targets' is required for creo_dfm.", stage="dfm_validate")
         def _report(stage: str, prog: float) -> None:
             if progress_cb is not None:
                 try:
@@ -369,6 +426,12 @@ class DfmService:
         }
         if total_allowed > 0:
             payload["interference_intent_allowed"] = total_allowed
+        rec_sliders = [
+            [round(float(v[0]), 4), round(float(v[1]), 4), round(float(v[2]), 4)]
+            for v in res.recommended_slider_dirs[:3]
+        ]
+        if rec_sliders:
+            payload["recommended_slider_dirs"] = rec_sliders
         if image_path:
             payload["heatmap_path"] = image_path
             payload["heatmap_bytes"] = len(image_bytes) if image_bytes else 0
@@ -460,11 +523,21 @@ class DfmService:
                 "violations": len(en71_res.small_part_violations) + len(en71_res.pinch_gap_violations),
             }
         if full_extra_report:
+            if rec_sliders:
+                full_extra_report["recommended_slider_dirs"] = rec_sliders
             rpath = self._store.save_report(f"dfm_ext_{ref.model_name}", {"target": ref.ref, **full_extra_report})
             try:
                 payload["report_path"] = rpath.resolve().relative_to(self._store.root_dir().resolve()).as_posix()
             except ValueError:
                 payload["report_path"] = str(rpath)
+
+        # Ensure optional recommended_slider_dirs never pushes base envelope over 1,536B
+        while _json_byte_len(payload) > MAX_DFM_ENVELOPE_BYTES and isinstance(payload.get("recommended_slider_dirs"), list):
+            if payload["recommended_slider_dirs"]:
+                payload["recommended_slider_dirs"].pop()
+            else:
+                payload.pop("recommended_slider_dirs", None)
+                break
 
         # Strict <= 1,536 byte envelope guard while preserving category-diverse Selector v2 anchors.
         selected: list[dict[str, Any]] = []
@@ -483,3 +556,220 @@ class DfmService:
         payload["defects"] = selected
         _report("done", 1.0)
         return DfmOutput(payload=payload, image_bytes=image_bytes, image_mime="image/jpeg", image_path=image_path)
+
+    def batch_audit(
+        self,
+        *,
+        targets: list[str | dict[str, Any]],
+        main_pull_dir: list[float] | tuple[float, float, float] | None = None,
+        slider_dirs: list[list[float]] | None = None,
+        material: MaterialProfile = "ABS",
+        nominal_wall_mm: float | None = None,
+        surface_finish: SurfaceFinish = "spark_erode",
+        shutoff_check: bool = True,
+        interference_allowlist: list[dict[str, Any]] | None = None,
+        render_heatmap: bool = False,
+        auto_optimize_pull: bool = False,
+        apply_recommended_sliders: bool = False,
+        stop_on_error: bool = False,
+        progress_cb: ProgressCallback | None = None,
+    ) -> DfmOutput:
+        """Single-IPC batch DFM audit (shared BVH cache + multi-core parallel heatmap rendering)."""
+        if not targets:
+            raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "'batch_targets' must be a non-empty list.", stage="dfm_validate")
+        if render_heatmap and self._heatmap is None:
+            raise CreoV2Error(ErrorCode.CAPABILITY_UNAVAILABLE, "DFM heatmap renderer is unavailable.", stage="dfm_heatmap")
+        if progress_cb is not None:
+            try:
+                progress_cb("batch_dfm_scan", 0.25)
+            except Exception:
+                pass
+
+        norm_allow = _normalize_allowlist(interference_allowlist)
+        default_pull = list(_norm_vec3(main_pull_dir, "main_pull_dir")) if main_pull_dir is not None else None
+        default_sliders = [list(_norm_vec3(d, f"slider_dirs[{i}]")) for i, d in enumerate(slider_dirs)] if slider_dirs else None
+        wdir = str(self._store.root_dir())
+
+        items: list[dict[str, Any]] = []
+        refs: list[ModelRef] = []
+        for idx, raw in enumerate(targets):
+            if isinstance(raw, dict):
+                t_val = raw.get("target") or raw.get("ref")
+                if not isinstance(t_val, str) or not t_val.strip():
+                    raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"batch_targets[{idx}] requires 'target'.", stage="dfm_validate")
+                ref = ModelRef.parse(t_val)
+                refs.append(ref)
+                it = dict(raw)
+                it["target"] = ref.ref
+                it.setdefault("material", material)
+                it.setdefault("surface_finish", surface_finish)
+                if nominal_wall_mm is not None and "nominal_wall_mm" not in it:
+                    it["nominal_wall_mm"] = nominal_wall_mm
+                if "main_pull_dir" not in it:
+                    if default_pull is not None and not bool(it.get("auto_optimize_pull", auto_optimize_pull)):
+                        it["main_pull_dir"] = default_pull
+                    else:
+                        it.setdefault("auto_optimize_pull", True)
+                if default_sliders is not None and "slider_dirs" not in it:
+                    it["slider_dirs"] = default_sliders
+                it.setdefault("shutoff_check", shutoff_check)
+                if norm_allow and "interference_allowlist" not in it:
+                    it["interference_allowlist"] = norm_allow
+                it.setdefault("include_mesh_scalars", render_heatmap)
+                items.append(it)
+            else:
+                ref = ModelRef.parse(str(raw))
+                refs.append(ref)
+                it = {
+                    "target": ref.ref, "material": material, "surface_finish": surface_finish,
+                    "shutoff_check": shutoff_check, "include_mesh_scalars": render_heatmap,
+                    "auto_optimize_pull": auto_optimize_pull or (default_pull is None),
+                }
+                if default_pull is not None and not auto_optimize_pull:
+                    it["main_pull_dir"] = default_pull
+                if default_sliders is not None:
+                    it["slider_dirs"] = default_sliders
+                if nominal_wall_mm is not None:
+                    it["nominal_wall_mm"] = nominal_wall_mm
+                if norm_allow:
+                    it["interference_allowlist"] = norm_allow
+                items.append(it)
+
+        native_res = self._engine.batch_dfm(
+            items, work_dir=wdir, auto_optimize_pull=auto_optimize_pull,
+            apply_recommended_sliders=apply_recommended_sliders,
+            include_mesh_scalars=render_heatmap, stop_on_error=stop_on_error,
+        )
+        full_rows: list[dict[str, Any]] = []
+        compact_rows: list[dict[str, Any]] = []
+        fail_parts: list[str] = []
+
+        if isinstance(native_res, EngineBatchDfmResult):
+            hm_jobs: list[tuple[int, DfmHeatmapRequest]] = []
+            hm_out_dir = Path(tempfile.gettempdir()) / "creo_v2_dfm"
+            if render_heatmap:
+                hm_out_dir.mkdir(parents=True, exist_ok=True)
+            for idx, r in enumerate(native_res.results):
+                ref_i = refs[idx] if idx < len(refs) else ModelRef.parse(r.target or f"part_{idx}")
+                it_cfg = items[idx] if idx < len(items) else {}
+                if r.ok and r.result is not None:
+                    adj_f, _ = _apply_allowlist_to_findings(r.result.findings, norm_allow)
+                    div_f = _diversify_findings(adj_f)
+                    ver = r.result.verdict
+                    if ver == "FAIL":
+                        fail_parts.append(ref_i.model_name)
+                    row_full: dict[str, Any] = {
+                        "target": ref_i.ref, "ok": True, "verdict": ver,
+                        "defects_total": len(div_f),
+                        "complexity": r.result.complexity.model_dump(),
+                        "recommended_slider_dirs": [list(v) for v in r.result.recommended_slider_dirs[:3]],
+                        "defects": [_compact_finding(f, include_sel=True) for f in div_f[:10]],
+                        "elapsed_ms": r.elapsed_ms,
+                    }
+                    if r.pull_opt:
+                        row_full["pull_opt"] = r.pull_opt
+                    full_rows.append(row_full)
+                    compact_rows.append({"part": ref_i.model_name, "v": ver, "d": len(div_f), "sl": r.result.complexity.sliders})
+                    if render_heatmap and self._heatmap is not None and r.result.mesh_scalars is not None and r.result.mesh_scalars.triangles:
+                        fin_key = str(it_cfg.get("surface_finish", surface_finish))
+                        fin_draft = float(SURFACE_FINISH_MIN_DRAFT_DEG.get(fin_key, 1.5)) if fin_key in SURFACE_FINISH_MIN_DRAFT_DEG else 1.5
+                        mp_raw = it_cfg.get("main_pull_dir") or (r.pull_opt.get("recommended_pull_dir") if isinstance(r.pull_opt, dict) else None) or [0.0, 0.0, 1.0]
+                        mp_vec = (float(mp_raw[0]), float(mp_raw[1]), float(mp_raw[2])) if isinstance(mp_raw, (list, tuple)) and len(mp_raw) == 3 else (0.0, 0.0, 1.0)
+                        hm_file = hm_out_dir / f"{ref_i.model_name}_dfm_{uuid.uuid4().hex[:8]}.jpg"
+                        hm_jobs.append((
+                            len(full_rows) - 1,
+                            DfmHeatmapRequest(
+                                model_name=ref_i.model_name,
+                                nominal_wall_mm=float(it_cfg.get("nominal_wall_mm") or nominal_wall_mm or 1.4),
+                                min_draft_deg=fin_draft,
+                                main_pull_dir=mp_vec, mesh=r.result.mesh_scalars,
+                                findings=div_f, complexity=r.result.complexity, output_path=str(hm_file),
+                            ),
+                        ))
+                else:
+                    fail_parts.append(ref_i.model_name)
+                    full_rows.append({"target": ref_i.ref, "ok": False, "verdict": "ERROR", "error": r.error})
+                    compact_rows.append({"part": ref_i.model_name, "v": "ERR"})
+
+            if hm_jobs and self._heatmap is not None:
+                hm_renderer = self._heatmap
+                workers = max(1, min(len(hm_jobs), os.cpu_count() or 4, 8))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futs = [(row_i, pool.submit(hm_renderer.render_heatmap, req)) for row_i, req in hm_jobs]
+                    for row_i, fut in futs:
+                        try:
+                            hm_res = fut.result()
+                            full_rows[row_i]["heatmap_path"] = hm_res.image_path
+                        except Exception:
+                            pass
+            total, ok_c, fail_c = native_res.total, native_res.succeeded, native_res.failed
+            p_cnt, w_cnt, f_cnt, elapsed = native_res.pass_count, native_res.warn_count, native_res.fail_count, native_res.elapsed_ms
+        else:
+            # Graceful fallback for FakeCreoEngine
+            p_cnt = w_cnt = f_cnt = ok_c = fail_c = elapsed = 0
+            for idx, it_cfg in enumerate(items):
+                try:
+                    sub = self.audit(
+                        target=str(it_cfg["target"]),
+                        main_pull_dir=it_cfg.get("main_pull_dir") or (None if it_cfg.get("auto_optimize_pull") else [0.0, 0.0, 1.0]),
+                        slider_dirs=it_cfg.get("slider_dirs"),
+                        material=it_cfg.get("material", material),
+                        nominal_wall_mm=it_cfg.get("nominal_wall_mm", nominal_wall_mm),
+                        surface_finish=it_cfg.get("surface_finish", surface_finish),
+                        shutoff_check=bool(it_cfg.get("shutoff_check", shutoff_check)),
+                        interference_allowlist=interference_allowlist,
+                        render_heatmap=render_heatmap,
+                        optimize_pull_dir=bool(it_cfg.get("auto_optimize_pull", auto_optimize_pull)),
+                    )
+                    ok_c += 1
+                    ver = str(sub.payload.get("verdict", "PASS"))
+                    if ver == "PASS":
+                        p_cnt += 1
+                    elif ver == "WARN":
+                        w_cnt += 1
+                    else:
+                        f_cnt += 1
+                        fail_parts.append(refs[idx].model_name)
+                    full_rows.append(sub.payload)
+                    compact_rows.append({"part": refs[idx].model_name, "v": ver, "d": int(sub.payload.get("defects_total", 0))})
+                except CreoV2Error as exc:
+                    fail_c += 1
+                    fail_parts.append(refs[idx].model_name)
+                    full_rows.append({"target": str(it_cfg["target"]), "ok": False, "error": exc.error.code.value})
+                    compact_rows.append({"part": refs[idx].model_name, "v": "ERR"})
+            total = len(items)
+
+        rpath = self._store.save_report("batch_dfm", {"total": total, "pass": p_cnt, "warn": w_cnt, "fail": f_cnt, "results": full_rows})
+        try:
+            rel_rp = rpath.resolve().relative_to(self._store.root_dir().resolve()).as_posix()
+        except ValueError:
+            rel_rp = str(rpath)
+
+        payload: dict[str, Any] = {
+            "ok": fail_c == 0 and f_cnt == 0,
+            "batch": True,
+            "total": total,
+            "succeeded": ok_c,
+            "failed": fail_c,
+            "pass_count": p_cnt,
+            "warn_count": w_cnt,
+            "fail_count": f_cnt,
+            "fail_parts": fail_parts[:10],
+            "report_path": rel_rp,
+            "elapsed_ms": elapsed,
+            "items": [],
+        }
+        kept_rows: list[dict[str, Any]] = []
+        for row_c in compact_rows:
+            payload["items"] = [*kept_rows, row_c]
+            if _json_byte_len(payload) <= MAX_DFM_ENVELOPE_BYTES:
+                kept_rows.append(row_c)
+            else:
+                break
+        payload["items"] = kept_rows
+        if progress_cb is not None:
+            try:
+                progress_cb("done", 1.0)
+            except Exception:
+                pass
+        return DfmOutput(payload=payload)

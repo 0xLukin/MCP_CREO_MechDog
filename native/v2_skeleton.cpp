@@ -613,7 +613,7 @@ bool resolve_dsf_refs(DaemonSessionState &session, ProMdl src_mdl, ProAsmcomppat
             }
         }
 
-        std::string kind = sk_lower(item.value("kind", ""));
+        std::string kind = sk_lower(item.value("kind", item.value("type", "")));
         std::string nm = item.value("name", item.value("axis", ""));
         int id = item.value("id", -1);
         if (kind == "datum_plane" || kind == "datum" || kind == "plane") {
@@ -622,19 +622,19 @@ bool resolve_dsf_refs(DaemonSessionState &session, ProMdl src_mdl, ProAsmcomppat
                 out_err = "Datum plane not found: " + nm;
                 return false;
             }
-        } else if (kind == "axis") {
+        } else if (kind == "axis" || kind == "datum_axis") {
             int aid = (id >= 0) ? id : find_geom_by_name(src_mdl, PRO_AXIS, nm);
             if (aid < 0 || !push_mi(PRO_AXIS, aid, out.obj_sels, "axis:" + nm)) {
                 out_err = "Datum axis not found: " + nm;
                 return false;
             }
-        } else if (kind == "csys") {
+        } else if (kind == "csys" || kind == "coord_sys" || kind == "datum_csys") {
             int cid = (id >= 0) ? id : find_geom_by_name(src_mdl, PRO_CSYS, nm);
             if (cid < 0 || !push_mi(PRO_CSYS, cid, out.obj_sels, "csys:" + nm)) {
                 out_err = "CSYS not found: " + nm;
                 return false;
             }
-        } else if (kind == "point") {
+        } else if (kind == "point" || kind == "datum_point") {
             int pid = (id >= 0) ? id : find_geom_by_name(src_mdl, PRO_POINT, nm);
             if (pid < 0 || !push_mi(PRO_POINT, pid, out.obj_sels, "point:" + nm)) {
                 out_err = "Datum point not found: " + nm;
@@ -668,7 +668,11 @@ bool resolve_dsf_refs(DaemonSessionState &session, ProMdl src_mdl, ProAsmcomppat
                 return false;
             }
         } else {
-            out_err = "Unsupported geometry reference kind: " + kind;
+            out_err = "Unsupported geometry reference kind '" + kind +
+                      "'. Supported kinds (via 'kind' or 'type'): datum_plane (plane/datum), "
+                      "axis (datum_axis), csys (datum_csys/coord_sys), point (datum_point), "
+                      "surface (face), quilt, curve, edge, body (or pass a string name or "
+                      "Selector v2 object with 'select').";
             return false;
         }
     }
@@ -846,6 +850,7 @@ J handle_v2_skeleton_create(JobContext &ctx, const J &req) {
     if (asm_spec.empty())
         return ctx.err("VALIDATION_ERROR", "assembly (or target) is required for v2_skeleton_create");
 
+    ctx.set_stage("skeleton_load_asm");
     ProMdl asm_mdl = nullptr;
     std::string lerr_msg;
     ProError lerr = sk_resolve_model(ctx.session, asm_spec, work_dir, asm_mdl, lerr_msg);
@@ -869,22 +874,37 @@ J handle_v2_skeleton_create(JobContext &ctx, const J &req) {
         return ctx.err("VALIDATION_ERROR",
                        "skeleton_name exceeds Creo 31-char limit: " + skel_name);
 
-    // Determine output directory from assembly origin or work_dir
+    // Anchor output directory to the host assembly's actual directory first so the skeleton .prt
+    // always stays co-located with its parent .asm (never orphaned in workspace root).
     fs::path out_dir;
-    if (!work_dir.empty()) {
-        out_dir = fs::path(wide(work_dir));
-    } else {
+    {
         ProPath orig = {};
-        if (ProMdlOriginGet(asm_mdl, orig) == PRO_TK_NO_ERROR && orig[0])
-            out_dir = fs::path(orig).parent_path();
-        else
-            out_dir = fs::current_path();
+        if (ProMdlOriginGet(asm_mdl, orig) == PRO_TK_NO_ERROR && orig[0]) {
+            fs::path op(orig);
+            if (op.has_parent_path())
+                out_dir = op.parent_path();
+        }
+        if (out_dir.empty()) {
+            fs::path sp(wide(asm_spec));
+            if (sp.is_absolute() && sp.has_parent_path()) {
+                out_dir = sp.parent_path();
+            } else if (!work_dir.empty()) {
+                fs::path combined = fs::path(wide(work_dir)) / sp;
+                out_dir = combined.has_parent_path() ? combined.parent_path()
+                                                     : fs::path(wide(work_dir));
+            } else if (sp.has_parent_path()) {
+                out_dir = sp.parent_path();
+            } else {
+                out_dir = fs::current_path();
+            }
+        }
     }
     std::error_code ec;
     fs::create_directories(out_dir, ec);
     out_dir = fs::absolute(out_dir, ec);
 
     // Check existing skeleton on assembly
+    ctx.set_stage("skeleton_cleanup_existing");
     ProMdl existing_skel = nullptr;
     if (ProAsmSkeletonGet(asm_handle, &existing_skel) == PRO_TK_NO_ERROR && existing_skel) {
         if (!overwrite) {
@@ -892,9 +912,13 @@ J handle_v2_skeleton_create(JobContext &ctx, const J &req) {
                            "Assembly '" + asm_name + "' already has skeleton '" +
                                sk_mdl_name(existing_skel) + "' (pass overwrite=true to replace).");
         }
+        int esw = -1;
+        if (ProMdlWindowGet(existing_skel, &esw) == PRO_TK_NO_ERROR && esw >= 0)
+            asm_detail::safe_delete_window(esw);
         ProAsmSkeletonDelete(asm_handle);
         ctx.session.forget_loaded(existing_skel);
-        ProMdlErase(existing_skel);
+        if (ProMdlErase(existing_skel) != PRO_TK_NO_ERROR)
+            ProMdlEraseNotDisplayed();
     }
 
     ProMdlName skel_mn = {};
@@ -911,11 +935,13 @@ J handle_v2_skeleton_create(JobContext &ctx, const J &req) {
         ctx.session.forget_loaded(stale);
         int sw = -1;
         if (ProMdlWindowGet(stale, &sw) == PRO_TK_NO_ERROR && sw >= 0)
-            ProWindowDelete(sw);
-        ProMdlErase(stale);
+            asm_detail::safe_delete_window(sw);
+        if (ProMdlErase(stale) != PRO_TK_NO_ERROR)
+            ProMdlEraseNotDisplayed();
     }
 
     // Load metric solid part template
+    ctx.set_stage("skeleton_load_tmpl");
     std::string explicit_tmpl = req.value("template_path", "");
     std::wstring tmpl_path = resolve_creo_template_path(
         {L"mmns_part_solid_abs.prt", L"mmns_part_solid_rel.prt"}, explicit_tmpl);
@@ -942,58 +968,62 @@ J handle_v2_skeleton_create(JobContext &ctx, const J &req) {
     ProMdl skel_mdl = nullptr;
     std::string track = "aax_skeleton";
     ProError sk_err = PRO_TK_NO_LICENSE;
-    if (!force_fallback) {
-        sk_err = ProAsmSkeletonMdlnameCreate(asm_handle, skel_mn, tmpl_mdl, &skel_mdl);
-    }
-
-    if (sk_err != PRO_TK_NO_ERROR || !skel_mdl) {
-        // Graceful fallback: fixed-placement master skeleton part (zero AAX license required!)
-        track = "fixed_part_fallback";
-        ProError cerr = ProMdlnameCopy(tmpl_mdl, skel_mn, &skel_mdl);
-        if (cerr != PRO_TK_NO_ERROR || !skel_mdl) {
-            if (!tmpl_preloaded && tmpl_mdl)
-                ProMdlErase(tmpl_mdl);
-            return ctx.err("REGEN_FAILED",
-                           "Both ProAsmSkeletonMdlnameCreate (code=" +
-                               std::to_string(static_cast<int>(sk_err)) +
-                               ") and fixed-part fallback failed (code=" +
-                               std::to_string(static_cast<int>(cerr)) + ").",
-                           "skeleton_create", static_cast<int>(cerr));
+    {
+        ScopedWorkDir wd_create(out_dir.wstring());
+        if (!force_fallback) {
+            sk_err = ProAsmSkeletonMdlnameCreate(asm_handle, skel_mn, tmpl_mdl, &skel_mdl);
         }
 
-        ProMatrix ident = {};
-        asm_detail::set_identity_matrix(ident);
-        ProAsmcomp comp = {};
-        ProError aerr =
-            ProAsmcompAssemble(asm_handle, static_cast<ProSolid>(skel_mdl), ident, &comp);
-        if (aerr != PRO_TK_NO_ERROR) {
-            ProMdlErase(skel_mdl);
-            if (!tmpl_preloaded && tmpl_mdl)
-                ProMdlErase(tmpl_mdl);
-            return ctx.err("REGEN_FAILED",
-                           "Failed to assemble fallback skeleton part (ProError=" +
-                               std::to_string(static_cast<int>(aerr)) + ").",
-                           "skeleton_assemble_fallback", static_cast<int>(aerr));
-        }
-        ProName cpn = {};
-        wcscpy_s(cpn, PRO_NAME_SIZE, wide(skel_name).c_str());
-        ProModelitemNameSet(&comp, cpn);
+        if (sk_err != PRO_TK_NO_ERROR || !skel_mdl) {
+            // Graceful fallback: fixed-placement master skeleton part (zero AAX license required!)
+            track = "fixed_part_fallback";
+            ProError cerr = ProMdlnameCopy(tmpl_mdl, skel_mn, &skel_mdl);
+            if (cerr != PRO_TK_NO_ERROR || !skel_mdl) {
+                if (!tmpl_preloaded && tmpl_mdl)
+                    ProMdlErase(tmpl_mdl);
+                return ctx.err("REGEN_FAILED",
+                               "Both ProAsmSkeletonMdlnameCreate (code=" +
+                                   std::to_string(static_cast<int>(sk_err)) +
+                                   ") and fixed-part fallback failed (code=" +
+                                   std::to_string(static_cast<int>(cerr)) + ").",
+                               "skeleton_create", static_cast<int>(cerr));
+            }
 
-        ProAsmcompconstraint *clist = nullptr;
-        ProArrayAlloc(0, sizeof(ProAsmcompconstraint), 1, reinterpret_cast<ProArray *>(&clist));
-        ProAsmcompconstraint hc = nullptr;
-        ProAsmcompconstraintAlloc(&hc);
-        ProAsmcompconstraintTypeSet(hc, PRO_ASM_DEF_PLACEMENT);
-        ProArrayObjectAdd(reinterpret_cast<ProArray *>(&clist), PRO_VALUE_UNUSED, 1, &hc);
-        ProAsmcompConstraintsSet(nullptr, &comp, clist);
-        ProAsmcompconstraintArrayFree(clist);
-        ProAsmcompRegenerate(&comp, PRO_B_FALSE);
+            ProMatrix ident = {};
+            asm_detail::set_identity_matrix(ident);
+            ProAsmcomp comp = {};
+            ProError aerr =
+                ProAsmcompAssemble(asm_handle, static_cast<ProSolid>(skel_mdl), ident, &comp);
+            if (aerr != PRO_TK_NO_ERROR) {
+                ProMdlErase(skel_mdl);
+                if (!tmpl_preloaded && tmpl_mdl)
+                    ProMdlErase(tmpl_mdl);
+                return ctx.err("REGEN_FAILED",
+                               "Failed to assemble fallback skeleton part (ProError=" +
+                                   std::to_string(static_cast<int>(aerr)) + ").",
+                               "skeleton_assemble_fallback", static_cast<int>(aerr));
+            }
+            ProName cpn = {};
+            wcscpy_s(cpn, PRO_NAME_SIZE, wide(skel_name).c_str());
+            ProModelitemNameSet(&comp, cpn);
+
+            ProAsmcompconstraint *clist = nullptr;
+            ProArrayAlloc(0, sizeof(ProAsmcompconstraint), 1, reinterpret_cast<ProArray *>(&clist));
+            ProAsmcompconstraint hc = nullptr;
+            ProAsmcompconstraintAlloc(&hc);
+            ProAsmcompconstraintTypeSet(hc, PRO_ASM_DEF_PLACEMENT);
+            ProArrayObjectAdd(reinterpret_cast<ProArray *>(&clist), PRO_VALUE_UNUSED, 1, &hc);
+            ProAsmcompConstraintsSet(nullptr, &comp, clist);
+            ProAsmcompconstraintArrayFree(clist);
+            ProAsmcompRegenerate(&comp, PRO_B_FALSE);
+        }
     }
 
     if (!tmpl_preloaded && tmpl_mdl)
         ProMdlErase(tmpl_mdl);
 
     // Lock skeleton accuracy to 0.001mm absolute
+    ctx.set_stage("skeleton_accuracy");
     apply_absolute_accuracy_mm(ctx.session, skel_mdl, req.value("accuracy_mm", 0.001));
     const double mm_scale = sk_mm_scale(ctx.session, skel_mdl);
 
@@ -1004,7 +1034,7 @@ J handle_v2_skeleton_create(JobContext &ctx, const J &req) {
         for (const auto &d : req["datums"]) {
             if (!d.is_object())
                 continue;
-            std::string dtype = sk_lower(d.value("type", "plane"));
+            std::string dtype = sk_lower(d.value("type", d.value("kind", "plane")));
             std::string dname = d.value("name", "");
             int fid = -1;
             std::string derr;
@@ -1040,9 +1070,15 @@ J handle_v2_skeleton_create(JobContext &ctx, const J &req) {
         }
     }
 
-    ctx.set_stage("skeleton_regen");
-    ProSolidRegenerate(static_cast<ProSolid>(skel_mdl), PRO_REGEN_NO_FLAGS);
-    ProSolidRegenerate(static_cast<ProSolid>(asm_mdl), PRO_REGEN_NO_FLAGS);
+    // Regenerate strictly in non-interactive NO_RESOLVE_MODE; use UPDATE_ASSEMBLY_ONLY on the
+    // parent assembly so existing sub-assemblies never trigger cascading full-tree rebuilds or modal UI.
+    ctx.set_stage("skeleton_regen_skel");
+    ProSolidRegenerate(static_cast<ProSolid>(skel_mdl), PRO_REGEN_NO_RESOLVE_MODE);
+    ctx.set_stage("skeleton_regen_asm");
+    ProError rerr = ProSolidRegenerate(static_cast<ProSolid>(asm_mdl),
+                                       PRO_REGEN_UPDATE_ASSEMBLY_ONLY | PRO_REGEN_NO_RESOLVE_MODE);
+    if (rerr == PRO_TK_BAD_CONTEXT)
+        ProSolidRegenerate(static_cast<ProSolid>(asm_mdl), PRO_REGEN_NO_RESOLVE_MODE);
 
     std::wstring saved_skel_disk;
     if (do_save) {
@@ -1070,6 +1106,7 @@ J handle_v2_skeleton_create(JobContext &ctx, const J &req) {
         ctx.session.enforce_lru_cap(skel_mdl);
     }
 
+    ctx.set_stage("skeleton_summary");
     ProBoolean is_real_skel = PRO_B_FALSE;
     ProMdlIsSkeleton(skel_mdl, &is_real_skel);
     FastSummaryResult sk_sum = compute_fast_summary(skel_mdl, &ctx.session, false, false);
@@ -1156,7 +1193,7 @@ J handle_v2_publish_geom(JobContext &ctx, const J &req) {
                        "publish_geom_create", static_cast<int>(cerr));
     }
 
-    ProSolidRegenerate(static_cast<ProSolid>(mdl), PRO_REGEN_NO_FLAGS);
+    ProSolidRegenerate(static_cast<ProSolid>(mdl), PRO_REGEN_NO_RESOLVE_MODE);
 
     if (do_save) {
         ctx.set_stage("publish_geom_save");
@@ -1429,9 +1466,14 @@ J handle_v2_copy_geom(JobContext &ctx, const J &req) {
             "copy_geom_create", static_cast<int>(cerr));
     }
 
-    ProSolidRegenerate(static_cast<ProSolid>(target_mdl), PRO_REGEN_NO_FLAGS);
-    if (asm_mdl)
-        ProSolidRegenerate(static_cast<ProSolid>(asm_mdl), PRO_REGEN_NO_FLAGS);
+    ProSolidRegenerate(static_cast<ProSolid>(target_mdl), PRO_REGEN_NO_RESOLVE_MODE);
+    if (asm_mdl) {
+        ProError ar = ProSolidRegenerate(
+            static_cast<ProSolid>(asm_mdl),
+            PRO_REGEN_UPDATE_ASSEMBLY_ONLY | PRO_REGEN_NO_RESOLVE_MODE);
+        if (ar == PRO_TK_BAD_CONTEXT)
+            ProSolidRegenerate(static_cast<ProSolid>(asm_mdl), PRO_REGEN_NO_RESOLVE_MODE);
+    }
 
     if (do_save) {
         ctx.set_stage("copy_geom_save");

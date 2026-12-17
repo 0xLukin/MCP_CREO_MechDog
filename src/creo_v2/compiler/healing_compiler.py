@@ -37,6 +37,8 @@ class HealPlan(BaseModel):
     diagnosis: str
     action_taken: str
     failed_op_index: int | None = None
+    failed_label: str | None = None
+    candidates: list[dict[str, Any]] = Field(default_factory=list)
     patched_ops: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
@@ -110,35 +112,96 @@ def _resolve_failed_index(ops: list[dict[str, Any]], error_details: dict[str, An
     return len(ops) - 1 if ops else None
 
 
-def _relax_selector_dict(sel: dict[str, Any], *, attempt: int, ambiguous_only: bool) -> bool:
+def _extract_candidates(error_details: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = error_details.get("candidates")
+    if not isinstance(raw, list):
+        return []
+    return [dict(c) for c in raw[:5] if isinstance(c, dict)]
+
+
+def _pick_extreme_candidate_z_slab(
+    candidates: list[dict[str, Any]], role: str
+) -> dict[str, list[float]] | None:
+    """Build a compact Z-slab bbox around the highest/lowest candidate point when available."""
+    pts: list[tuple[float, float, float]] = []
+    for cand in candidates:
+        pt = cand.get("point")
+        if isinstance(pt, (list, tuple)) and len(pt) == 3 and all(isinstance(v, (int, float)) for v in pt):
+            pts.append((float(pt[0]), float(pt[1]), float(pt[2])))
+    if not pts:
+        return None
+    target_z = max(p[2] for p in pts) if role == "top" else min(p[2] for p in pts)
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    pad_xy = 2.0
+    pad_z = 0.75
+    return {
+        "min": [round(min(xs) - pad_xy, 3), round(min(ys) - pad_xy, 3), round(target_z - pad_z, 3)],
+        "max": [round(max(xs) + pad_xy, 3), round(max(ys) + pad_xy, 3), round(target_z + pad_z, 3)],
+    }
+
+
+def _relax_selector_dict(
+    sel: dict[str, Any],
+    *,
+    attempt: int,
+    ambiguous_only: bool,
+    candidates: list[dict[str, Any]] | None = None,
+) -> tuple[bool, list[str]]:
     changed = False
+    notes: list[str] = []
     if "select" not in sel or not isinstance(sel.get("where"), dict):
-        return False
+        return False, notes
     where = sel["where"]
     if sel.get("cardinality") != "many":
         sel["cardinality"] = "many"
         changed = True
+        notes.append("cardinality='many'")
     if "expected_count" in sel:
         sel.pop("expected_count", None)
         changed = True
+
     if not ambiguous_only:
+        has_feature = isinstance(where.get("feature"), str) and bool(str(where["feature"]).strip())
+        role_val = where.get("role")
+        has_role = isinstance(role_val, str) and bool(role_val.strip())
+
+        if has_feature and has_role and attempt >= 2:
+            old_role = str(role_val)
+            where.pop("role", None)
+            changed = True
+            if old_role in ("top", "bottom") and "bbox" not in where and candidates:
+                slab = _pick_extreme_candidate_z_slab(candidates, old_role)
+                if slab is not None:
+                    where["bbox"] = slab
+                    notes.append(f"摘除过严 role='{old_role}' 并改用候选极值 Z-slab（保留 feature='{where['feature']}'）")
+                else:
+                    notes.append(f"摘除过严 role='{old_role}'（保留 feature='{where['feature']}'）")
+            else:
+                notes.append(f"摘除过严 role='{old_role}'（保留 feature='{where['feature']}'）")
+
         old_tol = float(where.get("tol_mm", 0.05))
-        new_tol = round(min(2.0, max(old_tol * 2.5, 0.25 * attempt)), 3)
+        base_floor = 0.5 if (has_feature and has_role and attempt == 1) else (0.25 * attempt)
+        new_tol = round(min(2.0, max(old_tol * 2.5, base_floor)), 3)
         if new_tol > old_tol:
             where["tol_mm"] = new_tol
             changed = True
+            notes.append(f"tol_mm={new_tol}")
+
         old_deg = float(where.get("tol_deg", 2.0))
         new_deg = round(min(35.0, max(old_deg * 2.0, 10.0 * attempt)), 2)
         if new_deg > old_deg:
             where["tol_deg"] = new_deg
             changed = True
+
         bbox = where.get("bbox")
         if isinstance(bbox, dict) and isinstance(bbox.get("min"), list) and isinstance(bbox.get("max"), list):
             pad = 0.35 * attempt
             bbox["min"] = [round(float(v) - pad, 3) for v in bbox["min"]]
             bbox["max"] = [round(float(v) + pad, 3) for v in bbox["max"]]
             changed = True
-    return changed
+            notes.append(f"bbox+{pad:.2f}mm")
+    return changed, notes
 
 
 def _heal_round_or_chamfer(ops: list[dict[str, Any]], idx: int, attempt: int) -> HealPlan:
@@ -303,19 +366,32 @@ def _heal_sketch_or_profile(ops: list[dict[str, Any]], idx: int, attempt: int) -
     )
 
 
-def _heal_selector(ops: list[dict[str, Any]], idx: int, attempt: int, *, ambiguous: bool) -> HealPlan:
+def _heal_selector(
+    ops: list[dict[str, Any]],
+    idx: int,
+    attempt: int,
+    *,
+    ambiguous: bool,
+    candidates: list[dict[str, Any]],
+) -> HealPlan:
     op = ops[idx]
     lbl = str(op.get("label") or f"op[{idx}]")
     touched = 0
+    all_notes: list[str] = []
     for key in _SELECTOR_KEYS:
         val = op.get(key)
         if isinstance(val, dict):
-            if _relax_selector_dict(val, attempt=attempt, ambiguous_only=ambiguous):
+            ch, notes = _relax_selector_dict(val, attempt=attempt, ambiguous_only=ambiguous, candidates=candidates)
+            if ch:
                 touched += 1
+                all_notes.extend(notes)
         elif isinstance(val, list):
             for elem in val:
-                if isinstance(elem, dict) and _relax_selector_dict(elem, attempt=attempt, ambiguous_only=ambiguous):
-                    touched += 1
+                if isinstance(elem, dict):
+                    ch, notes = _relax_selector_dict(elem, attempt=attempt, ambiguous_only=ambiguous, candidates=candidates)
+                    if ch:
+                        touched += 1
+                        all_notes.extend(notes)
 
     if touched == 0:
         return HealPlan(
@@ -324,18 +400,25 @@ def _heal_selector(ops: list[dict[str, Any]], idx: int, attempt: int, *, ambiguo
             diagnosis=f"'{lbl}' 发生选择器错误但未找到可放宽的语义 Selector v2 字段。",
             action_taken="无法自动修改选择器。",
             failed_op_index=idx,
+            failed_label=str(op.get("label")) if isinstance(op.get("label"), str) else None,
+            candidates=candidates,
         )
+    detail_str = ", ".join(dict.fromkeys(all_notes)) if all_notes else "cardinality='many'"
+    warns = (
+        [f"'{lbl}' 已放宽或移除 role 过滤，请复核最终选中的边/面范围。"]
+        if any("role=" in n for n in all_notes)
+        else []
+    )
     return HealPlan(
         can_retry=True,
         strategy_name="selector_relax_and_many",
         diagnosis=f"'{lbl}' 拓扑选择器触发 {'SELECTOR_AMBIGUOUS' if ambiguous else 'SELECTOR_NOT_FOUND'}。",
-        action_taken=(
-            f"第 {attempt} 轮放宽 {touched} 处 Selector v2（cardinality='many'"
-            + ("" if ambiguous else f", 扩大 tol_mm/tol_deg/bbox x{attempt}")
-            + "）。"
-        ),
+        action_taken=f"第 {attempt} 轮放宽 {touched} 处 Selector v2（{detail_str}）。",
         failed_op_index=idx,
+        failed_label=str(op.get("label")) if isinstance(op.get("label"), str) else None,
+        candidates=candidates,
         patched_ops=ops,
+        warnings=warns,
     )
 
 
@@ -410,30 +493,38 @@ def plan_surgical_heal(
         )
 
     failed_op_name = str(patched[idx].get("op", ""))
+    raw_lbl = patched[idx].get("label") or error_details.get("failed_label") or error_details.get("op_label")
+    failed_label = str(raw_lbl) if isinstance(raw_lbl, str) and raw_lbl else None
+    candidates = _extract_candidates(error_details)
     category = _classify_error(error_details, failed_op_name)
 
+    plan: HealPlan
     if category == "ROUND_RADIUS_TOO_LARGE":
-        return _heal_round_or_chamfer(patched, idx, attempt)
-    if category == "SHELL_SHARP_CORNER":
-        return _heal_shell(patched, idx, attempt)
-    if category == "SKETCH_CONSTRAINT":
-        return _heal_sketch_or_profile(patched, idx, attempt)
-    if category in ("SELECTOR_NOT_FOUND", "SELECTOR_AMBIGUOUS"):
-        return _heal_selector(patched, idx, attempt, ambiguous=(category == "SELECTOR_AMBIGUOUS"))
-    if category == "DRAFT_FAILED":
-        return _heal_draft(patched, idx, attempt)
-
-    # Generic REGEN_FAILED fallback: if the failed op is a sketch/extrude with entities, try micro-welding once
-    if attempt == 1 and (
+        plan = _heal_round_or_chamfer(patched, idx, attempt)
+    elif category == "SHELL_SHARP_CORNER":
+        plan = _heal_shell(patched, idx, attempt)
+    elif category == "SKETCH_CONSTRAINT":
+        plan = _heal_sketch_or_profile(patched, idx, attempt)
+    elif category in ("SELECTOR_NOT_FOUND", "SELECTOR_AMBIGUOUS"):
+        plan = _heal_selector(patched, idx, attempt, ambiguous=(category == "SELECTOR_AMBIGUOUS"), candidates=candidates)
+    elif category == "DRAFT_FAILED":
+        plan = _heal_draft(patched, idx, attempt)
+    elif attempt == 1 and (
         isinstance(patched[idx].get("entities"), list)
         or (isinstance(patched[idx].get("profile"), dict) and isinstance(patched[idx]["profile"].get("entities"), list))
     ):
-        return _heal_sketch_or_profile(patched, idx, attempt)
+        plan = _heal_sketch_or_profile(patched, idx, attempt)
+    else:
+        plan = HealPlan(
+            can_retry=False,
+            strategy_name="none",
+            diagnosis=f"未匹配可自动外科手术的错误类型 '{category}'（op[{idx}]={failed_op_name}）。",
+            action_taken="拒绝盲目重试，返回原始诊断详情供人工/AI 调整建模策略。",
+            failed_op_index=idx,
+        )
 
-    return HealPlan(
-        can_retry=False,
-        strategy_name="none",
-        diagnosis=f"未匹配可自动外科手术的错误类型 '{category}'（op[{idx}]={failed_op_name}）。",
-        action_taken="拒绝盲目重试，返回原始诊断详情供人工/AI 调整建模策略。",
-        failed_op_index=idx,
-    )
+    if plan.failed_label is None and failed_label is not None:
+        plan = plan.model_copy(update={"failed_label": failed_label})
+    if not plan.candidates and candidates:
+        plan = plan.model_copy(update={"candidates": candidates})
+    return plan

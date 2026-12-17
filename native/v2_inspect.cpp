@@ -1,10 +1,12 @@
 // v2_inspect.cpp - v2_ping, v2_session, v2_fast_inspect (L1/L2/L3 + BVH cache).
 #include "pch.h"
 #include "v2_context.h"
+#include "v2_asm_internal.h"
 #include "generic_internal.h"
 #include <ProFit.h>
 #include <ProContour.h>
 #include <ProDimension.h>
+#include <ProSkeleton.h>
 
 #include <unordered_set>
 
@@ -42,6 +44,209 @@ std::string mdl_type_str(ProMdlType t) {
     default:
         return "other";
     }
+}
+
+std::string mdl_filetype_str(ProMdlfileType t) {
+    switch (t) {
+    case PRO_MDLFILE_PART:
+        return "part";
+    case PRO_MDLFILE_ASSEMBLY:
+        return "assembly";
+    case PRO_MDLFILE_DRAWING:
+        return "drawing";
+    default:
+        return "other";
+    }
+}
+
+struct AsmCompMeta {
+    std::string model_name;
+    std::string model_type = "other";
+    std::string instance_name;
+    ProMdl child_mdl = nullptr;
+    bool is_skeleton = false;
+};
+
+AsmCompMeta resolve_asmcomp_meta(ProFeature &fh, bool suppressed, const std::string &feat_name) {
+    AsmCompMeta meta;
+    ProAsmcomp comp = fh;
+    if (!suppressed) {
+        ProMdl child = nullptr;
+        if (ProAsmcompMdlGet(&comp, &child) == PRO_TK_NO_ERROR && child) {
+            meta.child_mdl = child;
+            ProMdlName mn = {};
+            if (ProMdlMdlnameGet(child, mn) == PRO_TK_NO_ERROR)
+                meta.model_name = utf8(mn);
+            ProMdlType ct = PRO_MDL_PART;
+            if (ProMdlTypeGet(child, &ct) == PRO_TK_NO_ERROR)
+                meta.model_type = mdl_type_str(ct);
+            ProBoolean skel = PRO_B_FALSE;
+            if (ProMdlIsSkeleton(child, &skel) == PRO_TK_NO_ERROR)
+                meta.is_skeleton = (skel == PRO_B_TRUE);
+        }
+    }
+    if (meta.model_name.empty()) {
+        ProMdlfileType ft = PRO_MDLFILE_UNUSED;
+        ProFamilyMdlName fam_mn = {};
+        if (ProAsmcompMdlMdlnameGet(&comp, &ft, fam_mn) == PRO_TK_NO_ERROR) {
+            meta.model_name = utf8(fam_mn);
+            meta.model_type = mdl_filetype_str(ft);
+        }
+    }
+    if (!feat_name.empty()) {
+        meta.instance_name = feat_name;
+    } else if (!meta.model_name.empty()) {
+        meta.instance_name = meta.model_name + "#" + std::to_string(fh.id);
+    } else {
+        meta.instance_name = "COMP#" + std::to_string(fh.id);
+    }
+    return meta;
+}
+
+struct CachedLocalGeomBox {
+    bool valid = false;
+    Pro3dPnt box[2] = {};
+};
+
+void collect_assembly_components_recursive(
+    ProSolid root_asm, double root_mm_scale, ProMdl cur_asm, const std::string &parent_model_name,
+    const std::string &prefix, std::vector<int> &cur_path, int depth,
+    DaemonSessionState &session, std::unordered_map<ProMdl, CachedLocalGeomBox> &box_cache,
+    J &out_components) {
+    if (!cur_asm || depth > PRO_MAX_ASSEM_LEVEL)
+        return;
+
+    int *fids = nullptr;
+    ProFeatStatus *fsts = nullptr;
+    int nf = 0;
+    ProArrayAlloc(0, sizeof(int), 1, reinterpret_cast<ProArray *>(&fids));
+    ProArrayAlloc(0, sizeof(ProFeatStatus), 1, reinterpret_cast<ProArray *>(&fsts));
+    ProError serr = ProSolidFeatstatusGet(static_cast<ProSolid>(cur_asm), &fids, &fsts, &nf);
+    if (serr != PRO_TK_NO_ERROR || !fids || !fsts) {
+        if (fids)
+            ProArrayFree(reinterpret_cast<ProArray *>(&fids));
+        if (fsts)
+            ProArrayFree(reinterpret_cast<ProArray *>(&fsts));
+        return;
+    }
+
+    auto &ft_map = session.feat_type_cache[cur_asm];
+    for (int i = 0; i < nf; ++i) {
+        const int fid = fids[i];
+        const ProFeatStatus fs = fsts[i];
+        int ftype_int = -1;
+        auto it = ft_map.find(fid);
+        if (it != ft_map.end()) {
+            ftype_int = it->second;
+        } else {
+            ProFeature fh_q = {PRO_FEATURE, fid, cur_asm};
+            ProFeattype ft = PRO_FEAT_FIRST_FEAT;
+            if (ProFeatureTypeGet(&fh_q, &ft) == PRO_TK_NO_ERROR)
+                ftype_int = ft_map[fid] = static_cast<int>(ft);
+        }
+        if (ftype_int != static_cast<int>(PRO_FEAT_COMPONENT))
+            continue;
+
+        ProFeature fh = {PRO_FEATURE, fid, cur_asm};
+        const bool is_suppressed =
+            (fs == PRO_FEAT_SUPPRESSED || fs == PRO_FEAT_FAMTAB_SUPPRESSED ||
+             fs == PRO_FEAT_SIMP_REP_SUPPRESSED || fs == PRO_FEAT_PROG_SUPPRESSED);
+        ProName fname = {};
+        std::string feat_name;
+        if (ProModelitemNameGet(&fh, fname) == PRO_TK_NO_ERROR && fname[0])
+            feat_name = utf8(fname);
+
+        AsmCompMeta meta = resolve_asmcomp_meta(fh, is_suppressed, feat_name);
+        cur_path.push_back(fid);
+        const std::string full_inst =
+            prefix.empty() ? meta.instance_name : (prefix + "/" + meta.instance_name);
+
+        J trf_json = nullptr;
+        J bbox_min_json = nullptr;
+        J bbox_max_json = nullptr;
+
+        if (!is_suppressed && meta.child_mdl) {
+            ProIdTable id_tab = {};
+            const int plen = static_cast<int>(cur_path.size());
+            for (int k = 0; k < plen && k < PRO_MAX_ASSEM_LEVEL; ++k)
+                id_tab[k] = cur_path[static_cast<size_t>(k)];
+            ProAsmcomppath cpath = {};
+            ProMatrix trf = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+            bool trf_ok =
+                (ProAsmcomppathInit(root_asm, id_tab, plen, &cpath) == PRO_TK_NO_ERROR &&
+                 ProAsmcomppathTrfGet(&cpath, PRO_B_TRUE, trf) == PRO_TK_NO_ERROR);
+            if (trf_ok) {
+                J trf_arr = J::array();
+                for (int r = 0; r < 4; ++r) {
+                    double c0 = trf[r][0], c1 = trf[r][1], c2 = trf[r][2], c3 = trf[r][3];
+                    if (r == 3) {
+                        c0 *= root_mm_scale;
+                        c1 *= root_mm_scale;
+                        c2 *= root_mm_scale;
+                    }
+                    trf_arr.push_back({std::round(c0 * 1e6) / 1e6, std::round(c1 * 1e6) / 1e6,
+                                       std::round(c2 * 1e6) / 1e6, std::round(c3 * 1e6) / 1e6});
+                }
+                trf_json = std::move(trf_arr);
+
+                auto bit = box_cache.find(meta.child_mdl);
+                if (bit == box_cache.end()) {
+                    CachedLocalGeomBox cb;
+                    cb.valid = compute_solid_geom_outline(meta.child_mdl, cb.box);
+                    bit = box_cache.emplace(meta.child_mdl, cb).first;
+                }
+                if (bit->second.valid) {
+                    Aabb3 wb;
+                    for (int ix = 0; ix < 2; ++ix) {
+                        for (int iy = 0; iy < 2; ++iy) {
+                            for (int iz = 0; iz < 2; ++iz) {
+                                ProVector lp = {bit->second.box[ix][0], bit->second.box[iy][1],
+                                                bit->second.box[iz][2]};
+                                ProVector wp = {};
+                                ProPntTrfEval(lp, trf, wp);
+                                wb.expand(wp[0] * root_mm_scale, wp[1] * root_mm_scale,
+                                          wp[2] * root_mm_scale);
+                            }
+                        }
+                    }
+                    if (wb.valid()) {
+                        bbox_min_json = J::array({std::round(wb.lo[0] * 1e4) / 1e4,
+                                                  std::round(wb.lo[1] * 1e4) / 1e4,
+                                                  std::round(wb.lo[2] * 1e4) / 1e4});
+                        bbox_max_json = J::array({std::round(wb.hi[0] * 1e4) / 1e4,
+                                                  std::round(wb.hi[1] * 1e4) / 1e4,
+                                                  std::round(wb.hi[2] * 1e4) / 1e4});
+                    }
+                }
+            }
+        }
+
+        out_components.push_back({
+            {"feature_id", fid},
+            {"path_ids", cur_path},
+            {"depth", depth},
+            {"parent_model", parent_model_name},
+            {"model_name", meta.model_name},
+            {"model_type", meta.model_type},
+            {"instance_name", full_inst},
+            {"suppressed", is_suppressed},
+            {"is_skeleton", meta.is_skeleton},
+            {"world_transform", std::move(trf_json)},
+            {"world_bbox_min", std::move(bbox_min_json)},
+            {"world_bbox_max", std::move(bbox_max_json)},
+        });
+
+        if (!is_suppressed && meta.child_mdl && meta.model_type == "assembly" &&
+            depth < PRO_MAX_ASSEM_LEVEL) {
+            collect_assembly_components_recursive(root_asm, root_mm_scale, meta.child_mdl,
+                                                  meta.model_name, full_inst, cur_path, depth + 1,
+                                                  session, box_cache, out_components);
+        }
+        cur_path.pop_back();
+    }
+
+    ProArrayFree(reinterpret_cast<ProArray *>(&fids));
+    ProArrayFree(reinterpret_cast<ProArray *>(&fsts));
 }
 
 std::string surface_type_str(ProSrftype t) {
@@ -331,6 +536,14 @@ ProError l2_feat_visit_cb(ProFeature *f, ProError status, ProAppData data) {
         {"incomplete", inc == PRO_B_TRUE},
         {"suppressed", sname == "suppressed"},
     };
+    if (ft == PRO_FEAT_COMPONENT) {
+        AsmCompMeta cmeta = resolve_asmcomp_meta(*f, sname == "suppressed", name_utf8);
+        item["component_model"] = cmeta.model_name;
+        item["component_type"] = cmeta.model_type;
+        item["instance_name"] = cmeta.instance_name;
+        if (cmeta.is_skeleton)
+            item["is_skeleton"] = true;
+    }
     if (col->include_dims) {
         L2DimVisitCtx dctx;
         ProFeatureDimensionVisit(f, l2_dim_cb, nullptr, &dctx);
@@ -454,9 +667,31 @@ ProError topo_edge_cb(ProEdge edge, ProError status, ProAppData data) {
                 te.midpoint[k] = te.center[k] + te.radius_mm * (std::cos(mid_ang) * te.axis_v1[k] +
                                                                 std::sin(mid_ang) * te.axis_v2[k]);
             }
-            double r = te.radius_mm;
-            te.bbox.expand(te.center[0] - r, te.center[1] - r, te.center[2] - r);
-            te.bbox.expand(te.center[0] + r, te.center[1] + r, te.center[2] + r);
+            // Exact analytic 3D AABB for circular arc (endpoints + midpoint + per-axis extrema)
+            auto expand_arc_ang = [&](double ang) {
+                const double ca = std::cos(ang);
+                const double sa = std::sin(ang);
+                te.bbox.expand(te.center[0] + te.radius_mm * (ca * te.axis_v1[0] + sa * te.axis_v2[0]),
+                               te.center[1] + te.radius_mm * (ca * te.axis_v1[1] + sa * te.axis_v2[1]),
+                               te.center[2] + te.radius_mm * (ca * te.axis_v1[2] + sa * te.axis_v2[2]));
+            };
+            expand_arc_ang(te.start_angle);
+            expand_arc_ang(te.start_angle + span);
+            expand_arc_ang(mid_ang);
+            const double two_pi = 2.0 * kPi;
+            for (int k = 0; k < 3; ++k) {
+                if (std::fabs(te.axis_v1[k]) < 1e-12 && std::fabs(te.axis_v2[k]) < 1e-12)
+                    continue;
+                double base_ang = std::atan2(te.axis_v2[k], te.axis_v1[k]);
+                for (int half = 0; half < 2; ++half) {
+                    double cand = base_ang + (half ? kPi : 0.0);
+                    double delta = std::fmod(cand - te.start_angle, two_pi);
+                    if (delta < 0.0)
+                        delta += two_pi;
+                    if (delta <= span + 1e-9)
+                        expand_arc_ang(te.start_angle + delta);
+                }
+            }
         } else if (et == PRO_ENT_CIRCLE) {
             te.geom_kind = TopoEdge::kCircle;
             te.radius_mm = cd->circle.radius * ctx->scale;
@@ -467,9 +702,21 @@ ProError topo_edge_cb(ProEdge edge, ProError status, ProAppData data) {
             }
             te.length_mm = 2.0 * kPi * te.radius_mm;
             got_analytic_len = true;
-            double r = te.radius_mm;
-            te.bbox.expand(te.center[0] - r, te.center[1] - r, te.center[2] - r);
-            te.bbox.expand(te.center[0] + r, te.center[1] + r, te.center[2] + r);
+            // Exact analytic 3D AABB for circle in plane with normal n: extent_k = r * sqrt(1 - n_k^2)
+            double nlen = std::sqrt(te.plane_normal[0] * te.plane_normal[0] +
+                                    te.plane_normal[1] * te.plane_normal[1] +
+                                    te.plane_normal[2] * te.plane_normal[2]);
+            double ex = te.radius_mm, ey = te.radius_mm, ez = te.radius_mm;
+            if (nlen > 1e-9) {
+                double nx = te.plane_normal[0] / nlen;
+                double ny = te.plane_normal[1] / nlen;
+                double nz = te.plane_normal[2] / nlen;
+                ex = te.radius_mm * std::sqrt(std::max(0.0, 1.0 - nx * nx));
+                ey = te.radius_mm * std::sqrt(std::max(0.0, 1.0 - ny * ny));
+                ez = te.radius_mm * std::sqrt(std::max(0.0, 1.0 - nz * nz));
+            }
+            te.bbox.expand(te.center[0] - ex, te.center[1] - ey, te.center[2] - ez);
+            te.bbox.expand(te.center[0] + ex, te.center[1] + ey, te.center[2] + ez);
         }
         ProGeomitemdataFree(&gdata);
     }
@@ -907,13 +1154,40 @@ FastSummaryResult compute_fast_summary(ProMdl mdl, DaemonSessionState *session, 
             }
         }
 
-        // 6. External dependencies count (1 call)
+        // 6. External dependencies count & target model names (1 single RPC!)
         if (include_ext_refs && mt == PRO_MDL_PART) {
             ProMdlnameShortdata *deps = nullptr;
             ProMdlfileType *dep_types = nullptr;
             int dep_count = 0;
             if (ProMdlDependenciesDataList(mdl, &deps, &dep_types, &dep_count) == PRO_TK_NO_ERROR) {
                 res.external_refs_count = dep_count;
+                std::set<std::string> uniq_targets;
+                std::string self_up = res.model_name;
+                std::transform(self_up.begin(), self_up.end(), self_up.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                if (deps) {
+                    const int cap = std::min(dep_count, 256);
+                    for (int k = 0; k < cap; ++k) {
+                        std::string dn = utf8(deps[k].name);
+                        if (dn.empty())
+                            continue;
+                        std::string dn_up = dn;
+                        std::transform(dn_up.begin(), dn_up.end(), dn_up.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                        if (dn_up == self_up)
+                            continue;
+                        std::string ext = utf8(deps[k].type);
+                        if (!ext.empty()) {
+                            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+                                return static_cast<char>(std::tolower(c));
+                            });
+                            uniq_targets.insert(dn + "." + ext);
+                        } else {
+                            uniq_targets.insert(dn);
+                        }
+                    }
+                }
+                res.external_refs_targets.assign(uniq_targets.begin(), uniq_targets.end());
                 if (deps) ProArrayFree(reinterpret_cast<ProArray *>(&deps));
                 if (dep_types) ProArrayFree(reinterpret_cast<ProArray *>(&dep_types));
             }
@@ -1081,7 +1355,8 @@ std::shared_ptr<ModelTopologyEntry> get_or_build_topology(DaemonSessionState &se
     }
 
     Pro3dPnt box[2] = {};
-    if (ProSolidOutlineGet(static_cast<ProSolid>(mdl), box) == PRO_TK_NO_ERROR) {
+    if (compute_solid_geom_outline(mdl, box) ||
+        ProSolidOutlineGet(static_cast<ProSolid>(mdl), box) == PRO_TK_NO_ERROR) {
         entry->global_bbox.expand(box[0][0] * s, box[0][1] * s, box[0][2] * s);
         entry->global_bbox.expand(box[1][0] * s, box[1][1] * s, box[1][2] * s);
     }
@@ -1097,12 +1372,38 @@ std::shared_ptr<ModelTopologyEntry> get_or_build_topology(DaemonSessionState &se
     ProMdlType mt = PRO_MDL_PART;
     ProMdlTypeGet(mdl, &mt);
     if (need_tessellation && mt == PRO_MDL_PART) {
+        static const double kTopoTessTiers[3][2] = {
+            {0.02, 0.5},
+            {0.06, 0.5},
+            {0.12, 0.3},
+        };
         ProSurfaceTessellationData *tess = nullptr;
-        ProError terr =
-            ProPartTessellate(static_cast<ProPart>(mdl), 0.02 / s, 0.5, PRO_B_FALSE, &tess);
-        if (terr == PRO_TK_NO_ERROR && tess) {
-            int nsurf = 0;
-            ProArraySizeGet(reinterpret_cast<ProArray>(tess), &nsurf);
+        int nsurf = 0;
+        for (int tier = 0; tier < 3; ++tier) {
+            ProSurfaceTessellationData *cand = nullptr;
+            ProError terr = ProPartTessellate(static_cast<ProPart>(mdl), kTopoTessTiers[tier][0] / s,
+                                              kTopoTessTiers[tier][1], PRO_B_FALSE, &cand);
+            if ((terr == PRO_TK_NO_ERROR || terr == PRO_TK_INCOMPLETE_TESS) && cand) {
+                int cand_nsurf = 0;
+                ProArraySizeGet(reinterpret_cast<ProArray>(cand), &cand_nsurf);
+                bool has_facets = false;
+                for (int si = 0; si < cand_nsurf; ++si) {
+                    if (cand[si].n_facets > 0 && cand[si].n_vertices > 0 && cand[si].facets &&
+                        cand[si].vertices) {
+                        has_facets = true;
+                        break;
+                    }
+                }
+                if (has_facets) {
+                    tess = cand;
+                    nsurf = cand_nsurf;
+                    break;
+                }
+            }
+            if (cand)
+                ProPartTessellationFree(&cand);
+        }
+        if (tess && nsurf > 0) {
             for (int i = 0; i < nsurf; ++i) {
                 int sid = -1;
                 if (tess[i].surface)
@@ -1647,6 +1948,8 @@ J handle_v2_fast_inspect(JobContext &ctx, const J &req) {
         data["features_incomplete"] = summary.features_incomplete;
         data["other_feature_count"] = summary.other_feature_count;
         data["feature_type_counts"] = summary.feature_type_counts;
+        data["external_refs_targets"] = summary.external_refs_targets;
+        data["summary"]["external_refs_targets"] = summary.external_refs_targets;
         data["prof_ms"] = {{"load", load_ms},
                            {"mass", summary.prof_mass_ms},
                            {"meta", summary.prof_meta_ms},
@@ -1661,11 +1964,27 @@ J handle_v2_fast_inspect(JobContext &ctx, const J &req) {
         int offset = (page - 1) * limit;
         bool include_dims = req.value("include_dims", false);
         bool include_deps = req.value("include_deps", false);
+        bool include_components = req.value("include_components", true);
+        ProMdlType tree_mt = PRO_MDL_PART;
+        ProMdlTypeGet(mdl, &tree_mt);
         std::string type_filter, status_filter;
         if (req.contains("filter") && req["filter"].is_object()) {
             type_filter = req["filter"].value("type_name", "");
             status_filter = req["filter"].value("status", "");
         }
+
+        auto attach_assembly_components = [&]() {
+            if (tree_mt != PRO_MDL_ASSEMBLY || !include_components)
+                return;
+            J comps = J::array();
+            std::vector<int> cur_path;
+            std::unordered_map<ProMdl, CachedLocalGeomBox> box_cache;
+            collect_assembly_components_recursive(static_cast<ProSolid>(mdl), summary.mm_scale, mdl,
+                                                  summary.model_name, "", cur_path, 1, ctx.session,
+                                                  box_cache, comps);
+            data["components_count"] = comps.size();
+            data["components"] = std::move(comps);
+        };
 
         // Fast paginated slice using 1-shot ProSolidFeatstatusGet + feat_type_cache!
         int *feat_ids = nullptr;
@@ -1721,6 +2040,16 @@ J handle_v2_fast_inspect(JobContext &ctx, const J &req) {
                     {"incomplete", false},
                     {"suppressed", sname == "suppressed"},
                 };
+                if (tree_mt == PRO_MDL_ASSEMBLY &&
+                    ftype_int == static_cast<int>(PRO_FEAT_COMPONENT)) {
+                    AsmCompMeta cmeta =
+                        resolve_asmcomp_meta(fh, sname == "suppressed", name_utf8);
+                    item["component_model"] = cmeta.model_name;
+                    item["component_type"] = cmeta.model_type;
+                    item["instance_name"] = cmeta.instance_name;
+                    if (cmeta.is_skeleton)
+                        item["is_skeleton"] = true;
+                }
                 if (include_dims) {
                     L2DimVisitCtx dctx;
                     ProFeatureDimensionVisit(&fh, l2_dim_cb, nullptr, &dctx);
@@ -1748,6 +2077,7 @@ J handle_v2_fast_inspect(JobContext &ctx, const J &req) {
             data["total_items"] = matched;
             data["has_more"] = (offset + static_cast<int>(items.size())) < matched;
             data["items"] = std::move(items);
+            attach_assembly_components();
             return ctx.ok(std::move(data));
         }
         if (feat_ids)
@@ -1769,6 +2099,7 @@ J handle_v2_fast_inspect(JobContext &ctx, const J &req) {
         data["total_items"] = col.matched_total;
         data["has_more"] = (col.offset + static_cast<int>(col.items.size())) < col.matched_total;
         data["items"] = std::move(col.items);
+        attach_assembly_components();
         return ctx.ok(std::move(data));
     }
 
@@ -2061,41 +2392,211 @@ J handle_v2_fast_inspect(JobContext &ctx, const J &req) {
         if (mt != PRO_MDL_ASSEMBLY)
             return ctx.err("VALIDATION_ERROR",
                            "Interference inspection requires an assembly target.");
-        ProInterferenceInfo *info = nullptr;
-        ProError ierr = ProFitGlobalinterferenceCompute(
-            static_cast<ProAssembly>(mdl), PRO_FIT_PART, PRO_B_FALSE, PRO_B_FALSE, PRO_B_TRUE,
-            &info);
-        if (ierr != PRO_TK_NO_ERROR)
-            return ctx.err("REGEN_FAILED", "Global interference check failed",
-                           "inspect_interference", static_cast<int>(ierr));
-        J pairs = J::array();
-        int n = 0;
-        if (info && ProArraySizeGet(reinterpret_cast<ProArray>(info), &n) == PRO_TK_NO_ERROR) {
-            double s = summary.mm_scale;
-            for (int i = 0; i < n; ++i) {
-                double vol = 0.0;
-                ProError verr = ProFitInterferencevolumeCompute(info[i].interf_data, &vol);
-                ProModelitem m1 = {}, m2 = {};
-                ProSelectionModelitemGet(info[i].part_1, &m1);
-                ProSelectionModelitemGet(info[i].part_2, &m2);
-                ProMdlName n1 = {}, n2 = {};
-                if (m1.owner) ProMdlMdlnameGet(m1.owner, n1);
-                if (m2.owner) ProMdlMdlnameGet(m2.owner, n2);
-                pairs.push_back({
-                    {"part_1", utf8(n1)},
-                    {"part_2", utf8(n2)},
-                    {"volume_mm3", verr == PRO_TK_NO_ERROR ? vol * s * s * s : -1.0},
-                    {"volume_error_code", static_cast<int>(verr)},
-                });
+        const bool include_touching = req.value("include_touching", false);
+
+        // Compute exact B-Rep interference strictly scoped to `mdl` via explicit
+        // ProAsmcomppath(owner = mdl) pairs (100% immune to ProFitGlobalinterferenceCompute
+        // cross-assembly window crosstalk and false-negative silent zeros).
+        std::vector<asm_detail::ExactInterfPair> exact_pairs;
+        asm_detail::compute_assembly_interference_exact_for_asm(mdl, summary.mm_scale, exact_pairs,
+                                                                true);
+
+        struct InterfPairRow {
+            int rank = 0; // 0=penetrating, 1=boolean_error, 2=touching
+            double sort_vol = 0.0;
+            J payload;
+        };
+        std::vector<InterfPairRow> rows;
+        rows.reserve(exact_pairs.size());
+        const int n = static_cast<int>(exact_pairs.size());
+        int penetrating_count = 0;
+        int touching_count = 0;
+        int boolean_error_count = 0;
+
+        for (const auto &ep : exact_pairs) {
+            if (ep.status_kind == 0) {
+                penetrating_count++;
+                double vol_mm3 = (std::isfinite(ep.volume_mm3) && ep.volume_mm3 > 0.0)
+                                     ? ep.volume_mm3
+                                     : 0.0;
+                rows.push_back(
+                    {0,
+                     vol_mm3,
+                     {{"part_1", ep.part_1},
+                      {"part_2", ep.part_2},
+                      {"instance_1", ep.instance_1},
+                      {"instance_2", ep.instance_2},
+                      {"path_1", ep.path_1},
+                      {"path_2", ep.path_2},
+                      {"volume_mm3", std::round(vol_mm3 * 10000.0) / 10000.0},
+                      {"status", "penetrating"},
+                      {"volume_error_code", 0}}});
+            } else if (ep.status_kind == 2) {
+                touching_count++;
+                if (include_touching) {
+                    rows.push_back(
+                        {2,
+                         0.0,
+                         {{"part_1", ep.part_1},
+                          {"part_2", ep.part_2},
+                          {"instance_1", ep.instance_1},
+                          {"instance_2", ep.instance_2},
+                          {"path_1", ep.path_1},
+                          {"path_2", ep.path_2},
+                          {"volume_mm3", 0.0},
+                          {"status", "touching"},
+                          {"volume_error_code", 0}}});
+                }
+            } else {
+                boolean_error_count++;
+                rows.push_back(
+                    {1,
+                     0.0,
+                     {{"part_1", ep.part_1},
+                      {"part_2", ep.part_2},
+                      {"instance_1", ep.instance_1},
+                      {"instance_2", ep.instance_2},
+                      {"path_1", ep.path_1},
+                      {"path_2", ep.path_2},
+                      {"volume_mm3", -1.0},
+                      {"status", "boolean_error"},
+                      {"volume_error_code", ep.volume_error_code}}});
             }
-            ProInterferenceInfoProarrayFree(info);
         }
+
+        std::sort(rows.begin(), rows.end(), [](const InterfPairRow &a, const InterfPairRow &b) {
+            if (a.rank != b.rank)
+                return a.rank < b.rank;
+            return a.sort_vol > b.sort_vol;
+        });
+
+        J pairs = J::array();
+        for (auto &r : rows)
+            pairs.push_back(std::move(r.payload));
+
         data["interference_count"] = pairs.size();
+        data["penetrating_count"] = penetrating_count;
+        data["touching_count"] = touching_count;
+        data["boolean_error_count"] = boolean_error_count;
+        data["total_raw_pairs"] = n;
+        data["owner_verified"] = true;
         data["items"] = std::move(pairs);
         return ctx.ok(std::move(data));
     }
 
     return ctx.err("VALIDATION_ERROR", "Unsupported inspect level: " + level);
+}
+
+// ============================================================================
+// Command: v2_batch_inspect (single-IPC multi-model CT scan)
+// ============================================================================
+J handle_v2_batch_inspect(JobContext &ctx, const J &req) {
+    const auto t_batch0 = std::chrono::steady_clock::now();
+    J items = J::array();
+    if (req.contains("items") && req["items"].is_array() && !req["items"].empty()) {
+        items = req["items"];
+    } else if (req.contains("targets") && req["targets"].is_array() && !req["targets"].empty()) {
+        for (const auto &t : req["targets"]) {
+            if (t.is_string())
+                items.push_back(J{{"target", t.get<std::string>()}});
+            else if (t.is_object())
+                items.push_back(t);
+        }
+    }
+    if (items.empty()) {
+        return ctx.err("VALIDATION_ERROR",
+                       "items or targets must be a non-empty array for v2_batch_inspect.",
+                       "batch_inspect_preflight");
+    }
+
+    const bool stop_on_error = req.value("stop_on_error", false);
+    const std::string default_level = req.value("level", std::string("summary"));
+    const std::string default_work_dir =
+        req.value("work_dir", req.value("default_work_dir", std::string()));
+    static const char *kInheritableKeys[] = {
+        "include_dims", "include_touching", "page", "limit", "filter", "selector", "near",
+    };
+
+    J results = J::array();
+    int succeeded = 0;
+    int failed = 0;
+    bool stopped_early = false;
+
+    for (size_t idx = 0; idx < items.size(); ++idx) {
+        const auto t_item0 = std::chrono::steady_clock::now();
+        ctx.set_stage("batch_inspect_" + std::to_string(idx), static_cast<int>(idx));
+        const J &raw_item = items[idx];
+        if (!raw_item.is_object()) {
+            ++failed;
+            results.push_back({
+                {"index", static_cast<int>(idx)},
+                {"target", ""},
+                {"level", default_level},
+                {"ok", false},
+                {"elapsed_ms", 0},
+                {"error", {{"code", "VALIDATION_ERROR"}, {"message", "Batch inspect item must be an object."}}},
+            });
+            if (stop_on_error) {
+                stopped_early = (idx + 1 < items.size());
+                break;
+            }
+            continue;
+        }
+
+        J sub_req = raw_item;
+        if (!sub_req.contains("level") || !sub_req["level"].is_string() ||
+            sub_req["level"].get<std::string>().empty()) {
+            sub_req["level"] = default_level;
+        }
+        if (!default_work_dir.empty() &&
+            (!sub_req.contains("work_dir") || !sub_req["work_dir"].is_string() ||
+             sub_req["work_dir"].get<std::string>().empty())) {
+            sub_req["work_dir"] = default_work_dir;
+        }
+        for (const char *k : kInheritableKeys) {
+            if (!sub_req.contains(k) && req.contains(k))
+                sub_req[k] = req[k];
+        }
+
+        J item_resp = handle_v2_fast_inspect(ctx, sub_req);
+        const long long item_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - t_item0)
+                                      .count();
+        const bool item_ok = item_resp.value("ok", false);
+        J entry = {
+            {"index", static_cast<int>(idx)},
+            {"target", sub_req.value("target", std::string())},
+            {"level", sub_req.value("level", default_level)},
+            {"ok", item_ok},
+            {"elapsed_ms", item_ms},
+        };
+        if (item_ok) {
+            ++succeeded;
+            entry["data"] = item_resp.contains("data") ? item_resp["data"] : J::object();
+        } else {
+            ++failed;
+            entry["error"] = item_resp.contains("error")
+                                 ? item_resp["error"]
+                                 : J{{"code", "UNKNOWN"}, {"message", "Batch inspect item failed."}};
+        }
+        results.push_back(std::move(entry));
+        if (!item_ok && stop_on_error) {
+            stopped_early = (idx + 1 < items.size());
+            break;
+        }
+    }
+
+    const long long total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - t_batch0)
+                                   .count();
+    return ctx.ok({
+        {"total", static_cast<int>(items.size())},
+        {"succeeded", succeeded},
+        {"failed", failed},
+        {"stopped_early", stopped_early},
+        {"elapsed_ms", total_ms},
+        {"results", std::move(results)},
+    });
 }
 
 } // namespace creov2

@@ -44,6 +44,13 @@ class EngineInspectResult(BaseModel):
     total_items: int = 0
     selector_anchors: list[dict[str, Any]] = Field(default_factory=list)
     fingerprint: GeometryFingerprint | None = None
+    bbox_min: tuple[float, float, float] | None = None
+    bbox_max: tuple[float, float, float] | None = None
+    suppressed_features: int = 0
+    feature_type_counts: dict[str, int] = Field(default_factory=dict)
+    mass_properties: dict[str, Any] | None = None
+    components: list[dict[str, Any]] = Field(default_factory=list)
+    external_refs_targets: list[str] = Field(default_factory=list)
     elapsed_ms: int = 0
 
 
@@ -91,6 +98,7 @@ class BomPartInfo(BaseModel):
     accuracy_ok: bool = True
     external_refs_count: int = 0
     naming_ok: bool = True
+    is_skeleton: bool = False
     disk_file: str | None = None
 
 
@@ -132,6 +140,7 @@ class FactoryArchiveResult(BaseModel):
     accuracy_issues: list[dict[str, Any]] = Field(default_factory=list)
     naming_ok: bool = True
     naming_issues: list[dict[str, Any]] = Field(default_factory=list)
+    skeleton_models: list[str] = Field(default_factory=list)
     native_passed: bool = True
     # 02_Mold_CAD_Universal
     universal_dir: str = ""
@@ -290,6 +299,7 @@ class EngineDfmResult(BaseModel):
     stats: dict[str, Any] = Field(default_factory=dict)
     complexity: MoldComplexityEstimate = Field(default_factory=MoldComplexityEstimate)
     findings: list[DfmFinding] = Field(default_factory=list)
+    recommended_slider_dirs: list[tuple[float, float, float]] = Field(default_factory=list)
     mesh_scalars: DfmMeshScalars | None = None
     allowed_interference_count: int = 0
     elapsed_ms: int = 0
@@ -453,6 +463,91 @@ class DrawingResult(BaseModel):
     raw: dict[str, Any] = Field(default_factory=dict)
 
 
+class BatchExecItemResult(BaseModel):
+    """Single item outcome inside v2_batch_exec."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    index: int = 0
+    target: str = ""
+    cmd: str = "v2_exec_plan"
+    ok: bool = True
+    elapsed_ms: int = 0
+    result: EngineExecResult | None = None
+    error: dict[str, Any] | None = None
+
+
+class EngineBatchExecResult(BaseModel):
+    """Aggregated outcome returned by CreoEnginePort.batch_exec (v2_batch_exec)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    total: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    stopped_early: bool = False
+    verify_mode: str = "memory_fast"
+    elapsed_ms: int = 0
+    results: list[BatchExecItemResult] = Field(default_factory=list)
+
+
+class BatchDfmItemResult(BaseModel):
+    """Single item outcome inside v2_batch_dfm."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    index: int = 0
+    target: str = ""
+    ok: bool = True
+    elapsed_ms: int = 0
+    pull_opt: dict[str, Any] | None = None
+    result: EngineDfmResult | None = None
+    error: dict[str, Any] | None = None
+
+
+class EngineBatchDfmResult(BaseModel):
+    """Aggregated outcome returned by CreoEnginePort.batch_dfm (v2_batch_dfm)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    total: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    stopped_early: bool = False
+    pass_count: int = 0
+    warn_count: int = 0
+    fail_count: int = 0
+    elapsed_ms: int = 0
+    results: list[BatchDfmItemResult] = Field(default_factory=list)
+
+
+class BatchInspectItemResult(BaseModel):
+    """Single item outcome inside v2_batch_inspect."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    index: int = 0
+    target: str = ""
+    level: str = "summary"
+    ok: bool = True
+    elapsed_ms: int = 0
+    result: EngineInspectResult | None = None
+    error: dict[str, Any] | None = None
+
+
+class EngineBatchInspectResult(BaseModel):
+    """Aggregated outcome returned by CreoEnginePort.batch_inspect (v2_batch_inspect)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    total: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    stopped_early: bool = False
+    elapsed_ms: int = 0
+    results: list[BatchInspectItemResult] = Field(default_factory=list)
+
+
 @runtime_checkable
 class CreoEnginePort(Protocol):
     """Port abstracting all native Creo 12.4 Toolkit daemon operations."""
@@ -478,19 +573,41 @@ class CreoEnginePort(Protocol):
     def execute_plan(
         self, target: ModelRef, *, create: bool, model_type: ModelType, ops: list[dict[str, Any]],
         verify: dict[str, Any] | None = None, work_dir: str | None = None,
-        render_preview_path: str | None = None, timeout_s: float = 300.0,
+        render_preview_path: str | None = None,
+        verify_mode: Literal["reload", "memory_fast"] = "reload",
+        timeout_s: float = 300.0,
     ) -> EngineExecResult: ...
+
+    def batch_exec(
+        self, items: list[dict[str, Any]], *, work_dir: str | None = None,
+        verify_mode: Literal["reload", "memory_fast"] = "memory_fast",
+        save: bool = True, stop_on_error: bool = False, timeout_s: float = 600.0,
+    ) -> EngineBatchExecResult: ...
+
+    def batch_dfm(
+        self, items: list[dict[str, Any]], *, work_dir: str | None = None,
+        auto_optimize_pull: bool = False, apply_recommended_sliders: bool = False,
+        include_mesh_scalars: bool = False, stop_on_error: bool = False,
+        timeout_s: float = 300.0,
+    ) -> EngineBatchDfmResult: ...
+
+    def batch_inspect(
+        self, items: list[dict[str, Any]], *, level: str = "summary",
+        work_dir: str | None = None, stop_on_error: bool = False,
+        timeout_s: float = 120.0,
+    ) -> EngineBatchInspectResult: ...
 
     def mirror_part(
         self, target: ModelRef, *, output_path: str, mirror_plane: str | dict[str, Any] = "RIGHT",
         mode: str = "shell_pair_mirror", strategy: str = "auto", break_dependency: bool = False,
-        overwrite: bool = False, timeout_s: float = 300.0,
+        overwrite: bool = False, work_dir: str | None = None, timeout_s: float = 300.0,
     ) -> EngineExecResult: ...
 
     def split_bodies(
         self, target: ModelRef, *, output_dir: str, mode: str = "independent",
         break_dependency: bool = False, bodies: list[dict[str, Any]] | None = None,
-        assemble_into: str | None = None, overwrite: bool = False, timeout_s: float = 300.0,
+        assemble_into: str | None = None, overwrite: bool = False, work_dir: str | None = None,
+        timeout_s: float = 300.0,
     ) -> EngineExecResult: ...
 
     def import_geometry(
