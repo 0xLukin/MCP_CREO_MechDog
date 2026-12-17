@@ -355,7 +355,10 @@ class NativePipeCreoEngine(CreoEnginePort):
         self._idle_seconds = idle_seconds
         self._transport: TransportFn = transport or _default_transport
         self._auto_spawn = auto_spawn
-        self._session_fp = hashlib.sha256(self._pipe_name.lower().encode()).hexdigest()[:16]
+        fp_seed = self._pipe_name.lower()
+        if transport is not None and pipe_name is None:
+            fp_seed = f"{fp_seed}|mock|{os.getpid()}|{id(self)}"
+        self._session_fp = hashlib.sha256(fp_seed.encode()).hexdigest()[:16]
 
     @property
     def pipe_name(self) -> str:

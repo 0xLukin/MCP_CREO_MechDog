@@ -804,3 +804,123 @@ def test_100x_batch_edge_branches_and_project_compiler_guards(tmp_path: Path) ->
         render_heatmap=False,
     )
     assert checks_batch.payload["ok"] is True and checks_batch.payload["succeeded"] == 2
+
+
+def test_dfm_heatmap_warn_badge_and_six_view_visual_diff(tmp_path: Path) -> None:
+    """Verify #158 upgrades: WARN-only deep_slot renders amber WARN badge + 6-view visual diff grid."""
+    import io
+
+    from PIL import Image, ImageDraw
+
+    from creo_v2.adapters.reverse_ext import (
+        SoftwareDfmHeatmapRenderer,
+        compute_six_view_visual_diff,
+    )
+    from creo_v2.adapters.reverse_ext.dfm_heatmap import _resolve_banner_metrics
+    from creo_v2.domain.dfm_rules import DfmFinding, DfmSeverity, MoldComplexityEstimate
+    from creo_v2.ports.dfm_heatmap import DfmHeatmapRequest, DfmMeshScalars
+
+    mesh = DfmMeshScalars(
+        vertices=[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]],
+        triangles=[[0, 1, 2]],
+        tri_normals=[[0.0, 0.0, 1.0]],
+        tri_draft_deg=[2.0],
+        tri_thickness_mm=[1.4],
+        tri_steel_gap_mm=[1.2],
+        tri_flags=[0],
+    )
+    warn_only_findings = [
+        DfmFinding(
+            category="deep_slot",
+            severity=DfmSeverity.WARNING,
+            message="Deep narrow slot warning",
+            measured_value=5.4,
+            limit_value=5.0,
+            anchor_point=(2.0, 2.0, 0.0),
+        )
+        for _ in range(4)
+    ]
+    req_warn = DfmHeatmapRequest(
+        model_name="TEST_WARN_SLOT",
+        nominal_wall_mm=1.4,
+        min_draft_deg=1.0,
+        main_pull_dir=(0.0, 0.0, 1.0),
+        mesh=mesh,
+        findings=warn_only_findings,
+        complexity=MoldComplexityEstimate(thin_steel_zones=4),
+    )
+    verdict, _col, kpi = _resolve_banner_metrics(req_warn)
+    assert verdict == "WARN"
+    assert "ThinSteel:0" in kpi and "DeepSlot(W):4" in kpi
+
+    hm_out = SoftwareDfmHeatmapRenderer().render_heatmap(req_warn)
+    assert 0 < len(hm_out.image_bytes) <= 150 * 1024
+    img = Image.open(io.BytesIO(hm_out.image_bytes)).convert("RGB")
+    # Top-right status badge around (width-78, 25) must be amber yellow, NOT red!
+    px_val = img.getpixel((img.width - 78, 25))
+    assert isinstance(px_val, tuple) and len(px_val) >= 3
+    r, g, b = int(px_val[0]), int(px_val[1]), int(px_val[2])
+    assert r > 200 and g > 170 and b < 120, f"Expected amber WARN badge, got RGB=({r},{g},{b})"
+
+    # PASS (no findings, zero complexity) & FAIL (explicit thin_steel FAIL)
+    req_pass = DfmHeatmapRequest(
+        model_name="TEST_PASS",
+        nominal_wall_mm=1.4,
+        min_draft_deg=1.0,
+        main_pull_dir=(0.0, 0.0, 1.0),
+        mesh=mesh,
+        findings=[],
+        complexity=MoldComplexityEstimate(),
+    )
+    assert _resolve_banner_metrics(req_pass)[0] == "PASS"
+
+    req_fail = DfmHeatmapRequest(
+        model_name="TEST_FAIL",
+        nominal_wall_mm=1.4,
+        min_draft_deg=1.0,
+        main_pull_dir=(0.0, 0.0, 1.0),
+        mesh=mesh,
+        findings=[
+            DfmFinding(category="thin_steel", severity=DfmSeverity.FAIL, message="Blade < 0.8mm", measured_value=0.5, limit_value=0.8)
+        ],
+        complexity=MoldComplexityEstimate(thin_steel_zones=1),
+    )
+    fv, _, fkpi = _resolve_banner_metrics(req_fail)
+    assert fv == "FAIL" and "ThinSteel:1" in fkpi
+
+    # Six-view quantitative visual diff
+    ref_dir = tmp_path / "ref_views"
+    ren_dir = tmp_path / "ren_views"
+    ref_dir.mkdir()
+    ren_dir.mkdir()
+    views = ("front", "back", "left", "right", "top", "bottom")
+    ref_map: dict[str, Path] = {}
+    ren_map: dict[str, Path] = {}
+    for v in views:
+        im_r = Image.new("RGB", (240, 180), (245, 245, 245))
+        ImageDraw.Draw(im_r).rectangle((50, 40, 190, 140), fill=(60, 70, 90))
+        rp = ref_dir / f"{v}.png"
+        im_r.save(rp)
+        ref_map[v] = rp
+
+        im_c = Image.new("RGB", (240, 180), (245, 245, 245))
+        if v == "back":
+            # Intentionally distort 'back' view to verify worst_view pinpointing
+            ImageDraw.Draw(im_c).rectangle((30, 20, 210, 160), fill=(80, 90, 110))
+        else:
+            ImageDraw.Draw(im_c).rectangle((52, 41, 188, 139), fill=(80, 90, 110))
+        cp = ren_dir / f"{v}.png"
+        im_c.save(cp)
+        ren_map[v] = cp
+
+    out_diff = tmp_path / "six_diff"
+    sv = compute_six_view_visual_diff(ref_map, ren_map, out_dir=out_diff)
+    assert sv.views_compared == list(views)
+    assert sv.worst_view == "back"
+    assert sv.mean_iou > 0.80 and sv.min_iou < sv.mean_iou
+    assert sv.grid_overlay_path is not None and Path(sv.grid_overlay_path).is_file()
+    assert 0 < sv.grid_size_bytes <= 150 * 1024
+    assert len(sv.summary_suggestions) >= 1
+
+    with pytest.raises(CreoV2Error):
+        compute_six_view_visual_diff({"front": ref_map["front"]}, {"top": ren_map["top"]})

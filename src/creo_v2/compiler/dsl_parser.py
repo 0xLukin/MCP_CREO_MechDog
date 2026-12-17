@@ -59,8 +59,123 @@ class CompiledOp(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+def _clamped_uniform_knots(n_ctrl: int, degree: int) -> list[float]:
+    spans = n_ctrl - degree
+    knots = [0.0] * (degree + 1)
+    for i in range(1, spans):
+        knots.append(round(i / spans, 6))
+    knots.extend([1.0] * (degree + 1))
+    return knots
+
+
+def _bspline_basis_row(degree: int, knots: list[float], t: float, n_ctrl: int) -> list[float]:
+    """Evaluate all B-spline basis functions N_{i,p}(t) via Cox-de Boor (clamped end-safe)."""
+    n_funcs = len(knots) - 1
+    if t >= knots[n_ctrl] - 1e-12:
+        row = [0.0] * n_ctrl
+        row[-1] = 1.0
+        return row
+    if t <= knots[degree] + 1e-12:
+        row = [0.0] * n_ctrl
+        row[0] = 1.0
+        return row
+    basis = [1.0 if (knots[i] <= t < knots[i + 1]) else 0.0 for i in range(n_funcs)]
+    for p in range(1, degree + 1):
+        nxt = [0.0] * (n_funcs - p)
+        for i in range(n_funcs - p):
+            d1 = knots[i + p] - knots[i]
+            d2 = knots[i + p + 1] - knots[i + 1]
+            t1 = ((t - knots[i]) / d1) * basis[i] if d1 > 1e-15 else 0.0
+            t2 = ((knots[i + p + 1] - t) / d2) * basis[i + 1] if d2 > 1e-15 else 0.0
+            nxt[i] = t1 + t2
+        basis = nxt
+    return basis[:n_ctrl]
+
+
+def _solve_linear_system(mat: list[list[float]], rhs: list[float]) -> list[float] | None:
+    """Pure-Python Gaussian elimination with partial pivoting (zero third-party dependency)."""
+    n = len(rhs)
+    a = [row[:] for row in mat]
+    b = rhs[:]
+    for col in range(n):
+        piv = max(range(col, n), key=lambda r: abs(a[r][col]))
+        if abs(a[piv][col]) < 1e-12:
+            return None
+        if piv != col:
+            a[col], a[piv] = a[piv], a[col]
+            b[col], b[piv] = b[piv], b[col]
+        diag = a[col][col]
+        for r in range(col + 1, n):
+            factor = a[r][col] / diag
+            if abs(factor) <= 1e-15:
+                continue
+            for c in range(col, n):
+                a[r][c] -= factor * a[col][c]
+            b[r] -= factor * b[col]
+    x = [0.0] * n
+    for r in range(n - 1, -1, -1):
+        acc = b[r] - sum(a[r][c] * x[c] for c in range(r + 1, n))
+        x[r] = acc / a[r][r]
+    return x
+
+
+def _fit_interpolating_clamped_bspline(
+    raw_points: list[Any], *, closed: bool = False, requested_degree: int | None = None
+) -> tuple[int, list[list[float]], list[float]]:
+    """Convert interpolated spline points into an exact clamped B-spline (degree, control_points, knots)."""
+    pts: list[tuple[float, float]] = []
+    for p in raw_points:
+        if isinstance(p, (list, tuple)) and len(p) == 2:
+            pt = (float(p[0]), float(p[1]))
+            if not pts or math.hypot(pt[0] - pts[-1][0], pt[1] - pts[-1][1]) > 1e-7:
+                pts.append(pt)
+    if closed and len(pts) >= 3 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) > 1e-7:
+        pts.append(pts[0])
+    if len(pts) < 2:
+        raise CreoV2Error(
+            ErrorCode.VALIDATION_ERROR,
+            "Sketch spline/b_spline requires at least 2 distinct points.",
+            stage="offline_compile",
+            guide_topic="dsl_ops",
+        )
+
+    n = len(pts)
+    deg = min(3, n - 1) if requested_degree is None else max(1, min(int(requested_degree), n - 1))
+
+    # Centripetal chord-length parameterization (t in [0, 1]) avoids cusps & overshoot
+    dists = [math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) ** 0.5 for i in range(n - 1)]
+    total = sum(dists)
+    if total <= 1e-12:
+        raise CreoV2Error(ErrorCode.VALIDATION_ERROR, "Sketch spline points are coincident.", stage="offline_compile")
+    params = [0.0]
+    acc = 0.0
+    for d in dists:
+        acc += d
+        params.append(acc / total)
+    params[-1] = 1.0
+
+    # De Boor averaging interior knots (strictly clamped, length == n + deg + 1)
+    knots: list[float] = [0.0] * (deg + 1)
+    for j in range(1, n - deg):
+        knots.append(round(sum(params[j : j + deg]) / deg, 6))
+    knots.extend([1.0] * (deg + 1))
+
+    # Solve exact global interpolation N * P = Q (falls back to control-polygon if singular)
+    mat = [_bspline_basis_row(deg, knots, t, n) for t in params]
+    cx = _solve_linear_system(mat, [p[0] for p in pts])
+    cy = _solve_linear_system(mat, [p[1] for p in pts])
+    if cx is not None and cy is not None:
+        ctrl = [[round(cx[i], 6), round(cy[i], 6)] for i in range(n)]
+        # Guarantee exact endpoint pinning so line/arc/b_spline joins stay watertight
+        ctrl[0] = [round(pts[0][0], 6), round(pts[0][1], 6)]
+        ctrl[-1] = [round(pts[-1][0], 6), round(pts[-1][1], 6)]
+    else:
+        ctrl = [[round(p[0], 6), round(p[1], 6)] for p in pts]
+    return deg, ctrl, knots
+
+
 def normalize_sketch_entities(entities: list[Any], *, prefix: str = "e") -> list[dict[str, Any]]:
-    """Normalize sketch entities into C++ generic_sketch.cpp-compatible fields (name, arc angles/dir)."""
+    """Normalize sketch entities into C++ generic_sketch.cpp-compatible fields (name, arc, clamped b_spline)."""
     out: list[dict[str, Any]] = []
     for idx, raw in enumerate(entities):
         if not isinstance(raw, dict):
@@ -69,6 +184,55 @@ def normalize_sketch_entities(entities: list[Any], *, prefix: str = "e") -> list
         etype = str(ent.get("type", "")).strip().lower()
         name = str(ent.get("name") or f"{prefix}_{etype or 'ent'}_{idx + 1}")
         ent["name"] = name
+        if etype in ("spline", "bspline", "b_spline"):
+            # Creo coordinate-dimensioning rejects PRO_2D_SPLINE (`type="spline"`) but natively accepts
+            # exact clamped `type="b_spline"` with control_points + degree + knots.
+            raw_ctrl = ent.get("control_points")
+            raw_pts = ent.get("points")
+            req_deg = ent.get("degree")
+            deg_opt = int(req_deg) if isinstance(req_deg, int) and not isinstance(req_deg, bool) else None
+            if isinstance(raw_ctrl, list) and len(raw_ctrl) >= 2:
+                ctrl = [[round(float(p[0]), 6), round(float(p[1]), 6)] for p in raw_ctrl if isinstance(p, (list, tuple)) and len(p) == 2]
+                if len(ctrl) < 2:
+                    raise CreoV2Error(ErrorCode.VALIDATION_ERROR, f"b_spline '{name}' requires >= 2 control_points.", stage="offline_compile")
+                deg = min(3, len(ctrl) - 1) if deg_opt is None else max(1, min(deg_opt, len(ctrl) - 1))
+                raw_knots = ent.get("knots")
+                if isinstance(raw_knots, list) and len(raw_knots) == len(ctrl) + deg + 1:
+                    knots = [round(float(k), 6) for k in raw_knots]
+                else:
+                    knots = _clamped_uniform_knots(len(ctrl), deg)
+                b_ent: dict[str, Any] = {
+                    "type": "b_spline",
+                    "name": name,
+                    "degree": deg,
+                    "control_points": ctrl,
+                    "knots": knots,
+                }
+                if isinstance(ent.get("weights"), list) and len(ent["weights"]) == len(ctrl):
+                    b_ent["weights"] = [float(w) for w in ent["weights"]]
+                out.append(b_ent)
+                continue
+            if isinstance(raw_pts, list) and len(raw_pts) >= 2:
+                deg, ctrl, knots = _fit_interpolating_clamped_bspline(
+                    raw_pts, closed=bool(ent.get("closed", False)), requested_degree=deg_opt
+                )
+                out.append(
+                    {
+                        "type": "b_spline",
+                        "name": name,
+                        "degree": deg,
+                        "control_points": ctrl,
+                        "knots": knots,
+                    }
+                )
+                continue
+            raise CreoV2Error(
+                ErrorCode.VALIDATION_ERROR,
+                f"Sketch entity '{name}' (type='{etype}') requires 'control_points' (or 'points') with >= 2 [u,v] points.",
+                stage="offline_compile",
+                guide_topic="dsl_ops",
+                fix_hint="Use {'type': 'b_spline', 'name': 'sp1', 'degree': 3, 'control_points': [[u0,v0], ...]} (knots auto-generated).",
+            )
         if etype == "arc":
             center = ent.get("center")
             radius = ent.get("radius", ent.get("radius_mm"))

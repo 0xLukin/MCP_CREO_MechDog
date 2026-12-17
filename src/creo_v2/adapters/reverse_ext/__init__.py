@@ -42,7 +42,9 @@ from creo_v2.adapters.reverse_ext.video_ingest import (
     validate_media_path,
 )
 from creo_v2.adapters.reverse_ext.visual_diff import (
+    SixViewVisualDiffResult,
     VisualDiffResult,
+    compute_six_view_visual_diff,
     compute_visual_diff,
 )
 
@@ -55,6 +57,7 @@ __all__ = [
     "MultiBackendMediaAnalyzer",
     "ReadOnlyStagingArea",
     "ReverseExtEngine",
+    "SixViewVisualDiffResult",
     "SoftwareDfmHeatmapRenderer",
     "VisualDiffResult",
     "align_mesh_to_skeleton",
@@ -64,6 +67,7 @@ __all__ = [
     "build_minimal_env",
     "build_review_checklist",
     "compute_mating_guidance",
+    "compute_six_view_visual_diff",
     "compute_visual_diff",
     "create_dfm_heatmap_renderer",
     "create_reverse_engine",

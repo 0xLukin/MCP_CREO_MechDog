@@ -117,8 +117,17 @@ class FakeCreoEngine(CreoEnginePort):
         work_dir: str | None = None,
         force_erase: bool = False,
     ) -> dict[str, Any]:
+        self.last_force_erase = force_erase
+        self.last_session_action = action
         if action == "erase" and target is not None:
             self.session_models.discard(target.model_name.lower())
+            return {
+                "action": action,
+                "erased": True,
+                "force_erase": force_erase,
+                "open_models": sorted(self.session_models),
+                "work_dir": work_dir,
+            }
         elif action == "open" and target is not None:
             self.session_models.add(target.model_name.lower())
         return {

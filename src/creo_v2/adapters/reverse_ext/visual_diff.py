@@ -5,6 +5,7 @@ Lazy-loads cv2 and numpy inside compute_visual_diff so importing reverse_ext sta
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -13,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from creo_v2.domain.errors import CreoV2Error, ErrorCode
 
 VisualVerdict = Literal["MATCH", "MINOR_DRIFT", "MAJOR_DRIFT"]
+SIX_VIEW_ORDER: tuple[str, ...] = ("front", "back", "left", "right", "top", "bottom")
 
 
 class VisualDiffResult(BaseModel):
@@ -262,4 +264,156 @@ def compute_visual_diff(
         overlay_size_bytes=overlay_bytes,
         verdict=verdict,
         suggestions=suggestions,
+    )
+
+
+class SixViewVisualDiffResult(BaseModel):
+    """Aggregated 6-direction orthographic visual diff report with 2x3 contact-sheet overlay."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    views_compared: list[str]
+    mean_iou: float
+    min_iou: float
+    mean_chamfer_norm_pct: float
+    mean_aspect_ratio_diff_pct: float
+    worst_view: str
+    best_view: str
+    verdict: VisualVerdict
+    per_view: dict[str, VisualDiffResult] = Field(default_factory=dict)
+    grid_overlay_path: str | None = None
+    grid_size_bytes: int = 0
+    summary_suggestions: list[str] = Field(default_factory=list)
+
+
+def _encode_cv2_jpg_under_budget(canvas: Any, cv2: Any, max_bytes: int) -> Any | None:
+    cur = canvas
+    for _ in range(3):
+        for quality in (84, 74, 64, 52, 42):
+            ok_enc, buf = cv2.imencode(".jpg", cur, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+            if ok_enc and len(buf) <= max_bytes:
+                return buf
+        h, w = cur.shape[:2]
+        cur = cv2.resize(cur, (max(360, int(w * 0.85)), max(240, int(h * 0.85))), interpolation=cv2.INTER_AREA)
+    ok_enc, buf = cv2.imencode(".jpg", cur, [int(cv2.IMWRITE_JPEG_QUALITY), 38])
+    return buf if ok_enc else None
+
+
+def compute_six_view_visual_diff(
+    ref_views: Mapping[str, str | Path],
+    rendered_views: Mapping[str, str | Path],
+    out_dir: str | Path | None = None,
+    *,
+    max_grid_kb: int = 150,
+    save_per_view_overlays: bool = True,
+) -> SixViewVisualDiffResult:
+    """Compare up to 6 orthographic views (front/back/left/right/top/bottom) and build a <150KB 2x3 diff grid."""
+    import cv2
+    import numpy as np
+
+    ref_norm = {k.strip().lower(): Path(v) for k, v in ref_views.items()}
+    ren_norm = {k.strip().lower(): Path(v) for k, v in rendered_views.items()}
+    common_set = set(ref_norm) & set(ren_norm)
+    if not common_set:
+        raise CreoV2Error(
+            ErrorCode.VALIDATION_ERROR,
+            f"No overlapping view names between ref_views ({sorted(ref_norm)}) and rendered_views ({sorted(ren_norm)}).",
+            stage="visual_diff",
+        )
+
+    ordered_views = [v for v in SIX_VIEW_ORDER if v in common_set] + sorted(common_set - set(SIX_VIEW_ORDER))
+    out_root = Path(out_dir) if out_dir is not None else None
+    if out_root is not None:
+        out_root.mkdir(parents=True, exist_ok=True)
+
+    per_view: dict[str, VisualDiffResult] = {}
+    tile_images: list[tuple[str, Any, VisualDiffResult]] = []
+
+    for vname in ordered_views:
+        ov_path: Path | None = (out_root / f"diff_{vname}.jpg") if (out_root is not None and save_per_view_overlays) else None
+        res = compute_visual_diff(ref_norm[vname], ren_norm[vname], ov_path, max_overlay_kb=max_grid_kb)
+        per_view[vname] = res
+        if out_root is not None:
+            if ov_path is not None and ov_path.is_file():
+                tile_bgr = cv2.imdecode(np.fromfile(str(ov_path), dtype=np.uint8), cv2.IMREAD_COLOR)
+            else:
+                tmp_ov = out_root / f"_tmp_tile_{vname}.jpg"
+                compute_visual_diff(ref_norm[vname], ren_norm[vname], tmp_ov, max_overlay_kb=max_grid_kb)
+                tile_bgr = cv2.imdecode(np.fromfile(str(tmp_ov), dtype=np.uint8), cv2.IMREAD_COLOR)
+                tmp_ov.unlink(missing_ok=True)
+            if tile_bgr is not None:
+                tile_images.append((vname, tile_bgr, res))
+
+    ious = [per_view[v].iou for v in ordered_views]
+    chamfers = [per_view[v].chamfer_norm_pct for v in ordered_views]
+    ar_diffs = [per_view[v].aspect_ratio_diff_pct for v in ordered_views]
+    mean_iou = sum(ious) / len(ious)
+    min_iou = min(ious)
+    mean_chamfer = sum(chamfers) / len(chamfers)
+    mean_ar = sum(ar_diffs) / len(ar_diffs)
+    worst_view = min(ordered_views, key=lambda v: (per_view[v].iou, -per_view[v].chamfer_norm_pct))
+    best_view = max(ordered_views, key=lambda v: (per_view[v].iou, -per_view[v].chamfer_norm_pct))
+
+    if mean_iou >= 0.88 and min_iou >= 0.80 and mean_chamfer <= 1.8:
+        verdict: VisualVerdict = "MATCH"
+    elif mean_iou >= 0.74 and mean_chamfer <= 4.0:
+        verdict = "MINOR_DRIFT"
+    else:
+        verdict = "MAJOR_DRIFT"
+
+    # Prioritize actionable suggestions from the weakest views first
+    summary_suggestions: list[str] = []
+    for vname in sorted(ordered_views, key=lambda v: per_view[v].iou):
+        vr = per_view[vname]
+        if vr.verdict != "MATCH" or vname == worst_view:
+            for msg in vr.suggestions:
+                summary_suggestions.append(f"[{vname.upper()} IoU={vr.iou:.3f}] {msg}")
+    if not summary_suggestions:
+        summary_suggestions.append(f"六视图全向轮廓高度吻合 (Mean IoU={mean_iou:.3f}, Min IoU={min_iou:.3f})。")
+
+    grid_path_str: str | None = None
+    grid_bytes = 0
+    if out_root is not None and tile_images:
+        tile_w, tile_h = 360, 270
+        header_h = 44
+        cols = 3
+        rows = max(1, (len(tile_images) + cols - 1) // cols)
+        grid = np.full((header_h + rows * tile_h, cols * tile_w, 3), 24, dtype=np.uint8)
+        banner = (
+            f"SIX-VIEW VISUAL DIFF | Mean IoU={mean_iou:.3f} | Min={min_iou:.3f} ({worst_view.upper()}) "
+            f"| Mean Chamfer={mean_chamfer:.2f}% | [{verdict}]"
+        )
+        cv2.putText(grid, banner, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (240, 246, 252), 2, cv2.LINE_AA)
+
+        for idx, (vname, tile_bgr, vr) in enumerate(tile_images):
+            r_i, c_i = divmod(idx, cols)
+            y0 = header_h + r_i * tile_h
+            x0 = c_i * tile_w
+            resized = cv2.resize(tile_bgr, (tile_w - 6, tile_h - 6), interpolation=cv2.INTER_AREA)
+            grid[y0 + 3 : y0 + tile_h - 3, x0 + 3 : x0 + tile_w - 3] = resized
+            tag = f"{vname.upper()} | IoU={vr.iou:.3f} AR={vr.aspect_ratio_diff_pct:.1f}%"
+            tag_col = (55, 170, 65) if vr.verdict == "MATCH" else ((30, 165, 230) if vr.verdict == "MINOR_DRIFT" else (45, 55, 225))
+            cv2.rectangle(grid, (x0 + 3, y0 + 3), (x0 + tile_w - 3, y0 + 27), tag_col, -1)
+            cv2.putText(grid, tag, (x0 + 10, y0 + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
+
+        grid_out = out_root / "six_view_diff_grid.jpg"
+        buf = _encode_cv2_jpg_under_budget(grid, cv2, max_grid_kb * 1024)
+        if buf is not None:
+            buf.tofile(str(grid_out))
+            grid_path_str = str(grid_out)
+            grid_bytes = int(len(buf))
+
+    return SixViewVisualDiffResult(
+        views_compared=ordered_views,
+        mean_iou=round(mean_iou, 4),
+        min_iou=round(min_iou, 4),
+        mean_chamfer_norm_pct=round(mean_chamfer, 3),
+        mean_aspect_ratio_diff_pct=round(mean_ar, 2),
+        worst_view=worst_view,
+        best_view=best_view,
+        verdict=verdict,
+        per_view=per_view,
+        grid_overlay_path=grid_path_str,
+        grid_size_bytes=grid_bytes,
+        summary_suggestions=summary_suggestions[:10],
     )

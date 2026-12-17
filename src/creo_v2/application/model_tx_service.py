@@ -553,9 +553,7 @@ class ModelTxService:
         try:
             if create:
                 self._engine.session_action("erase", target=ref, force_erase=True)
-                dest = self._store.resolve_model_path(ref)
-                if dest.is_file():
-                    dest.unlink(missing_ok=True)
+                self._store.restore_checkpoint_file(cp, ref)
             else:
                 restored = self._store.restore_checkpoint_file(cp, ref)
                 self._engine.restore_from_checkpoint(ref, str(restored))
@@ -599,7 +597,8 @@ class ModelTxService:
                         verify_opts=verify_opts, preview_req_path=preview_req_path,
                         verify_mode=verify_mode, timeout_s=self._native_timeout_s,
                     )
-                    if not (exec_res.ok and exec_res.saved_reloaded and exec_res.assertions_passed):
+                    reload_ok = True if verify_mode == "memory_fast" else exec_res.saved_reloaded
+                    if not (exec_res.ok and reload_ok and exec_res.assertions_passed):
                         raise CreoV2Error(ErrorCode.ASSERTION_FAILED, "Post-write reload or assertion verification failed.", stage="save_and_verify")
                     break
                 except CreoV2Error as exc:
@@ -696,6 +695,8 @@ class ModelTxService:
                 compact["healing_report"] = hpath.resolve().relative_to(self._store.root_dir().resolve()).as_posix()
             except ValueError:
                 compact["healing_report"] = str(hpath)
+        if verify_mode == "memory_fast":
+            compact["verify_mode"] = "memory_fast"
         for k in ("strategy_used", "symmetry_check", "assembly"):
             if k in exec_res.extra_meta:
                 val = exec_res.extra_meta[k]

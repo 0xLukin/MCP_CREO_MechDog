@@ -37,28 +37,45 @@ def _atomic_write_text(path: Path, text: str) -> None:
             tmp.unlink(missing_ok=True)
 
 
-def _find_latest_creo_file(base_path: Path) -> Path | None:
-    """Locate exact file or highest Creo numeric iteration (e.g. c-1.prt.10)."""
-    if base_path.is_file():
-        return base_path
-    stripped = Path(strip_creo_version_suffix(str(base_path)))
-    if stripped.is_file():
-        return stripped
+def _iter_creo_versioned_files(stripped: Path) -> list[tuple[int, Path]]:
+    """Return all Creo numeric iteration files (e.g. c-1.prt.1, c-1.prt.2) matching stripped base path."""
     parent = stripped.parent
     if not parent.is_dir():
-        return None
+        return []
     prefix = stripped.name.lower() + "."
     pattern = re.compile(r"^" + re.escape(stripped.name) + r"\.(\d+)$", re.IGNORECASE)
-    best_ver, best_path = -1, None
+    found: list[tuple[int, Path]] = []
     try:
         for child in parent.iterdir():
             if child.is_file() and child.name.lower().startswith(prefix):
                 m = pattern.match(child.name)
-                if m and (ver := int(m.group(1))) > best_ver:
-                    best_ver, best_path = ver, child
+                if m:
+                    found.append((int(m.group(1)), child))
     except OSError:
-        return None
-    return best_path
+        return []
+    found.sort(key=lambda kv: kv[0])
+    return found
+
+
+def _find_latest_creo_file(base_path: Path) -> Path | None:
+    """Locate exact versioned file or highest Creo numeric iteration (e.g. c-1.prt.10)."""
+    stripped = Path(strip_creo_version_suffix(str(base_path)))
+    # Caller explicitly passed a concrete numeric iteration path (e.g. foo.prt.2)
+    if str(stripped) != str(base_path) and base_path.is_file():
+        return base_path
+    versioned = _iter_creo_versioned_files(stripped)
+    best_ver_path = versioned[-1][1] if versioned else None
+    if best_ver_path is not None:
+        if stripped.is_file():
+            try:
+                if stripped.stat().st_mtime > best_ver_path.stat().st_mtime:
+                    return stripped
+            except OSError:
+                pass
+        return best_ver_path
+    if stripped.is_file():
+        return stripped
+    return base_path if base_path.is_file() else None
 
 
 class LocalWorkspaceStore(WorkspaceStorePort):
@@ -192,14 +209,27 @@ class LocalWorkspaceStore(WorkspaceStorePort):
 
     def restore_checkpoint_file(self, checkpoint: CheckpointRecord, target: ModelRef) -> Path:
         backup, dest = Path(checkpoint.backup_path), self.resolve_model_path(target)
+        stripped = Path(strip_creo_version_suffix(str(dest)))
+        versioned = _iter_creo_versioned_files(stripped)
         if backup.name.endswith(".absent"):
             dest.unlink(missing_ok=True)
+            stripped.unlink(missing_ok=True)
+            for _, vpath in versioned:
+                vpath.unlink(missing_ok=True)
             return dest
         if not backup.is_file():
             raise CreoV2Error(ErrorCode.UNKNOWN_OUTCOME, f"Checkpoint backup missing: {backup}", stage="rollback")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(backup, dest)
-        return dest
+        # Purge newer dirty Creo iterations (e.g. .prt.2 written before rollback) so ProMdlFiletypeLoad
+        # never reloads a post-failure iteration instead of the checkpoint backup!
+        had_versioned = bool(versioned)
+        for _, vpath in versioned:
+            vpath.unlink(missing_ok=True)
+        dest.unlink(missing_ok=True)
+        stripped.unlink(missing_ok=True)
+        restore_dest = stripped.with_name(f"{stripped.name}.1") if had_versioned else dest
+        shutil.copy2(backup, restore_dest)
+        return restore_dest
 
     def load_skeleton(self) -> SkeletonDocument:
         if not self._skeleton_path.is_file():

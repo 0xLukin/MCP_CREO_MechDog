@@ -37,6 +37,12 @@ _OP_EXAMPLES: dict[str, str] = {
         "op: extrude\nlabel: logo_emboss\nplane: TOP\noffset_mm: 14.0\ndepth_mm: 0.4\n"
         "profile: {type: text, text: 'Q-TANK', origin: [-8.0, -2.0], height_mm: 4.0, angle_deg: 0.0}"
     ),
+    "b_spline": (
+        "op: extrude\nlabel: curved_hood\nplane: RIGHT\ndepth_mm: 24.0\n"
+        "profile:\n  type: entities\n  entities:\n"
+        "    - {type: b_spline, degree: 3, control_points: [[-18,0],[-14,11],[0,14],[14,10],[18,0]]}  # knots auto-clamped; 'spline' with points auto-interpolates to exact b_spline\n"
+        "    - {type: line, start: [18,0], end: [-18,0]}"
+    ),
     "revolve": (
         "op: revolve\nlabel: wheel_hub\nplane: FRONT\nangle_deg: 360.0\naxis: y\n"
         "profile: {type: polygon, points: [[2.0,0],[12.0,0],[12.0,4.0],[2.0,4.0]]}"
@@ -292,7 +298,7 @@ def _guide_content(topic: str) -> str:
     if topic == "dsl_ops":
         return (
             "# YAML/JSON DSL Ops（全 40+ 原生高阶曲面/注塑内核 + 13 大工业宏）\n"
-            "- 核心实体/编辑 op: datum_plane, datum_axis, datum_csys, datum_point, sketch(含 type:'text' 浮雕文字), "
+            "- 核心实体/编辑 op: datum_plane, datum_axis, datum_csys, datum_point, sketch(含 type:'text' 浮雕文字、type:'b_spline'(control_points+degree, knots可省) 与 type:'spline'(自动精确插值转 clamped b_spline 并焊合闭环)), "
             "extrude/extrude_cut(支持 depth_type=to_surface/to_next/through_all & draft_angle；注意 Creo PRO_E_EXT_DRFT_ANG_VAL 中无论拉伸还是切除均为 draft_angle < 0 负值沿拉伸/切入方向收窄为正拔模，正值会向外撑胖成倒拔模), revolve, revolve_cut, sweep, blend, hole, "
             "draft(支持 split_by 分型双向独立拔模 angle_deg/angle2_deg), round(支持 variable_radii 变半径倒圆), chamfer, "
             "shell(支持 spec_thicknesses 局部变壁厚抽壳), rib, traj_rib(轨迹筋带内置拔模+顶/根圆角), pattern, mirror_feature, "

@@ -379,6 +379,66 @@ def _encode_jpeg_within_budget(img: Any, max_bytes: int) -> tuple[bytes, int, in
     return buf.getvalue(), int(cur.width), int(cur.height)
 
 
+def _resolve_banner_metrics(request: DfmHeatmapRequest) -> tuple[str, tuple[int, int, int], str]:
+    """Compute top-right status badge & KPI line strictly aligned with finding severities.
+
+    Separates warning-level `deep_slot` findings from FAIL-level `thin_steel` so a WARN-only
+    audit never displays a misleading red FAIL badge.
+    """
+    comp = request.complexity
+    findings = request.findings
+    fail_findings = [f for f in findings if f.severity == DfmSeverity.FAIL]
+    warn_findings = [f for f in findings if f.severity == DfmSeverity.WARNING]
+
+    deep_slot_warns = sum(1 for f in warn_findings if "deep_slot" in f.category.lower() or "slot" in f.category.lower())
+    true_thin_steel_fails = sum(
+        1 for f in fail_findings if "thin_steel" in f.category.lower() or "steel" in f.category.lower()
+    )
+
+    # When findings are present, derive true thin-steel FAIL count separately from deep_slot warnings.
+    if findings:
+        if true_thin_steel_fails > 0:
+            thin_steel_disp = max(true_thin_steel_fails, max(0, comp.thin_steel_zones - deep_slot_warns))
+        elif deep_slot_warns > 0 and not fail_findings:
+            thin_steel_disp = 0
+        else:
+            thin_steel_disp = max(0, comp.thin_steel_zones - deep_slot_warns)
+    else:
+        thin_steel_disp = comp.thin_steel_zones
+
+    explicit_verdict = str(getattr(request, "verdict", "") or "").strip().upper()
+    if explicit_verdict in ("FAIL", "WARN", "WARNING", "PASS"):
+        norm_verdict = "WARN" if explicit_verdict == "WARNING" else explicit_verdict
+    elif findings:
+        # Findings list is authoritative whenever populated (prevents warning-only deep_slot from triggering FAIL).
+        if fail_findings:
+            norm_verdict = "FAIL"
+        elif warn_findings:
+            norm_verdict = "WARN"
+        else:
+            norm_verdict = "PASS"
+    else:
+        # Fallback when callers pass only complexity counters without findings list
+        has_comp_fail = (
+            comp.dead_undercut_faces
+            + comp.thin_wall_zones
+            + comp.hotspot_zones
+            + thin_steel_disp
+            + comp.shutoff_violations
+            > 0
+        )
+        norm_verdict = "FAIL" if has_comp_fail else "PASS"
+
+    badge_col = _COL_DRAFT_FAIL if norm_verdict == "FAIL" else (_COL_WARN_YELLOW if norm_verdict == "WARN" else _COL_OK)
+    slot_part = f"  DeepSlot(W):{deep_slot_warns}" if deep_slot_warns > 0 else ""
+    kpi = (
+        f"Undercut:{comp.dead_undercut_faces}  ThinWall:{comp.thin_wall_zones}  "
+        f"Hotspot:{comp.hotspot_zones}  ThinSteel:{thin_steel_disp}{slot_part}  "
+        f"Shutoff:{comp.shutoff_violations}  Sliders:{comp.sliders}  Lifters:{comp.lifters}"
+    )
+    return norm_verdict, badge_col, kpi
+
+
 class SoftwareDfmHeatmapRenderer(DfmHeatmapPort):
     """Pure NumPy + Pillow software rasterizer rendering 2x2 DFM pseudocolor heatmaps (<150KB JPEG)."""
 
@@ -396,27 +456,18 @@ class SoftwareDfmHeatmapRenderer(DfmHeatmapPort):
         font_sm = _load_font(deps.font, 11, bold=False)
         font_badge = _load_font(deps.font, 11, bold=True)
 
-        # 1. Top KPI header banner
-        comp = request.complexity
-        has_fail = any(f.severity == DfmSeverity.FAIL for f in request.findings) or (
-            comp.dead_undercut_faces + comp.thin_wall_zones + comp.hotspot_zones + comp.thin_steel_zones + comp.shutoff_violations > 0
-        )
-        has_warn = any(f.severity == DfmSeverity.WARNING for f in request.findings)
-        status_txt, status_col = ("FAIL", _COL_DRAFT_FAIL) if has_fail else (("WARN", _COL_WARN_YELLOW) if has_warn else ("PASS", _COL_OK))
+        # 1. Top KPI header banner (verdict & DeepSlot(W) strictly aligned with finding severities)
+        status_txt, status_col, kpi = _resolve_banner_metrics(request)
         px, py, pz = request.main_pull_dir
         header = (
             f"DFM HEATMAP | {request.model_name} | T={request.nominal_wall_mm:.2f}mm "
             f"| MinDraft={request.min_draft_deg:.1f}deg | Pull=({px:.1f},{py:.1f},{pz:.1f})"
         )
         draw.text((16, 10), header, fill=_TEXT_MAIN, font=font_hdr)
-        kpi = (
-            f"Undercut:{comp.dead_undercut_faces}  ThinWall:{comp.thin_wall_zones}  "
-            f"Hotspot:{comp.hotspot_zones}  ThinSteel:{comp.thin_steel_zones}  "
-            f"Shutoff:{comp.shutoff_violations}  Sliders:{comp.sliders}  Lifters:{comp.lifters}"
-        )
         draw.text((16, 31), kpi, fill=_TEXT_MUTED, font=font_sm)
         draw.rounded_rectangle((width - 88, 12, width - 16, 38), radius=6, fill=status_col)
-        draw.text((width - 70, 17), status_txt, fill=(255, 255, 255), font=font_title)
+        badge_text_col = (22, 27, 34) if status_txt == "WARN" else (255, 255, 255)
+        draw.text((width - 70, 17), status_txt, fill=badge_text_col, font=font_title)
 
         # 2. Prepare mesh arrays & normals
         verts = (

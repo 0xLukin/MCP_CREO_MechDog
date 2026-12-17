@@ -1729,7 +1729,10 @@ J handle_v2_session(JobContext &ctx, const J &req) {
                             : (mt == PRO_MDL_DRAWING) ? PRO_MDLFILE_DRAWING
                                                       : PRO_MDLFILE_PART;
         if (ProMdlnameInit(mn, ft, &mdl) != PRO_TK_NO_ERROR || !mdl)
-            return ctx.ok({{"erased", false}, {"name", utf8(mname)}, {"reason", "not_in_session"}});
+            return ctx.ok({{"erased", false},
+                           {"name", utf8(mname)},
+                           {"reason", "not_in_session"},
+                           {"absence_verified", true}});
 
         ProBoolean mod = PRO_B_FALSE;
         ProMdlModificationVerify(mdl, &mod);
@@ -1737,17 +1740,236 @@ J handle_v2_session(JobContext &ctx, const J &req) {
             return ctx.ok({{"erased", false},
                            {"name", utf8(mname)},
                            {"skipped_modified", true},
-                           {"reason", "model_has_unsaved_modifications"}});
+                           {"reason", "model_has_unsaved_modifications"},
+                           {"absence_verified", false}});
         }
-        ctx.session.forget_loaded(mdl);
-        int wid = -1;
-        if (ProMdlWindowGet(mdl, &wid) == PRO_TK_NO_ERROR && wid >= 0)
-            ProWindowDelete(wid);
-        ProError eerr = ProMdlErase(mdl);
-        return ctx.ok({{"erased", eerr == PRO_TK_NO_ERROR},
+
+        auto name_absent = [&]() -> bool {
+            ProMdl probe = nullptr;
+            return ProMdlnameInit(mn, ft, &probe) != PRO_TK_NO_ERROR || !probe;
+        };
+
+        // Dual-query absence: ProMdlnameInit + ProSessionMdlList name scan.
+        // NEVER report erased=true while the model remains observable.
+        auto name_absent_dual = [&]() -> bool {
+            if (!name_absent())
+                return false;
+            ProMdl *arr = nullptr;
+            int cnt = 0;
+            ProError listed = ProSessionMdlList(mt, &arr, &cnt);
+            if (listed == PRO_TK_E_NOT_FOUND || cnt <= 0 || !arr)
+                return true;
+            if (listed != PRO_TK_NO_ERROR)
+                return false;
+            bool found = false;
+            for (int i = 0; i < cnt; ++i) {
+                if (!arr[i])
+                    continue;
+                ProMdlName other = {};
+                if (ProMdlMdlnameGet(arr[i], other) == PRO_TK_NO_ERROR &&
+                    _wcsicmp(other, mname.c_str()) == 0) {
+                    found = true;
+                    break;
+                }
+            }
+            ProArrayFree(reinterpret_cast<ProArray *>(&arr));
+            return !found;
+        };
+
+        // Display any other session model so victim is no longer current.
+        // If the victim is sole-active, create an ephemeral scratch PART and
+        // ProMdlDisplay it so the base window attaches to scratch instead.
+        // Avoid ProWindowCurrentClose/ProEventProcess here: in async daemon RPC
+        // they can hang waiting for Creo while the job still holds the pipe.
+        ProMdl scratch_mdl = nullptr;
+        auto demote_if_current = [&](ProMdl victim) {
+            ProMdl cur = nullptr;
+            if (ProMdlCurrentGet(&cur) != PRO_TK_NO_ERROR || !cur || cur != victim)
+                return;
+            const ProMdlType types[3] = {PRO_MDL_PART, PRO_MDL_ASSEMBLY, PRO_MDL_DRAWING};
+            for (ProMdlType t : types) {
+                ProMdl *arr = nullptr;
+                int cnt = 0;
+                if (ProSessionMdlList(t, &arr, &cnt) != PRO_TK_NO_ERROR || !arr)
+                    continue;
+                bool switched = false;
+                for (int i = 0; i < cnt; ++i) {
+                    if (arr[i] && arr[i] != victim && arr[i] != scratch_mdl) {
+                        ProMdlDisplay(arr[i]);
+                        switched = true;
+                        break;
+                    }
+                }
+                ProArrayFree(reinterpret_cast<ProArray *>(&arr));
+                if (switched)
+                    return;
+            }
+            if (mt == PRO_MDL_DRAWING)
+                return;
+            if (!scratch_mdl) {
+                ProMdlName scratch_mn = {};
+                unsigned tick = static_cast<unsigned>(GetTickCount() & 0xFFFFFF);
+                swprintf_s(scratch_mn, L"MCP_ERASE_%u", tick);
+                ProSolid scratch = nullptr;
+                ProError cerr =
+                    ProSolidMdlnameCreate(scratch_mn, PRO_MDLFILE_PART, &scratch);
+                if (cerr == PRO_TK_E_FOUND) {
+                    swprintf_s(scratch_mn, L"MCP_ERASE_%u", tick ^ 0xA5u);
+                    cerr = ProSolidMdlnameCreate(scratch_mn, PRO_MDLFILE_PART, &scratch);
+                }
+                if (cerr == PRO_TK_NO_ERROR && scratch)
+                    scratch_mdl = reinterpret_cast<ProMdl>(scratch);
+            }
+            if (scratch_mdl)
+                ProMdlDisplay(scratch_mdl);
+        };
+
+        // Detach model from its window without killing the Creo main/base window.
+        // ProWindowDelete fails on the currently active window (PRO_TK_BAD_CONTEXT)
+        // and does not delete the base window. After demote/scratch, victim should
+        // no longer be current — then Delete on a secondary window is safe.
+        // For still-current / base: Clear graphics only (never Delete/CurrentClose).
+        // Drawing windows: Clear only — Delete/CurrentClose AV on Creo 12.4.
+        auto detach_from_window = [&](ProMdl victim) {
+            int wid = -1;
+            if (ProMdlWindowGet(victim, &wid) != PRO_TK_NO_ERROR || wid < 0)
+                return;
+            int cur_wid = -1;
+            const bool is_current =
+                (ProWindowCurrentGet(&cur_wid) == PRO_TK_NO_ERROR && cur_wid == wid);
+            if (!is_current && mt != PRO_MDL_DRAWING) {
+                ProWindowDelete(wid);
+                return;
+            }
+            ProWindowClear(wid);
+        };
+
+        auto collect_referencing_assemblies = [&](ProMdl self) -> J {
+            J refs = J::array();
+            ProMdl *list = nullptr;
+            int count = 0;
+            ProError listed = ProSessionMdlList(PRO_MDL_ASSEMBLY, &list, &count);
+            if (listed != PRO_TK_NO_ERROR || !list)
+                return refs;
+            for (int i = 0; i < count; ++i) {
+                if (!list[i] || list[i] == self)
+                    continue;
+                ProMdlnameShortdata *names = nullptr;
+                ProMdlfileType *types = nullptr;
+                int dep_count = 0;
+                ProError code =
+                    ProMdlDependenciesDataList(list[i], &names, &types, &dep_count);
+                if (code != PRO_TK_NO_ERROR || !names) {
+                    if (names)
+                        ProArrayFree(reinterpret_cast<ProArray *>(&names));
+                    if (types)
+                        ProArrayFree(reinterpret_cast<ProArray *>(&types));
+                    continue;
+                }
+                bool hits = false;
+                for (int j = 0; j < dep_count; ++j) {
+                    if (_wcsicmp(names[j].name, mname.c_str()) == 0) {
+                        hits = true;
+                        break;
+                    }
+                }
+                if (hits) {
+                    ProMdlName an = {};
+                    if (ProMdlMdlnameGet(list[i], an) == PRO_TK_NO_ERROR)
+                        refs.push_back(utf8(an));
+                }
+                ProArrayFree(reinterpret_cast<ProArray *>(&names));
+                ProArrayFree(reinterpret_cast<ProArray *>(&types));
+            }
+            ProArrayFree(reinterpret_cast<ProArray *>(&list));
+            return refs;
+        };
+
+        auto erase_scratch_if_any = [&]() {
+            if (!scratch_mdl)
+                return;
+            ProMdl s = scratch_mdl;
+            scratch_mdl = nullptr;
+            int wid = -1;
+            if (ProMdlWindowGet(s, &wid) == PRO_TK_NO_ERROR && wid >= 0) {
+                int cur_wid = -1;
+                const bool is_current =
+                    (ProWindowCurrentGet(&cur_wid) == PRO_TK_NO_ERROR && cur_wid == wid);
+                if (!is_current)
+                    ProWindowDelete(wid);
+                else
+                    ProWindowClear(wid);
+            }
+            ProMdlEraseNotDisplayed();
+            ProMdlErase(s);
+        };
+
+        // Active-model erase: demote via scratch/other model, detach window, then
+        // EraseNotDisplayed + ProMdlErase; confirm with dual-query absence.
+        ProError eerr = PRO_TK_NO_ERROR;
+        bool absent = false;
+        bool in_window = false;
+        J open_assemblies = J::array();
+        for (int attempt = 0; attempt < 24 && !absent; ++attempt) {
+            ProMdl cur_handle = nullptr;
+            if (ProMdlnameInit(mn, ft, &cur_handle) != PRO_TK_NO_ERROR || !cur_handle) {
+                absent = true;
+                break;
+            }
+            demote_if_current(cur_handle);
+            ctx.session.forget_loaded(cur_handle);
+            detach_from_window(cur_handle);
+            ProMdlEraseNotDisplayed();
+            eerr = ProMdlErase(cur_handle);
+            if (name_absent_dual()) {
+                absent = true;
+                break;
+            }
+            // Still present: clear again if still window-bound, then re-erase.
+            ProMdl again = nullptr;
+            if (ProMdlnameInit(mn, ft, &again) == PRO_TK_NO_ERROR && again) {
+                detach_from_window(again);
+                ProMdlEraseNotDisplayed();
+                eerr = ProMdlErase(again);
+            }
+            if (name_absent_dual()) {
+                absent = true;
+                break;
+            }
+            Sleep(50);
+        }
+
+        erase_scratch_if_any();
+
+        if (!absent) {
+            ProMdl leftover = nullptr;
+            if (ProMdlnameInit(mn, ft, &leftover) == PRO_TK_NO_ERROR && leftover) {
+                int wid = -1;
+                in_window =
+                    (ProMdlWindowGet(leftover, &wid) == PRO_TK_NO_ERROR && wid >= 0);
+                open_assemblies = collect_referencing_assemblies(leftover);
+            }
+        }
+
+        J reason = nullptr;
+        if (!absent) {
+            if (!open_assemblies.empty() || eerr == PRO_TK_E_IN_USE)
+                reason = "assembly_referenced";
+            else if (in_window)
+                reason = "window_occupied";
+            else
+                reason = "erase_unconfirmed";
+        }
+
+        return ctx.ok({{"erased", absent},
                        {"name", utf8(mname)},
-                       {"tk_code", static_cast<int>(eerr)}});
+                       {"tk_code", static_cast<int>(eerr)},
+                       {"absence_verified", absent},
+                       {"in_window", in_window},
+                       {"open_assemblies", open_assemblies},
+                       {"reason", reason}});
     }
+
 
     if (action == "purge") {
         namespace fs = std::filesystem;

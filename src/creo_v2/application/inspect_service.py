@@ -57,7 +57,37 @@ class InspectService:
                 "work_dir": snap.work_dir,
                 "locked_models": [e.ref for e in locks[:8]],
             }
-        result = self._engine.session_action(action, target=ref, work_dir=work_dir)
+        # erase must force-clear modified/unsaved session models; native soft-skips
+        # when force_erase is false and still returns ok (erased=false), which lets
+        # create=true batch jobs fail at preflight_create with "already exists".
+        force_erase = action == "erase"
+        result = self._engine.session_action(
+            action, target=ref, work_dir=work_dir, force_erase=force_erase
+        )
+        if action == "erase":
+            reason = result.get("reason")
+            erased = result.get("erased")
+            # Idempotent success: already absent. Soft-skip without force is not success.
+            if erased is False and reason not in (None, "not_in_session"):
+                raise CreoV2Error(
+                    ErrorCode.ASSERTION_FAILED,
+                    f"Session erase did not remove model (reason={reason!r}).",
+                    stage="session_erase",
+                    details=dict(result),
+                    fix_hint="Close the model window in Creo or retry erase; create=true cannot proceed while the name remains.",
+                )
+            if result.get("absence_verified") is False and reason not in (
+                None,
+                "not_in_session",
+                "model_has_unsaved_modifications",
+            ):
+                raise CreoV2Error(
+                    ErrorCode.ASSERTION_FAILED,
+                    f"Session erase was not absence-verified (reason={reason!r}).",
+                    stage="session_erase",
+                    details=dict(result),
+                    fix_hint="Retry erase; do not create=true until the session name is gone.",
+                )
         return {"ok": True, "action": action, **result}
 
     def session_snapshot(self) -> SessionSnapshot:

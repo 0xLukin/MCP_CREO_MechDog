@@ -130,6 +130,12 @@ def _entity_endpoints(ent: dict[str, Any]) -> tuple[Point2D, Point2D] | None:
         if isinstance(c, (list, tuple)) and len(c) == 2 and isinstance(r, (int, float)) and isinstance(sa, (int, float)) and isinstance(ea, (int, float)):
             ctr = (float(c[0]), float(c[1]))
             return (_arc_pt(ctr, float(r), float(sa)), _arc_pt(ctr, float(r), float(ea)))
+    elif et == "b_spline":
+        ctrl = ent.get("control_points")
+        if isinstance(ctrl, list) and len(ctrl) >= 2:
+            c0, c1 = ctrl[0], ctrl[-1]
+            if isinstance(c0, (list, tuple)) and isinstance(c1, (list, tuple)) and len(c0) == 2 and len(c1) == 2:
+                return ((float(c0[0]), float(c0[1])), (float(c1[0]), float(c1[1])))
     return None
 
 
@@ -208,6 +214,16 @@ def weld_and_validate_sketch_entities(
                 degenerate.append(f"{name}: polyline requires >= 2 points")
                 continue
             active_indices.append(idx)
+        elif et == "b_spline":
+            ctrl = ent.get("control_points")
+            if not isinstance(ctrl, list) or len(ctrl) < 2:
+                degenerate.append(f"{name}: b_spline requires >= 2 control_points")
+                continue
+            ep = _entity_endpoints(ent)
+            if ep is None:
+                degenerate.append(f"{name}: malformed b_spline endpoints")
+                continue
+            active_indices.append(idx)
 
     # 2. Collect weldable endpoints (line / arc) and perform greedy nearest-pair micro-welding
     endpoints: list[dict[str, Any]] = []
@@ -270,6 +286,32 @@ def weld_and_validate_sketch_entities(
                 ents[ej["idx"]][ej["end"]] = list(mid_list)
                 ei["pt"] = mid
                 ej["pt"] = mid
+            elif ei["kind"] == "line" and ej["kind"] == "b_spline":
+                target = ej["pt"]
+                ents[ei["idx"]][ei["end"]] = [round(target[0], 6), round(target[1], 6)]
+                ei["pt"] = target
+            elif ej["kind"] == "line" and ei["kind"] == "b_spline":
+                target = ei["pt"]
+                ents[ej["idx"]][ej["end"]] = [round(target[0], 6), round(target[1], 6)]
+                ej["pt"] = target
+            elif ei["kind"] == "b_spline" and ej["kind"] == "b_spline":
+                mid = (0.5 * (ei["pt"][0] + ej["pt"][0]), 0.5 * (ei["pt"][1] + ej["pt"][1]))
+                mid_list = [round(mid[0], 6), round(mid[1], 6)]
+                for item in (ei, ej):
+                    c_idx = 0 if item["end"] == "start" else -1
+                    ents[item["idx"]]["control_points"][c_idx] = list(mid_list)
+                ei["pt"] = mid
+                ej["pt"] = mid
+            elif ei["kind"] == "b_spline" and ej["kind"] == "arc":
+                target = ej["pt"]
+                c_idx = 0 if ei["end"] == "start" else -1
+                ents[ei["idx"]]["control_points"][c_idx] = [round(target[0], 6), round(target[1], 6)]
+                ei["pt"] = target
+            elif ej["kind"] == "b_spline" and ei["kind"] == "arc":
+                target = ei["pt"]
+                c_idx = 0 if ej["end"] == "start" else -1
+                ents[ej["idx"]]["control_points"][c_idx] = [round(target[0], 6), round(target[1], 6)]
+                ej["pt"] = target
             else:
                 # Two arcs within micro-gap: snap both angles cleanly toward midpoint
                 mid = (0.5 * (ei["pt"][0] + ej["pt"][0]), 0.5 * (ei["pt"][1] + ej["pt"][1]))
